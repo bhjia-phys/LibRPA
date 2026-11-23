@@ -44,6 +44,25 @@
 - Unified ELPA selection under `LIBRPA_USE_ELPA`, which defaults to `OFF`. Setting it to `ON` builds managed sources when no dependency is supplied. A parent ELPA target, source path or installation prefix enables ELPA automatically.
 - Updated cereal to `d81e2f7df7b334fee057e53017388d02e555a836`.
 - Updated LibRI to `ab81ac9`, which includes the portable allocator cleanup. LibRPA no longer patches LibRI. Headers of `a0661cb` with the former patch now have status `unpinned`.
+- Replaced cRPA's raw-atomic-trial projection with a single DMFT-default
+  construction: globally metric-Lowdin normalize the complete configured parent
+  seeds, project into B, then metric polar normalize before output-subset selection.
+  Initial/default frames and QSGW atomic-seed rebuilds use this algorithm without
+  a new option. Exact DMFT compatibility requires the actual same correlated seed
+  set and matching numerical conventions; a d|dp output is not generally a
+  DMFT d-only seed frame.
+- Changed cRPA B energy windows to per-spin global-k band-index envelopes:
+  for each interval [lo,hi], select from the lowest index with any k energy >= lo
+  through the highest index with any k energy <= hi, inclusively, at every k.
+  Multiple intervals retain a union of deduplicated envelopes without filling
+  gaps between them, a LibRPA generalization beyond the pinned DMFT single interval.
+  A response windows remain pointwise masks; explicit band lists and absolute-Hartree
+  input energies are unchanged. Frames, local tensors and weighted responses can
+  change for existing inputs; the transition weighting, Dyson screening and full
+  response equations are unchanged. Previous orthonormal-parent transport and its
+  thresholds remain unchanged. Old tracked checkpoints retain their provenance,
+  not a retroactive DMFT-gauge guarantee. LibRPA spinor support is retained without
+  claiming native DMFT SOC support. See the cRPA guide's compatibility note.
 
 ### Deprecated
 

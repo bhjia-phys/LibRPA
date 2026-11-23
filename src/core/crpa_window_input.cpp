@@ -68,10 +68,8 @@ int first_shell_offset(const std::vector<int>& shells, int l)
     throw LIBRPA_INVALID_ARGUMENT("selected cRPA atom has no shell with l=" + std::to_string(l));
 }
 
-}  // namespace
-
-std::vector<std::vector<std::vector<int>>> crpa_bands_in_energy_windows(
-    const MeanField& meanfield, const std::vector<double>& edges_ha)
+std::vector<std::vector<std::vector<int>>> bands_in_energy_windows(
+    const MeanField& meanfield, const std::vector<double>& edges_ha, bool orbital_space)
 {
     if (!meanfield.initialized() || edges_ha.empty() || edges_ha.size() % 2 != 0)
         throw LIBRPA_INVALID_ARGUMENT(
@@ -94,31 +92,60 @@ std::vector<std::vector<std::vector<int>>> crpa_bands_in_energy_windows(
             throw LIBRPA_INVALID_ARGUMENT("cRPA KS energy dimensions are inconsistent");
         for (int k = 0; k < nk; ++k)
             for (int band = 0; band < nb; ++band)
-            {
-                const double energy = energies[spin](k, band);
-                if (!std::isfinite(energy))
+                if (!std::isfinite(energies[spin](k, band)))
                     throw LIBRPA_INVALID_ARGUMENT("non-finite original KS energy");
-                for (std::size_t edge = 0; edge < edges_ha.size(); edge += 2)
-                    if (energy >= edges_ha[edge] && energy <= edges_ha[edge + 1])
+
+        if (orbital_space)
+        {
+            // Default DMFT window: a continuous band-index range per spin,
+            // shared by all k. Test each endpoint separately, not membership
+            // of an eigenvalue in the interval. For several intervals retain
+            // the union of their envelopes, without filling inter-interval gaps.
+            std::vector<bool> selected(nb, false);
+            for (std::size_t edge = 0; edge < edges_ha.size(); edge += 2)
+            {
+                int first = nb;
+                int last = -1;
+                for (int band = 0; band < nb; ++band)
+                    for (int k = 0; k < nk; ++k)
                     {
-                        bands[spin][k].push_back(band);
-                        break;
+                        const double energy = energies[spin](k, band);
+                        if (energy >= edges_ha[edge]) first = std::min(first, band);
+                        if (energy <= edges_ha[edge + 1]) last = std::max(last, band);
                     }
+                for (int band = first; band <= last; ++band) selected[band] = true;
             }
+            std::vector<int> indices;
+            for (int band = 0; band < nb; ++band)
+                if (selected[band]) indices.push_back(band);
+            for (auto& row : bands[spin]) row = indices;
+        }
+        else
+        {
+            // A remains an exact, k-local mask of original KS transitions.
+            for (int k = 0; k < nk; ++k)
+                for (int band = 0; band < nb; ++band)
+                    for (std::size_t edge = 0; edge < edges_ha.size(); edge += 2)
+                        if (energies[spin](k, band) >= edges_ha[edge] &&
+                            energies[spin](k, band) <= edges_ha[edge + 1])
+                        {
+                            bands[spin][k].push_back(band);
+                            break;
+                        }
+        }
     }
     return bands;
 }
 
-namespace
-{
 std::vector<std::vector<std::vector<int>>> select_bands(const MeanField& meanfield,
                                                         const std::vector<double>& edges,
-                                                        const std::vector<int>& explicit_bands)
+                                                        const std::vector<int>& explicit_bands,
+                                                        bool orbital_space = false)
 {
     if (edges.empty() == explicit_bands.empty())
         throw LIBRPA_INVALID_ARGUMENT(
             "each cRPA subspace requires exactly one energy-window or explicit-band selection");
-    if (!edges.empty()) return crpa_bands_in_energy_windows(meanfield, edges);
+    if (!edges.empty()) return bands_in_energy_windows(meanfield, edges, orbital_space);
     auto bands = explicit_bands;
     std::sort(bands.begin(), bands.end());
     if (bands.front() < 0 || bands.back() >= meanfield.get_n_bands() ||
@@ -128,6 +155,12 @@ std::vector<std::vector<std::vector<int>>> select_bands(const MeanField& meanfie
         meanfield.get_n_spins(), std::vector<std::vector<int>>(meanfield.get_n_kpoints(), bands));
 }
 }  // namespace
+
+std::vector<std::vector<std::vector<int>>> crpa_bands_in_energy_windows(
+    const MeanField& meanfield, const std::vector<double>& edges_ha)
+{
+    return bands_in_energy_windows(meanfield, edges_ha, false);
+}
 
 ComplexMatrix crpa_spinor_overlap(const ComplexMatrix& overlap, int n_spinor)
 {
@@ -199,7 +232,7 @@ CrpaWindowBuildResult build_crpa_window_input(
         result.response_bands =
             select_bands(meanfield, options.response_windows_ha, options.response_bands);
     result.orbital_bands =
-        select_bands(meanfield, options.orbital_windows_ha, options.orbital_bands);
+        select_bands(meanfield, options.orbital_windows_ha, options.orbital_bands, true);
     std::vector<SiteOrbitalGroup> parent_sites;
     std::vector<int> trial_rows;
     std::vector<int> output_columns;
@@ -303,8 +336,16 @@ CrpaWindowBuildResult build_crpa_window_input(
                 throw LIBRPA_INVALID_ARGUMENT("cRPA spatial overlap has an inconsistent shape");
             const auto overlap = crpa_spinor_overlap(overlap_k[k], n_spinor);
             parent.set_S_k(k, overlap);
-            const auto& reference =
-                tracking ? options.previous_parent_spin_k.at(spin).at(k) : trials;
+            ComplexMatrix reference;
+            if (tracking)
+                reference = options.previous_parent_spin_k.at(spin).at(k);
+            else
+            {
+                // T0 = T (T^dagger S T)^(-1/2): normalize the complete atomic
+                // parent before projecting it, as in the default DMFT construction.
+                parent.set_W_k(k, trials);
+                reference = parent.build_phi(k);
+            }
             if (reference.nr != n_rows || reference.nc != n_parent)
                 throw LIBRPA_INVALID_ARGUMENT(
                     "cRPA previous parent must retain all parent columns");

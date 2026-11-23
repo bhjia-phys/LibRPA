@@ -92,13 +92,49 @@ analysis during an interaction run, without disabling the response weights.
 ## Response selection and local frames
 
 With the default `crpa_response_mode = bands`, the binary response subspace
-**A** and orbital-construction band space **B** are independent. Each can be selected by inclusive absolute-Hartree intervals (lower/upper pairs)
-or by an explicit zero-based KS band list shared by all spin/k points. PDOS and
-KS-band inspection determine the material-specific selection.
+**A** and orbital-construction band space **B** are independent. Each can be
+specified by inclusive absolute-Hartree intervals (lower/upper pairs) or by an
+explicit zero-based KS band list shared by all spin/k points. Energies use the
+loaded absolute reference, including in the numerical API; they are not offsets
+from the Fermi level. PDOS and KS-band inspection determine the material-specific
+selection. Energy windows have different meanings for A and B:
 
-For each spin, atomic trials are projected into B and orthonormalized using
-the AO overlap. `crpa_parent_orbitals` selects `s`, `p`, `sp`, `d`, `dp`, `eg` or `t2g` trials;
-`crpa_output_orbitals` selects a subset of the resulting common frame. Thus
+- **A** remains a pointwise mask: at each spin/k, include precisely the bands
+  whose energies lie in any response interval. No band-index envelope is filled.
+- **B** uses a global-k band-index envelope separately for each spin and each
+  orbital interval \([l,h]\). Its endpoints are
+  \(n_{\min}=\min\{n:\exists\mathbf k, E_{n\mathbf k}\ge l\}\) and
+  \(n_{\max}=\max\{n:\exists\mathbf k, E_{n\mathbf k}\le h\}\).
+  Include every index from \(n_{\min}\) through \(n_{\max}\), inclusively,
+  at every k of that spin. This can include states outside the energy interval
+  at individual k points. For multiple intervals, form each envelope separately,
+  then take their union and remove duplicates; do not fill gaps between envelopes.
+  Multi-interval B is a preserved LibRPA generalization: the pinned DMFT source
+  accepts only one interval, so native DMFT multiwindow equivalence is not claimed.
+- Explicit A/B band lists continue to select exactly the supplied KS indices,
+  without either energy-window rule.
+
+### DMFT-default atomic-seed frame
+
+There is one atomic-seed construction, with no algorithm switch. At each spin/k,
+let T contain the configured complete parent seeds in the supplied AO basis and
+let C_B contain the selected original KS columns. Using the same overlap S as
+those coefficients, construct
+
+$$
+T_0=T(T^\dagger S T)^{-1/2},\qquad
+X=C_B C_B^\dagger S T_0,\qquad
+\Phi_{\rm parent}=X(X^\dagger S X)^{-1/2}.
+$$
+
+The first symmetric Lowdin normalization is global across **all configured
+parent columns**, not separately by atom, site or shell. The second is the
+metric polar normalization after projection. Both precede any output-subset
+selection. Existing Gram/metric rank, condition and residual thresholds remain
+in force; the construction does not discard deficient directions or relax gates.
+
+`crpa_parent_orbitals` selects `s`, `p`, `sp`, `d`, `dp`, `eg` or `t2g` seeds;
+`crpa_output_orbitals` selects columns from the completed common frame. Thus
 `d|dp` and `eg|dp` retain columns of the jointly normalized d+p frame. The
 first radial shell is used; `eg` and `t2g` refer to the global Cartesian axes.
 `sp` combines `s, pz, px, py` on each correlated atom in one output site, retaining
@@ -108,6 +144,23 @@ orbitals. Selecting `s` or `p` from an `sp` parent retains columns of that same
 jointly normalized frame, rather than constructing separate local frames.
 An explicit ligand species prevents spectator atoms such as Li or Sr from
 being interpreted as oxygen.
+
+Exact compatibility with the DMFT-default frame requires T to be the **actual
+DMFT correlated seed set**, together with matching B, C, S, ordering and basis
+conventions. Matching shell names or energy endpoints alone is insufficient.
+In particular, a `d|dp` output is not generally the DMFT frame built from d-only
+seeds; adding ligand seeds changes both full-parent normalizations. The equations
+also apply to LibRPA spinors with the lifted metric, but do not establish native
+SOC support in the pinned DMFT consumer.
+
+**Changed-behavior compatibility note:** this replaces the earlier projection of
+raw atomic trials followed only by polar normalization. Initial frames, default
+untracked frames and QSGW atomic-seed rebuilds now use the equations above; B
+energy windows now use the per-spin global-k envelopes. Reusing an old input
+can therefore change the frame, local tensors and orbital-weight response even
+though no option was added. The weighted-transition formula, Dyson screening
+and full-response/GW equations are unchanged. Earlier results are not made
+DMFT-gauge results merely by sharing orbital labels.
 
 An example using the existing AFM NiO d|dp windows is:
 
@@ -146,9 +199,9 @@ character weighting or modified eigenvalues enter the response.
 Set `crpa_response_mode = orbital_weights` to define the excluded response from
 the **actual output frame**, rather than a binary A window. Supply only B
 (`crpa_orbital_windows_ha` or `crpa_orbital_bands`) and the parent/output orbitals;
-omit both `crpa_response_windows_ha` and `crpa_response_bands`. The NAO trials
-are still projected into B and jointly Lowdin normalized. No Wannier
-localization or new physical eigenproblem is introduced.
+omit both `crpa_response_windows_ha` and `crpa_response_bands`. The same
+full-parent DMFT-default atomic-seed construction above supplies the frame.
+No Wannier localization or new physical eigenproblem is introduced.
 
 For each physical spin and k, the output frame obeys
 \(\Phi^\dagger S\Phi=I\). Its endpoint probabilities are
@@ -167,7 +220,7 @@ a factor \(w_{n\mathbf k}w_{m\mathbf{k+q}}\) in Pd. Pr therefore uses
 analytic optical head and wings. KS poles, physical occupations, density
 vertices and the full GW response are unchanged. Small positive probabilities
 are retained continuously; there is no character threshold or filling of band-index
-holes. Validated roundoff above one alone is clipped to one.
+holes in the response weights. Validated roundoff above one alone is clipped to one.
 
 For NiO d|dp, for example:
 
@@ -187,8 +240,8 @@ energy-window exclusion, even when its windows are numerically identical.
 Collinear magnetic and full SOC states are supported within the existing
 even-frequency response scope. Explicit q-star symmetry can be used when the
 chosen weighted target preserves that group, as described below.
-By default QSGW rebuilds atomic-trial frames from current C when cRPA is requested.
-B retains its supplied window/list rule.
+By default QSGW rebuilds the DMFT-default atomic-seed frame from current C and S
+when cRPA is requested. B retains its supplied envelope/list rule.
 
 For iteration with an explicitly reviewed, sufficiently wide candidate B, enable
 
@@ -197,10 +250,13 @@ crpa_track_orbitals = true
 crpa_tracking_min_capture = 0.99
 ```
 
-The first frame uses the declared atomic trials. Subsequent frames transport the
-complete previous parent, including ligand columns, through the current KS B:
+The first frame uses the declared atomic seeds with both normalizations above.
+Subsequent frames transport the complete previous orthonormal parent, including
+ligand columns, through the current KS B:
 `X = C_B C_B^dagger S Phi_previous`, followed by metric polar normalization.
-The orbital dimension and labels stay fixed while KS band character may reorder.
+This transport is unchanged; it does not reapply the atomic-seed normalization
+to the previous parent. The orbital dimension and labels stay fixed while KS
+band character may reorder.
 Every previous parent direction must retain at least the stated probability,
 measured by the smallest eigenvalue of `X^dagger S X`. Original Gram/metric
 rank and condition gates remain in force. A loss requires a wider reviewed B;
@@ -216,6 +272,9 @@ Tracking writes `crpa_tracking.dat` with each output state and a `.crpa` compani
 to the QSGW checkpoint. Keep that companion for continuation: the model definition,
 parent dimensions, iteration and complete checkpoint eigenvalues are checked.
 Restarting a tracked trajectory without its parent record is rejected.
+A genuinely old tracked checkpoint retains its saved parent and its provenance;
+continuing it does not retroactively establish a DMFT-default gauge unless its
+initial frame already matched. No checkpoint-format or lifecycle change is implied.
 
 Species labels follow the numeric species order in the structure input.
 `crpa_overlap_file` is a native S(R) CSR file, relative to `input_dir`.
@@ -362,9 +421,12 @@ a double-counting functional, impose AFM equivalence, or initialize an impurity
 solver. Mixed-angular-momentum `sp` sites require a custom DMFT shell definition.
 
 For SOC, set `use_spinor_wfc = true`. Each spatial trial is lifted to both
-spin components, projected into the original full-spinor B states, and jointly
-normalized in the metric `I_spinor tensor S`. A p site therefore has six columns,
-a d site ten, and an sp site eight. Within each site, up trials precede down
+spin components; the complete lifted parent is first metric-Lowdin normalized,
+then projected into the original full-spinor B states and metric polar normalized
+in `I_spinor tensor S`. A p site therefore has six columns,
+a d site ten, and an sp site eight. This is LibRPA numerical spinor support,
+not a claim of native SOC support in the pinned DMFT consumer.
+Within each site, up trials precede down
 trials; these labels identify the trial orientation and are not conserved spin
 quantum numbers. The response has one channel of occupied spinor states with
 occupation at most one, without an additional factor of two. It retains all
@@ -542,10 +604,12 @@ Do not explicitly specify both selector forms for the same A or B.
 `crpa_interval = 1` evaluates every entering electronic state. To sample every
 second state, set `crpa_interval = 2`. The final state is always evaluated,
 including when it does not fall on the interval. Ordinary QSGW supplies its
-current E, C and occupations; each selected calculation rebuilds the model
-frame and Pd from that state. The overlap, atomic trial definition and input
-selection rule remain fixed. An energy-window rule may select different bands
-as energies move; explicit band indices retain the stated indices.
+current E, C and occupations; without tracking, each selected calculation
+rebuilds the DMFT-default atomic-seed frame and Pd from that state. With tracking,
+it uses the transported full parent described above. The overlap, atomic seed
+definition and input selection rule remain fixed. As energies move, B envelopes
+are recomputed per spin across all k, while A windows remain pointwise masks;
+explicit band indices retain the stated indices.
 
 Outputs are written below `output_dir/crpa/state_0000`, `state_0001`, etc.
 State 0 is the initial reference; update 1 produces state 1. Metadata records

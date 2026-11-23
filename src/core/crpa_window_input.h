@@ -15,19 +15,28 @@ struct CrpaWindowOptions
     std::string correlated_species;
     std::string ligand_species;
     //! Parent frame and output subset: s, p, sp, d, dp, eg, or t2g, in the Cartesian frame.
-    //! d|dp and eg|dp select columns after joint d+p polar normalization.
+    //! Atomic seeds T are globally metric-Lowdin normalized over the complete parent
+    //! before projection into B and metric polar normalization; output selection is last.
+    //! Thus d|dp and eg|dp retain joint d+p columns, not a DMFT d-only seed frame.
     std::string parent_orbitals = "d";
     std::string output_orbitals = "d";
     bool use_orbital_weights = false;
-    //! Inclusive absolute-Hartree bounds, stored as lower/upper pairs.
+    //! Inclusive absolute-Hartree lower/upper pairs, never Fermi-relative offsets.
+    //! A is a pointwise spin/k energy mask, with no band-envelope filling.
     std::vector<double> response_windows_ha;
+    //! B uses each interval's per-spin global-k band-index envelope at every k:
+    //! lowest n with any E_nk >= lo through highest n with any E_nk <= hi.
+    //! Multiple envelopes are unioned/deduplicated, without filling gaps between them.
+    //! This preserves LibRPA multi-interval input; pinned DMFT has one interval only.
     std::vector<double> orbital_windows_ha;
     //! Explicit zero-based KS indices, identical for all spin/k points.
     //! Each list is mutually exclusive with the corresponding energy windows.
     std::vector<int> response_bands;
     std::vector<int> orbital_bands;
-    //! Optional previous parent Phi[spin][k], transported into the declared B.
-    //! This tracks the complete parent (including ligands), never just output d.
+    //! Optional previous orthonormal parent Phi[spin][k], transported into current B.
+    //! This tracks the complete parent (including ligands), never just output d;
+    //! it is not reinitialized by atomic-seed normalization. DMFT-gauge provenance
+    //! requires a matching initial state, also for genuinely old tracked checkpoints.
     std::vector<std::vector<ComplexMatrix>> previous_parent_spin_k;
     double tracking_min_capture = 0.99;
     double gram_abs = 1.0e-12;
@@ -51,13 +60,14 @@ struct CrpaWindowBuildResult
     std::vector<std::vector<double>> parent_capture_min;
     //! Phi[channel][k], with component-major spinor AO rows for SOC.
     std::vector<std::vector<ComplexMatrix>> orbitals_spin_k;
-    //! Original-KS state indices [spin][k][selected band], independently selected.
+    //! Original-KS indices [spin][k][selected band]: pointwise A, envelope/list B.
     std::vector<std::vector<std::vector<int>>> response_bands;
     std::vector<std::vector<std::vector<int>>> orbital_bands;
     //! Endpoint probabilities from the actual output frame; empty in binary mode.
     std::vector<std::vector<std::vector<double>>> response_weights;
 };
 
+//! Pointwise energy masks for response A; not the global-k envelope rule for B.
 std::vector<std::vector<std::vector<int>>> crpa_bands_in_energy_windows(
     const MeanField& meanfield, const std::vector<double>& edges_ha);
 
@@ -68,8 +78,12 @@ ComplexMatrix crpa_spinor_overlap(const ComplexMatrix& overlap, int n_spinor);
  * Atomic types index species_labels; unrelated species remain spectators.
  * Only the first radial shell for each selected angular momentum is used.
  * Spatial S(k) and the scalar/spinor eigenvectors share the supplied basis convention.
- * SOC uses one jointly normalized spinor frame, not separate physical-spin frames.
- * Response window A never participates in construction of output window B.
+ * With no previous parent: T0=T(T^dagger S T)^(-1/2), X=C_B C_B^dagger S T0,
+ * Phi=X(X^dagger S X)^(-1/2), all over the complete configured parent.
+ * Exact DMFT-default compatibility requires the same actual correlated seeds T,
+ * B and basis/metric conventions; shell labels or output subsets alone do not suffice.
+ * SOC applies this algebra in the lifted metric, not a claim of native DMFT SOC support.
+ * Response window A never participates in construction of orbital space B.
  */
 CrpaWindowBuildResult build_crpa_window_input(
     const AtomicBasis& basis, const BasisConvention& convention, const std::vector<int>& atom_types,

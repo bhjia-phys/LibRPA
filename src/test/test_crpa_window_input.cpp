@@ -24,6 +24,232 @@ double distance(const ComplexMatrix& left, const ComplexMatrix& right)
     return std::sqrt(result);
 }
 
+// Closed 2x2 positive-Hermitian inverse root, independent of the production
+// eigensolver/Lowdin path: G^(1/2)=(G+sqrt(det G) I)/sqrt(tr G+2 sqrt(det G)).
+ComplexMatrix inverse_root_2(const ComplexMatrix& gram)
+{
+    require(gram.nr == 2 && gram.nc == 2, "analytic control needs two parent columns");
+    const double determinant = std::real(gram(0, 0) * gram(1, 1) - gram(0, 1) * gram(1, 0));
+    require(determinant > 0, "analytic control lost a parent direction");
+    const double root_det = std::sqrt(determinant);
+    const double scale = std::sqrt(std::real(gram(0, 0) + gram(1, 1)) + 2 * root_det);
+    const auto a = gram(0, 0) + root_det;
+    const auto d = gram(1, 1) + root_det;
+    const auto denominator = a * d - gram(0, 1) * gram(1, 0);
+    ComplexMatrix result(2, 2);
+    result(0, 0) = scale * d / denominator;
+    result(1, 1) = scale * a / denominator;
+    result(0, 1) = -scale * gram(0, 1) / denominator;
+    result(1, 0) = -scale * gram(1, 0) / denominator;
+    return result;
+}
+
+ComplexMatrix band_columns(const ComplexMatrix& coefficients, const std::vector<int>& bands)
+{
+    ComplexMatrix selected(coefficients.nr, bands.size());
+    for (int row = 0; row < selected.nr; ++row)
+        for (int col = 0; col < selected.nc; ++col)
+            selected(row, col) = coefficients(row, bands[col]);
+    return selected;
+}
+
+void test_dmft_frame_in_incomplete_complex_window()
+{
+    // Two X atoms supply one s trial each. Normalize their metric overlap
+    // jointly, not site by site; Y's two radial s shells remain spectators.
+    AtomicBasis basis(std::vector<std::size_t>{1, 1, 2});
+    basis.set_l_shells({{0}, {0}, {0, 0}});
+    BasisConvention convention;
+    convention.bloch_phase = -1;
+    convention.bloch_ratom = 0;
+    convention.order = LIBRPA_ANGULAR_ORDER_ABS_PM;
+    convention.coeff_m_negative = LIBRPA_RSH_COEFF_M_1;
+    convention.coeff_m_positive = LIBRPA_RSH_COEFF_1_M;
+    PeriodicBoundaryData pbc;
+    pbc.kfrac_list = {{0, 0, 0}, {.5, 0, 0}};
+    pbc.Rlist = {{0, 0, 0}, {1, 0, 0}};
+    std::vector<ComplexMatrix> overlaps, inverse_roots;
+    for (int k = 0; k < 2; ++k)
+    {
+        const double coupling = .39 + .08 * k;
+        const auto phase = std::polar(1.0, .73 + .21 * k);
+        ComplexMatrix s(4, 4), inverse(4, 4);
+        s.set_as_identity_matrix();
+        inverse.set_as_identity_matrix();
+        s(0, 1) = coupling * phase;
+        s(1, 0) = std::conj(s(0, 1));
+        const double plus = 1 / std::sqrt(1 + coupling);
+        const double minus = 1 / std::sqrt(1 - coupling);
+        inverse(0, 0) = inverse(1, 1) = (plus + minus) / 2;
+        inverse(0, 1) = (plus - minus) / 2 * phase;
+        inverse(1, 0) = std::conj(inverse(0, 1));
+        overlaps.push_back(s);
+        inverse_roots.push_back(inverse);
+    }
+    MeanField mf(2, 2, 4, 4);
+    for (int spin = 0; spin < 2; ++spin)
+        for (int k = 0; k < 2; ++k)
+        {
+            ComplexMatrix q(4, 4);
+            q.set_as_identity_matrix();
+            for (int step = 0; step < 3; ++step)
+            {
+                const int first[] = {0, 1, 0};
+                const int second[] = {3, 2, 1};
+                const int i = first[step], j = second[step];
+                const double angle = .37 + .16 * step + .07 * spin + .03 * k;
+                const auto phase = std::polar(1.0, .41 + .23 * step + .11 * spin);
+                ComplexMatrix rotation(4, 4);
+                rotation.set_as_identity_matrix();
+                rotation(i, i) = rotation(j, j) = std::cos(angle);
+                rotation(i, j) = std::sin(angle) * phase;
+                rotation(j, i) = -std::sin(angle) * std::conj(phase);
+                q = q * rotation;
+            }
+            mf.get_eigenvectors()[spin][0][k] = transpose(inverse_roots[k] * q, false);
+            for (int band = 0; band < 4; ++band)
+            {
+                mf.get_eigenvals()[spin](k, band) = -.8 + .63 * band + .09 * spin + .04 * k;
+                const double occupation[] = {1, .75, .25, 0};
+                mf.get_weight()[spin](k, band) = occupation[band] / 2;
+            }
+        }
+    CrpaWindowOptions options;
+    options.correlated_species = "X";
+    options.parent_orbitals = options.output_orbitals = "s";
+    options.response_bands = {0, 1};
+    options.orbital_bands = {0, 1, 2};  // Incomplete B: three of four KS states.
+    auto model = prepare_crpa_model(basis, convention, {0, 0, 1}, {"X", "Y"}, overlaps, pbc,
+                                    mf, options);
+    const auto snapshot = snapshot_crpa_model(model, mf);
+    require(snapshot.parent_sites.size() == 2 && snapshot.output_sites.size() == 2 &&
+                snapshot.parent_sites[0].atom_index == 0 &&
+                snapshot.parent_sites[1].atom_index == 1 &&
+                snapshot.output_columns == std::vector<int>({0, 1}),
+            "DMFT frame changed configured parent sites or added a spectator ligand");
+    ComplexMatrix trials(4, 2), identity(2, 2);
+    trials(0, 0) = trials(1, 1) = 1;
+    identity.set_as_identity_matrix();
+    for (int spin = 0; spin < 2; ++spin)
+        for (int k = 0; k < 2; ++k)
+        {
+            const auto& state = snapshot.spin_k[spin][k];
+            const auto& s = overlaps[k];
+            const auto cb = band_columns(state.coefficients, options.orbital_bands);
+            const auto l = inverse_root_2(transpose(trials, true) * s * trials);
+            const auto seed = trials * l;
+            require(distance(transpose(seed, true) * s * seed, identity) < 2e-12,
+                    "independent global parent normalization is not an isometry");
+            const auto a = transpose(cb, true) * s * seed;
+            const auto polar_a = a * inverse_root_2(transpose(a, true) * a);
+            const auto x = cb * a;
+            const auto phi = x * inverse_root_2(transpose(x, true) * s * x);
+            require(distance(state.parent_phi, phi) < 2e-11 &&
+                        distance(state.output_phi, phi) < 2e-11,
+                    "actual cRPA Phi differs from the independently normalized DMFT frame");
+            require(distance(transpose(cb, true) * s * state.parent_phi, polar_a) < 2e-11,
+                    "band-to-local frame is not polar(C_B^dagger S T L)");
+            ComplexMatrix h(2, 2), density(2, 2);
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j)
+                    for (int band = 0; band < 3; ++band)
+                    {
+                        const auto product = std::conj(polar_a(band, i)) * polar_a(band, j);
+                        h(i, j) += product * state.energies[band];
+                        const double occupation[] = {1, .75, .25};
+                        density(i, j) += product * occupation[band];
+                    }
+            require(distance(state.parent_h, h) < 2e-11 && distance(state.output_h, h) < 2e-11,
+                    "projected H differs from the independent DMFT band-space contraction");
+            require(distance(state.parent_density, density) < 2e-11 &&
+                        distance(state.output_density, density) < 2e-11,
+                    "projected density differs from the independent DMFT occupations");
+            const auto all_p = transpose(state.coefficients, true) * s * phi;
+            require(distance(transpose(state.parent_projector, true), all_p) < 2e-11,
+                    "snapshot projector has the wrong DMFT adjoint convention");
+
+            // Both frames are orthonormal and span the same projected trials,
+            // but missing the initial L changes their gauge in incomplete B.
+            const auto raw_x = cb * (transpose(cb, true) * s * trials);
+            const auto raw_phi = raw_x * inverse_root_2(transpose(raw_x, true) * s * raw_x);
+            require(distance(raw_phi, phi) > 1e-3,
+                    "incomplete-window control cannot detect a missing initial Lowdin step");
+            const auto connection = transpose(raw_phi, true) * s * phi;
+            require(distance(transpose(connection, true) * connection, identity) < 2e-11 &&
+                        distance(connection, identity) > 1e-3,
+                    "raw-trial negative control does not isolate a nontrivial gauge change");
+        }
+}
+
+void test_spin_resolved_band_envelopes_and_pointwise_response()
+{
+    AtomicBasis basis(std::vector<std::size_t>{1, 1, 6});
+    basis.set_l_shells({{0}, {0}, {0, 2}});
+    BasisConvention convention;
+    convention.bloch_phase = -1;
+    convention.bloch_ratom = 0;
+    convention.order = LIBRPA_ANGULAR_ORDER_ABS_PM;
+    convention.coeff_m_negative = LIBRPA_RSH_COEFF_M_1;
+    convention.coeff_m_positive = LIBRPA_RSH_COEFF_1_M;
+    ComplexMatrix s(8, 8), c(8, 8), trials(8, 2);
+    s.set_as_identity_matrix();
+    trials(0, 0) = trials(1, 1) = 1;
+    for (int row = 0; row < 8; ++row)
+        for (int band = 0; band < 8; ++band)
+            c(row, band) = std::polar(1 / std::sqrt(8.0), 2 * std::acos(-1.0) * row * band / 8);
+    // Band 5 (spin 0) / 6 (spin 1) jumps across [2.7,3.2]: no k is
+    // inside, yet the separate exists-k lower/upper predicates retain it in B.
+    // A union of pointwise memberships must therefore fail, even across all k.
+    const double energies[2][2][8] = {
+        {{-2, -.2, .2, 1, 2, 3.4, 3.8, 5}, {-3, -1, -.1, .3, 2, 2.5, 3, 4}},
+        {{-4, -2, -.2, .1, 1, 2, 3.4, 4}, {-3, -2, -1, -.1, .3, 1.8, 2.5, 3}}};
+    MeanField mf(2, 2, 8, 8);
+    for (int spin = 0; spin < 2; ++spin)
+        for (int k = 0; k < 2; ++k)
+        {
+            mf.get_eigenvectors()[spin][0][k] = transpose(c, false);
+            for (int band = 0; band < 8; ++band)
+                mf.get_eigenvals()[spin](k, band) = energies[spin][k][band];
+        }
+    CrpaWindowOptions options;
+    options.correlated_species = "X";
+    options.parent_orbitals = options.output_orbitals = "s";
+    for (bool disjoint : {false, true})
+    {
+        // Reversed interval order must still give a sorted, unique band union.
+        options.orbital_windows_ha = options.response_windows_ha =
+            disjoint ? std::vector<double>{2.7, 3.2, -.2, .3} : std::vector<double>{-.2, .3};
+        const auto result = build_crpa_window_input(basis, convention, {0, 0, 1}, {"X", "Y"},
+                                                    {s, s}, {{0, 0, 0}, {.5, 0, 0}}, mf, options);
+        const std::vector<std::vector<int>> envelopes =
+            disjoint ? std::vector<std::vector<int>>{{1, 2, 3, 5, 6}, {2, 3, 4, 6, 7}}
+                     : std::vector<std::vector<int>>{{1, 2, 3}, {2, 3, 4}};
+        const std::vector<std::vector<std::vector<int>>> pointwise =
+            disjoint ? std::vector<std::vector<std::vector<int>>>{{{1, 2}, {2, 3, 6}},
+                                                                 {{2, 3}, {3, 4, 7}}}
+                     : std::vector<std::vector<std::vector<int>>>{{{1, 2}, {2, 3}},
+                                                                 {{2, 3}, {3, 4}}};
+        for (int spin = 0; spin < 2; ++spin)
+            for (int k = 0; k < 2; ++k)
+            {
+                require(result.orbital_bands[spin][k] == envelopes[spin],
+                        "B must use the per-spin cross-k envelope union without bridging gaps");
+                require(result.response_bands[spin][k] == pointwise[spin][k],
+                        "A must retain pointwise original-transition energy membership");
+                const auto cb = band_columns(c, envelopes[spin]);
+                const auto x = cb * (transpose(cb, true) * trials);
+                const auto expected = x * inverse_root_2(transpose(x, true) * x);
+                require(distance(result.parent_orbitals_spin_k[spin][k], expected) < 2e-11,
+                        "actual B orbitals differ from the independent envelope projection");
+                const auto ca = band_columns(c, pointwise[spin][k]);
+                const auto point_x = ca * (transpose(ca, true) * trials);
+                const auto point_phi = point_x * inverse_root_2(transpose(point_x, true) * point_x);
+                require(distance(expected, point_phi) > 1e-2,
+                        "cross-k numerical control cannot distinguish B from pointwise A");
+            }
+    }
+}
+
 void test_independent_windows_spin_frames_and_spectator()
 {
     // Li(s), Co(d), O(p): the Li species must never become a ligand site.
@@ -551,6 +777,8 @@ int main()
 {
     try
     {
+        test_dmft_frame_in_incomplete_complex_window();
+        test_spin_resolved_band_envelopes_and_pointwise_response();
         test_independent_windows_spin_frames_and_spectator();
         test_explicit_bands_across_overlapping_energy_ranges();
         test_common_sp_frame_with_cross_shell_overlap();

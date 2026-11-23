@@ -611,13 +611,29 @@ void librpa_set_qsgw_input(LibrpaQsgwTask*, const LibrpaQsgwInput* root_input);
      * Initialize with librpa_init_crpa_input before assigning fields. All input
      * values and array contents must be replicated identically on every rank of
      * the handler communicator and remain valid until the collective call returns.
-     * Energy windows use inclusive absolute-Hartree lower/upper pairs.
-     * B selects the KS space used to project atomic trials. Provide exactly one
-     * B window array or explicit band list. With use_orbital_weights OFF, also
-     * provide an independent A selector for both branches of Pd. With it ON,
-     * provide no A selector: the output frame defines endpoint probabilities.
+     * Energy windows use inclusive absolute-Hartree lower/upper pairs, not
+     * Fermi-relative offsets. A windows are pointwise spin/k energy masks.
+     * Each B interval [lo,hi] instead selects, per spin, the global-k band-index
+     * envelope from the lowest n with any E_nk >= lo through the highest n with
+     * any E_nk <= hi, inclusive, shared by every k of that spin. Multiple interval
+     * envelopes are unioned/deduplicated, never filled across intervening gaps.
+     * This is a LibRPA generalization; pinned DMFT has only one interval.
+     * Provide exactly one B window array or explicit band list. With
+     * use_orbital_weights OFF, also provide an independent A selector for both
+     * branches of Pd. With it ON, provide no A selector: the output frame defines
+     * endpoint probabilities. Explicit lists retain their exact index selection.
+     * With no previous parent, the single DMFT-default seed algorithm is
+     * T0=T(T^dagger S T)^(-1/2), X=C_B C_B^dagger S T0,
+     * Phi=X(X^dagger S X)^(-1/2), globally over the complete configured parent;
+     * output_orbitals selects columns only after both normalizations.
+     * Exact DMFT compatibility requires T to equal the actual DMFT correlated
+     * seeds and matching B/C/S/basis conventions. A d|dp subset is not generally
+     * a DMFT d-only seed frame. Existing rank/condition/residual gates apply.
      * Species labels follow the zero-based type indices passed to librpa_set_atoms.
-     * Scalar output uses each spin's parent frame; SOC uses one full spinor frame.
+     * Scalar output uses each spin's parent frame; SOC uses one full spinor frame
+     * in the lifted metric. This does not establish native DMFT SOC support.
+     * Frame/B changes can change local tensors and weighted Pd; the transition
+     * weighting formula, Dyson screening and full-response equations are unchanged.
      */
     typedef struct
     {
@@ -660,9 +676,13 @@ void librpa_set_qsgw_input(LibrpaQsgwTask*, const LibrpaQsgwInput* root_input);
         LibrpaSwitch use_orbital_weights;
         /** Optional previous metric-orthonormal parent Phi, packed as
          * [spin][k][component-major AO][parent column][real/imag]. A positive
-         * n_previous_parent enables transport through the declared current B.
+         * n_previous_parent enables unchanged transport X=C_B C_B^dagger S Phi
+         * followed by metric polar normalization, without reapplying seed Lowdin.
          * The caller owns the reference; the original KS states are unchanged.
-         * A zero count retains the original atomic-trial construction. */
+         * A zero count uses the DMFT-default atomic-seed construction above,
+         * including initial/default/rebuilt QSGW frames. A genuinely old tracked
+         * checkpoint is not DMFT-gauge unless its initial frame already matched;
+         * restoring the previous parent does not change its provenance. */
         int n_previous_parent;
         const double* previous_parent_phi_ri;
         /** Minimum retained probability of every previous parent direction.
