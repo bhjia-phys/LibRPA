@@ -392,6 +392,83 @@ the two off-diagonal means are zero for a one-orbital frame. The continuation AP
 `librpa_continue_crpa` returns an owned result for arbitrary upper-half-plane
 queries, including zero. These numerical operations are noncollective.
 
+### Standalone DMFT cRPA export
+
+For the inspected DMFT cRPA file interface, add the following to a working
+**standalone, fixed-donor** screening input:
+
+```text
+task = crpa
+crpa_output_format = dmft
+crpa_output_model = true
+crpa_output_static = true
+crpa_analysis_only = false
+```
+
+`dmft` extends the existing output-format choice; it is not another projector
+or response mode. It keeps the native NPZ archives and existing text diagnostics,
+including the complete complex native U tensors and continuation status. After
+`crpa_model.npz` is finished, the root rank validates readiness and additionally
+publishes the following directory atomically:
+
+```text
+output_dir/dmft_export/crpa/
+    space.json
+    projectors.dat
+    Uijkl_impurity0.dat
+    UJ.dat
+```
+
+An existing `dmft_export` package or `dmft_export.pending` staging directory is
+refused before native or analysis outputs can be replaced, so a previous package
+cannot become paired with newly overwritten model data. For a fresh destination,
+later readiness failure leaves the already written native diagnostics available
+and fails the export collectively; no ready package is published when checks
+fail. Analysis-only runs, disabled model/static output and
+shared `crpa_enabled` G0W0/QSGW states are
+rejected for this format. The donor is the fixed supplied electronic state, not
+necessarily DFT: loading a current-HR or QSGW snapshot into a standalone run does
+not turn it into a DFT donor or a coupled-state export.
+
+The first export supports **non-SOC, nonmagnetic scalar input only**
+(`n_spinor = 1`, `n_spins = 1`), exactly one output site with 1–7 spatial orbitals
+and one singleton impurity with id zero. It does not infer equivalent sites,
+merge impurities, average magnetic spin frames or lift a spinor tensor into a
+scalar shell. B must be the same contiguous band-index range at every k.
+The writer uses the actual final
+output projector, not reconstructed atomic trials: the exported band-by-local
+matrix is the conjugate transpose of native local-by-band P. It checks full
+rank/orthonormality and agreement with native projected H and density using the
+same E and occupations. It does not widen B, repair row-truncated projectors,
+change the local gauge or add square-root k weights.
+
+Static output must be the accepted zero-frequency continuation, with every
+entry's numerical status clear. The first positive imaginary node, bare v,
+fully screened W, or an average over flagged entries is not a substitute.
+`Uijkl_impurity0.dat` preserves the complete complex spatial static tensor in eV,
+with the density-to-fermion permutation `V_ijkl = U_ik,jl`; it is not the generic
+DMFT root-level real spin-orbital tensor file. `UJ.dat` supplies the intraorbital
+U and distinct-orbital exchange J averages in eV for compatibility and
+double-counting (DC). This scalar reduction loses tensor anisotropy; it does not
+impose a new approximation on the retained native tensor. **The current DMFT
+cRPA caller consumes U/J, not this full spatial tensor as its solver interaction.**
+A separate, explicitly compatible tensor/solver and DC route is required before
+claiming full-tensor DMFT.
+
+File publication is not sufficient to run DMFT. The consumer must use the same
+actual selected band rows, k-point order and weights, eigenvalues, occupations,
+Fermi reference, Bloch phases/degenerate gauge, local orbital ordering and
+correlated-atom/shell/magnetic/symmetry metadata. In particular, DMFT's
+Fermi-relative window must select exactly the exported B rows; LibRPA's input
+windows use absolute Hartree energies. Matching energy endpoints or orbital
+labels alone proves neither the band selection nor the gauge. Imported
+projectors do not supply all remaining donor inputs or choose a DC functional.
+Accepted numerical continuation and projector checks are not a physical
+convergence, passivity or causality certificate, and this export does not claim
+a complete solver integration or a validated material DMFT calculation.
+
+### Library iteration and other model consumers
+
 For an iterative library calculation, create and prepare a public QSGW task
 before supplying the full-grid cRPA overlap. Initialize
 `LibrpaQsgwCrpaControls` with `librpa_init_qsgw_crpa_controls`, then attach it

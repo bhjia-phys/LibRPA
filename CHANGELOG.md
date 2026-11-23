@@ -12,6 +12,18 @@
 
 ### Added
 
+- Added opt-in driver `crpa_output_format = dmft` for standalone fixed-donor
+  `task = crpa`. It preserves native NPZ/text diagnostics before checking export
+  readiness and additionally publishes `space.json`, `projectors.dat`,
+  `Uijkl_impurity0.dat` and `UJ.dat` under `dmft_export/crpa/`.
+  The initial scope is non-SOC, nonmagnetic, one output
+  site/impurity with consistent contiguous B, matching final projectors/one-body
+  data and accepted all-entry static continuation. Existing export destinations
+  are refused. The full complex tensor is retained; U/J is a compatibility/DC
+  reduction, not full-tensor consumption by the current DMFT cRPA path. Matching
+  donor band/k/gauge/metadata and separate physical convergence remain required.
+  No numerical options ABI or response/continuation method is changed.
+
 - Added `LIBRPA_THIRDPARTY_ARCHIVE_DIR` for archive storage, `LIBRPA_THIRDPARTY_DOWNLOAD`, and separate download and source-preparation scripts with archive SHA-256 verification. Prepared sources stay in each checkout's `thirdparty/src/`. Local source edits are preserved with an `unpinned` warning.
 - Added `LIBDDLA_SOURCE_DIR`, `GREENX_SOURCE_DIR` and `ELPA_SOURCE_DIR` for local source builds, pristine LibComm/greenX/ELPA overlays, parent dependency targets, and dependency source summaries. Added `GREENX_PATH` for installations, with compatibility warnings for prebuilt greenX, ELPA and LibDDLA. Rejected ambiguous source/installation paths.
 - Added opt-in AAA and ridge analytic continuation for GW/QSGW/cRPA, retaining

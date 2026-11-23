@@ -1,4 +1,5 @@
 #include "crpa_model_output.h"
+#include "crpa_dmft_output.h"
 
 #include <algorithm>
 #include <cmath>
@@ -573,5 +574,8 @@ void write_crpa_model(const LibrpaCrpaResult* result, const std::string& directo
         }
     }
     archive.finish();
+    // Preserve all native diagnostics even when the additional DMFT readiness checks fail.
+    if (driver_params.crpa_output_format == "dmft")
+        write_crpa_dmft(result, continued.get(), directory);
 }
 }  // namespace driver

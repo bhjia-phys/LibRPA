@@ -4,7 +4,9 @@
 Reuse the bundled four-state full-BZ SOC model without another dataset archive.
 Fractional response weights must give U distinct from both bare V and full W.
 Two current-HR QSGW updates are compared with a one-plus-one restart and with
-one/four-rank runs. These are finite-model controls, not material acceptance.
+one/four-rank runs. A synthetic scalar two-s+p model additionally checks the
+complete DMFT export in the same one/four-rank workflow. These are finite-model
+controls, not material acceptance.
 """
 
 import argparse
@@ -129,6 +131,210 @@ def compare_interactions(reference, actual):
     return errors
 
 
+def scalar_dmft_dataset(directory, complex_frame=False):
+    """Generate an explicitly synthetic two-s+p scalar model, not a material.
+
+    The isolated last p AO has zero RI vertices, so the full export must retain
+    structural zeros. Complex Bloch phases distinguish P adjoints; an optional
+    complex occupied/empty mixing additionally makes the spatial frame/tensor
+    complex. That scalar variant breaks orbital time reversal, not spin symmetry;
+    neither variant is a material. The first four AOs mix nontrivially in S/C.
+    """
+    directory.mkdir()
+    rng = np.random.default_rng(8127)
+    a = rng.normal(size=(4, 4))
+    overlap = np.eye(5)
+    overlap[:4, :4] += .12 * (a @ a.T)
+    eigenvalues, vectors = np.linalg.eigh(overlap)
+    invroot = (vectors / np.sqrt(eigenvalues)) @ vectors.T
+    rotation = np.eye(5)
+    rotation[:4, :4] = np.linalg.qr(rng.normal(size=(4, 4)))[0]
+    c = invroot @ rotation
+    if complex_frame:
+        # Mixing an excluded occupied band with an included empty band changes
+        # the projected spatial frame; Bloch phases alone would leave F real.
+        mixing = np.eye(5, dtype=complex)
+        theta = .43
+        mixing[np.ix_([0, 2], [0, 2])] = [
+            [np.cos(theta), 1j * np.sin(theta)],
+            [1j * np.sin(theta), np.cos(theta)],
+        ]
+        c = c @ mixing
+    energies = np.array([-.6, -.25, .3, .55, .9])
+    phases = np.array([[.23, .71, -.37, 1.1, -.62],
+                       [-.41, .17, .93, -.54, .36],
+                       [.57, -.83, .29, .46, -1.03]])
+    coefficients = c[None] * np.exp(1j * phases[:, None, :])
+    np.testing.assert_allclose(c.conj().T @ overlap @ c, np.eye(5), rtol=0, atol=1e-10)
+    (directory / "basis_wfc_out").write_text("1 5 abacus\n1 5\n1 3\n0\n0\n1\n")
+    (directory / "basis_aux_out").write_text("1 3 abacus\n1 3\n1 3\n0\n0\n0\n")
+    lattice = np.eye(3) * 8
+    reciprocal = np.eye(3) * (2 * np.pi / 8)
+    kfrac = np.array([[0, 0, 0], [1/3, 0, 0], [-1/3, 0, 0]])
+    structure = np.r_[lattice, reciprocal]
+    (directory / "stru_out").write_text(
+        "".join(" ".join(f"{v:.17e}" for v in row) + "\n" for row in structure)
+        + "1\n0 0 0 1\n3 1 1\n"
+        + "".join(" ".join(f"{v:.17e}" for v in row) + "\n" for row in kfrac @ reciprocal))
+    bands = "3\n1\n5\n5\n0\n"
+    wavefunctions = ""
+    for k in range(3):
+        bands += f"{k + 1} 1\n"
+        bands += "".join(f"{b + 1} {2 if b < 2 else 0} {e:.17e} {e * HA_TO_EV:.17e}\n"
+                         for b, e in enumerate(energies))
+        wavefunctions += f"{k + 1}\n" + "".join(
+            f"{z.real:.17e} {z.imag:.17e}\n" for z in coefficients[k].ravel())
+    (directory / "band_out").write_text(bands)
+    (directory / "KS_eigenvector_0.dat").write_text(wavefunctions)
+    (directory / "vxc_out").write_text("3\n1\n5\n" + "0 0\n" * 15)
+    (directory / "srs1_nao.csr").write_text(
+        "STEP: 0\nMatrix Dimension of H(R): 5\nMatrix number of R: 1\n0 0 0 25\n"
+        + " ".join(f"({v:.17e},0)" for v in overlap.ravel()) + "\n"
+        + " ".join(str(j) for _ in range(5) for j in range(5)) + "\n0 5 10 15 20 25\n")
+    cs = np.zeros((5, 5, 3))
+    a = rng.normal(size=(4, 4, 3))
+    cs[:4, :4] = .06 * (a + a.transpose(1, 0, 2))
+    (directory / "Cs_data_0").write_text("1 1\n1 1 0 0 0 5 5 3\n" + "".join(
+        f"{v:.17e}\n" for v in cs.ravel()))
+    coulomb = np.array([[2., .2, .1], [.2, 1.6, -.1], [.1, -.1, 1.2]])
+    assert np.linalg.eigvalsh(coulomb).min() > 0
+    text = "3\n"
+    for q in range(3):
+        text += f"3 1 3 1 3 {q + 1} {1/3:.17e}\n"
+        text += "".join(f"{v:.17e} 0\n" for v in coulomb.ravel())
+    for name in ("coulomb_mat_0.txt", "coulomb_cut_0.txt"):
+        (directory / name).write_text(text)
+
+
+def dmft_snapshot(directory, complex_frame=False):
+    """Import actual DMFT products and compare every entry with the native model."""
+    with np.load(directory / "crpa_model.npz") as archive:
+        data = {key: archive[key].copy() for key in archive.files}
+    metadata = json.loads(data["metadata_json"].tobytes().decode())
+    with np.load(directory / metadata["static_file"]) as archive:
+        overlap, kweights = archive["S"].copy(), archive["k_weights"].copy()
+    ns, nk, nb = data["E"].shape
+    assert ns == 1 and metadata["n_spinor"] == 1
+    np.testing.assert_array_equal(data["output_sites"], [[0, 0, 3]])
+    np.testing.assert_array_equal(data["output_columns"], [1, 2, 3])
+    np.testing.assert_array_equal(data["tensor_sites"], [[0, 0, 0]])
+    bands = data["B_bands"][:data["B_offsets"][1]]
+    np.testing.assert_array_equal(bands, [1, 2, 3, 4])
+    for k in range(nk):
+        np.testing.assert_array_equal(
+            data["B_bands"][data["B_offsets"][k]:data["B_offsets"][k + 1]], bands)
+    output = directory / "dmft_export/crpa"
+    space = json.loads((output / "space.json").read_text())
+    sites = space["correlated_atoms"]
+    assert len(sites) == 1 and sites[0]["atom_id"] == sites[0]["impurity_id"] == 0
+    labels = json.loads(data["output_labels_json"].tobytes().decode())
+    assert sites[0]["orbitals"] == labels == ["pz", "px", "py"]
+    pairs = np.loadtxt(output / "projectors.dat", ndmin=2)
+    assert pairs.shape == (ns * nk * len(bands) * 3, 2)
+    imported = (pairs[:, 0] + 1j * pairs[:, 1]).reshape(ns, nk, len(bands), 3)
+    expected = data["output_P"][..., bands].conj().transpose(0, 1, 3, 2)
+    np.testing.assert_allclose(imported, expected, rtol=0, atol=1e-10)
+    assert np.max(abs(imported.imag)) > 1e-3  # Transpose without conjugation must fail.
+    h, rho = np.empty((ns, nk, 3, 3), complex), np.empty((ns, nk, 3, 3), complex)
+    for k in range(nk):
+        s, c = overlap[k], data["C"][0, k]
+        # Reconstruct the complete global sp parent before selecting p rows.
+        trial = np.eye(5)[:, [0, 2, 3, 4]]
+        def invroot(matrix):
+            eigenvalues, vectors = np.linalg.eigh(matrix)
+            assert eigenvalues.min() > 0
+            return (vectors / np.sqrt(eigenvalues)) @ vectors.conj().T
+        t0 = trial @ invroot(trial.conj().T @ s @ trial)
+        cb = c[:, bands]
+        x = cb @ cb.conj().T @ s @ t0
+        parent = x @ invroot(x.conj().T @ s @ x)
+        np.testing.assert_allclose(parent, data["parent_Phi"][0, k], rtol=0, atol=1e-10)
+        np.testing.assert_allclose(data["output_Phi"][0, k], parent[:, 1:4],
+                                   rtol=0, atol=1e-10)
+        np.testing.assert_allclose(data["output_P"][0, k],
+                                   data["parent_P"][0, k, 1:4], rtol=0, atol=1e-10)
+        np.testing.assert_allclose(imported[0, k], cb.conj().T @ s @ parent[:, 1:4],
+                                   rtol=0, atol=1e-10)
+        p = imported[0, k]
+        np.testing.assert_allclose(p.conj().T @ p, np.eye(3), rtol=0, atol=1e-10)
+        h[0, k] = p.conj().T @ (data["E"][0, k, bands, None] * p)
+        rho[0, k] = p.conj().T @ (data["occupations"][0, k, bands, None] * p)
+    np.testing.assert_allclose(h, data["output_H"], rtol=0, atol=1e-10 / HA_TO_EV)
+    np.testing.assert_allclose(rho, data["output_density"], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(np.einsum("k,skab->sab", kweights, h),
+                               data["output_Hlocal_0"], rtol=0, atol=1e-10 / HA_TO_EV)
+    np.testing.assert_allclose(np.einsum("k,skab->sab", kweights, rho),
+                               data["output_density_local_0"], rtol=0, atol=1e-10)
+    assert np.max(abs(h[..., 0, 1])) > 1e-4
+    assert np.max(abs(rho[..., 0, 1])) > 1e-4
+    np.testing.assert_array_equal(data["continued_z"], [0])
+    status = data["continued_status_0_0_0"][0]
+    np.testing.assert_array_equal(status, np.zeros((3, 3, 3, 3), dtype=int))
+    # Static is the continued zero query, never the first positive imaginary node.
+    density_tensor = data["continued_U_0_0_0"][0] * HA_TO_EV
+    assert data["nu"][0] > 0
+    assert np.max(abs(density_tensor - data["U_0_0_0"][0] * HA_TO_EV)) > 1e-8
+    table = np.loadtxt(output / "Uijkl_impurity0.dat", skiprows=1, ndmin=2)
+    assert table.shape == (3**4, 6)
+    indices = np.array(list(np.ndindex(3, 3, 3, 3)))
+    np.testing.assert_array_equal(table[:, :4], indices)
+    fermion = (table[:, 4] + 1j * table[:, 5]).reshape(3, 3, 3, 3)
+    target = density_tensor.transpose(0, 2, 1, 3)
+    np.testing.assert_allclose(fermion, target, rtol=0, atol=1e-10)
+    if complex_frame:
+        assert np.max(abs(target.imag)) > 1e-4  # Dropping/conjugating Im F must fail.
+    zero_entries = np.any(indices == 2, axis=1)
+    np.testing.assert_allclose(table[zero_entries, 4:], 0, rtol=0, atol=1e-10)
+    assert np.max(abs(target - density_tensor)) > 1e-4
+    intra = np.array([fermion[m, m, m, m] for m in range(3)])
+    exchange = np.array([fermion[m, n, n, m] for m in range(3) for n in range(3) if m != n])
+    direct = np.array([fermion[m, n, m, n] for m in range(3) for n in range(3) if m != n])
+    uj = np.loadtxt(output / "UJ.dat", ndmin=2)
+    assert uj.shape == (1, 3)
+    np.testing.assert_allclose([intra.mean().imag, exchange.mean().imag], 0,
+                               rtol=0, atol=1e-10)
+    np.testing.assert_allclose(uj, [[0, intra.mean().real, exchange.mean().real]],
+                               rtol=0, atol=1e-10)
+    assert abs(direct.mean() - (intra.mean() - 2 * exchange.mean())) > 1e-4
+    assert np.ptp(intra.real) > 1e-4  # Not a Kanamori reference in disguise.
+    return {"P": imported, "H_ev": h * HA_TO_EV, "density": rho,
+            "F_ev": fermion, "UJ_ev": uj}, {
+        "projector_rows": len(pairs), "full_tensor_entries": len(table),
+        "retained_zero_entries": int(zero_entries.sum()),
+        "maximum_projector_imaginary": float(np.max(abs(imported.imag))),
+        "maximum_tensor_imaginary_ev": float(np.max(abs(fermion.imag))),
+        "maximum_density_to_fermion_change_ev": float(np.max(abs(target - density_tensor))),
+        "maximum_static_minus_lowest_node_ev": float(np.max(abs(
+            density_tensor - data["U_0_0_0"][0] * HA_TO_EV))),
+        "maximum_static_status": int(status.max()),
+        "non_kanamori_direct_difference_ev": float(abs(
+            direct.mean() - (intra.mean() - 2 * exchange.mean()))),
+    }
+
+
+def run_dmft_rank(binary, mpiexec, ranks, root, template, dataset, complex_frame=False):
+    name = "scalar_dmft_complex" if complex_frame else "scalar_dmft"
+    directory = root / f"np{ranks}" / name
+    controls = {
+        "task": "crpa", "use_spinor_wfc": "false", "nfreq": "16",
+        # Twelve Padé parameters amplify last-bit MPI noise in the complex
+        # fixture. Ten pass the same source/holdout/spread and 1e-10 eV gates.
+        "n_params_anacon": "10" if complex_frame else "12",
+        "tfgrids_freq_min": "0.4", "tfgrids_freq_max": "4.0",
+        "replace_w_head": "false", "option_dielect_func": "0",
+        "use_fullcoul_eps": "true", "use_fullcoul_wc": "true",
+        "crpa_species_labels": "X", "crpa_correlated_species": "X",
+        "crpa_parent_orbitals": "sp", "crpa_output_orbitals": "p",
+        "crpa_overlap_file": "srs1_nao.csr", "crpa_orbital_bands": "1 2 3 4",
+        "crpa_response_mode": "orbital_weights", "crpa_output_analysis": "false",
+        "crpa_output_model": "true", "crpa_output_raw": "true",
+        "crpa_output_static": "true", "crpa_output_format": "dmft",
+    }
+    stage_input(template, dataset, directory, controls)
+    run(binary, mpiexec, ranks, directory)
+    return dmft_snapshot(directory / "librpa.d", complex_frame)
+
+
 def crpa_states(directory):
     return {int(path.name.removeprefix("state_")): snapshot(path)
             for path in sorted((directory / "librpa.d/crpa").glob("state_*"))}
@@ -244,18 +450,38 @@ def main():
         r"\(([-+0-9.eE]+),([-+0-9.eE]+)\)",
         lambda match: f"({float(match[1])*2/HA_TO_EV:.17e},{float(match[2])*2/HA_TO_EV:.17e})",
         hamiltonian.read_text()))
-    first, report = None, {}
+    scalar_dataset = root / "scalar_dataset"
+    scalar_dmft_dataset(scalar_dataset)
+    complex_dataset = root / "scalar_dataset_complex"
+    scalar_dmft_dataset(complex_dataset, complex_frame=True)
+    first, first_dmft, first_complex, report = None, None, None, {}
     for ranks in args.ranks or (1, 4):
         numerical, metrics = run_rank(args.binary.resolve(), args.mpiexec, ranks, root,
                                       fixture / "librpa/librpa.in", dataset)
+        dmft, metrics["scalar_dmft"] = run_dmft_rank(
+            args.binary.resolve(), args.mpiexec, ranks, root,
+            fixture / "librpa/librpa.in", scalar_dataset)
+        complex_dmft, metrics["scalar_dmft_complex"] = run_dmft_rank(
+            args.binary.resolve(), args.mpiexec, ranks, root,
+            fixture / "librpa/librpa.in", complex_dataset, complex_frame=True)
         if first is None:
-            first = numerical
+            first, first_dmft, first_complex = numerical, dmft, complex_dmft
         else:
             metrics["rank_comparison"] = {
                 "shared": compare_interactions(first["shared"], numerical["shared"]),
                 "qsgw": {state: compare_interactions(first["qsgw"][state], values)
                           for state, values in numerical["qsgw"].items()},
             }
+            for name, reference, actual in (
+                ("scalar_dmft", first_dmft, dmft),
+                ("scalar_dmft_complex", first_complex, complex_dmft),
+            ):
+                metrics[name + "_rank_comparison"] = {}
+                for key in reference:
+                    np.testing.assert_allclose(reference[key], actual[key], rtol=0, atol=1e-10,
+                                               err_msg=key)
+                    metrics[name + "_rank_comparison"][key] = float(np.max(abs(
+                        reference[key] - actual[key])))
         report[ranks] = metrics
         print(json.dumps({ranks: metrics}, indent=2), flush=True)
     (root / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")

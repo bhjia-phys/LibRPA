@@ -809,7 +809,11 @@ struct DriverParams
     //! Experimental
     //! @since Unreleased
     bool crpa_output_model = true;
-    //! Native model output container: npz or human-readable dat files. Both retain the same model.
+    //! Model output: npz, human-readable dat, or dmft (native NPZ/text plus DMFT cRPA files).
+    //! dmft requires standalone task=crpa, crpa_output_model=true, crpa_output_static=true
+    //! and crpa_analysis_only=false. Export is restricted to a nonmagnetic scalar singleton
+    //! site with an accepted static continuation and matching final projector/one-body data.
+    //! Native diagnostics are saved before DMFT readiness checks; existing destinations fail.
     //! @par Default
     //! npz
     //! @par Status

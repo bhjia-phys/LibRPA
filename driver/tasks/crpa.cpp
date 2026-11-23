@@ -19,6 +19,7 @@
 #include "../reader/reader_nao_overlap.h"
 #include "../task.h"
 #include "crpa_model_output.h"
+#include "crpa_dmft_output.h"
 #include "librpa_compute.h"
 #include "librpa_input.h"
 
@@ -388,6 +389,10 @@ void write_crpa_state_outputs(const LibrpaCrpaResult* result, CrpaDriverInput& i
     {
         if (comm.is_root())
         {
+            // Refuse reuse before replacing data referenced by an existing package,
+            // including the initial analysis-only callback with a null result.
+            if (driver_params.crpa_output_format == "dmft")
+                check_crpa_dmft_destination(directory);
             if (analysis) write_orbital_analysis(analysis, input.species, directory);
             if (result)
             {

@@ -336,6 +336,17 @@ static void validate_input_parameters()
     if (params.crpa_enabled && params.crpa_analysis_only)
         throw std::runtime_error(
             "Coupled GW cRPA requires screening, so crpa_analysis_only must be false");
+    if (params.crpa_output_format == "dmft")
+    {
+        if (task != "crpa" || params.crpa_enabled)
+            throw std::runtime_error(
+                "crpa_output_format=dmft requires standalone task=crpa with a fixed donor; "
+                "shared G0W0/QSGW states are unsupported");
+        if (params.crpa_analysis_only || !params.crpa_output_model || !params.crpa_output_static)
+            throw std::runtime_error(
+                "crpa_output_format=dmft requires crpa_analysis_only=false, "
+                "crpa_output_model=true and crpa_output_static=true");
+    }
     if (task == "crpa" || params.crpa_enabled)
     {
         if (params.crpa_response_mode != "bands" && params.crpa_response_mode != "orbital_weights")
@@ -374,8 +385,9 @@ static void validate_input_parameters()
                     std::numeric_limits<int>::max() - 1)
                 throw std::runtime_error("invalid crpa PDOS grid or Gaussian width");
         }
-        if (params.crpa_output_format != "npz" && params.crpa_output_format != "dat")
-            throw std::runtime_error("crpa_output_format must be npz or dat");
+        if (params.crpa_output_format != "npz" && params.crpa_output_format != "dat" &&
+            params.crpa_output_format != "dmft")
+            throw std::runtime_error("crpa_output_format must be npz, dat or dmft");
         for (const auto selection :
              {std::make_pair(&params.crpa_response_windows_ha, &params.crpa_response_bands),
               std::make_pair(&params.crpa_orbital_windows_ha, &params.crpa_orbital_bands)})
