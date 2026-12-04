@@ -9,6 +9,7 @@ Each patch retains the upstream license. Upstream submission status for the exis
 | Patch | Purpose |
 | --- | --- |
 | LibComm/0001-wait-for-receive-task.patch | Wait explicitly for the receive task, which avoids the unused-result warning of `std::async`. |
+| LibComm/0002-optional-rank-ordered-copy-merge.patch | Allow QSGW to fold overlapping tensor keys in source-rank order while keeping the asynchronous MPI exchange. |
 | ELPA/0001-macos-thread-affinity.patch | Avoid Linux CPU-affinity APIs on macOS. |
 | greenX/0001-librpa-build-integration.patch | Select LibRPA components, use relative install paths, and preserve compiler-specific flags. |
 | [LibDDLA/0001-macos-cpu-portability.patch](LibDDLA/0001-macos-cpu-portability.patch) | On macOS, resolve optional BLAS thread controls at runtime and label the fallback resource counters as process-wide. |

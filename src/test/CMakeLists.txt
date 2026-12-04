@@ -143,6 +143,8 @@ target_compile_options(test_sternheimer_symmetry PRIVATE -UNDEBUG)
 # Numerical Coulomb collection and complete magnetic operators.
 add_test(NAME test_coulmat_mpi COMMAND mpirun -np 4 $<TARGET_FILE:test_coulmat>)
 if(LIBRPA_USE_LIBRI)
+  config_test(test_copy_merge_rank_order 4)
+  set_tests_properties(test_copy_merge_rank_order PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   config_test(test_magnetic_gw_model 1)
   add_test(NAME test_magnetic_gw_model_mpi COMMAND mpirun -np 4 $<TARGET_FILE:test_magnetic_gw_model>)
 endif()

@@ -13,6 +13,10 @@
 #include <stdexcept>
 #include <tuple>
 
+#ifdef LIBRPA_USE_LIBRI
+#include <Comm/Comm_Tools.h>
+#endif
+
 #include "../../io/fs.h"
 #include "../../io/global_io.h"
 #include "../../math/utils_matrix_mpi.h"
@@ -727,6 +731,9 @@ void Task::prepare()
 
 void Task::run()
 {
+#ifdef LIBCOMM_HAS_SCOPED_COPY_MERGE_RANK_ORDER
+    const Comm::Comm_Tools::ScopedCopyMergeRankOrder ordered_copy_merge;
+#endif
     if (ran_) throw LIBRPA_RUNTIME_ERROR("A QSGW task can run only once");
     prepare();
     if (!input_set_) throw LIBRPA_RUNTIME_ERROR("QSGW numerical input is missing");
