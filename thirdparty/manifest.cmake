@@ -6,7 +6,9 @@ librpa_thirdparty_declare(LibRI
   ARCHIVE "LibRI-589f6f8.tar.gz"
   ARCHIVE_SHA256 da1c47ee9bd7404d9819fbf00c44f64b6da5594f8779cf8b3a1f4ccfc2b51097
   HASH_SUBDIR include
-  TREE_SHA256 a92734eb01f92f819345570e9184d71c879c8f11344d41c0262677ad3e0fb562
+  PATCHES LibRI/0001-deterministic-threaded-contractions.patch
+  PRISTINE_SHA256 a92734eb01f92f819345570e9184d71c879c8f11344d41c0262677ad3e0fb562
+  TREE_SHA256 1329bd30b70f57c89188e969ba87bcac0e39b18e1e08c105fafba9d67ae9d782
   LICENSE LGPL-3.0)
 
 librpa_thirdparty_declare(LibComm

@@ -36,6 +36,7 @@
 #include <librpa.hpp>
 
 #include "driver.h"
+#include "task.h"
 #include "../src/mpi/global_mpi.h"
 #include "../src/math/matrix.h"
 #include "../src/utils/constants.h"
@@ -1579,8 +1580,13 @@ size_t read_Cs_evenly_distribute(const std::string &dir_path, double threshold, 
                                  int nprocs, const std::string keyword, int reader_version)
 {
     auto ctx = driver_reader_context();
+    std::array<int,3> period{};
+    const auto task = driver::get_task(driver::driver_params.task);
+    if (nprocs > 1 && (task == driver::task_t::QSGW ||
+                       task == driver::task_t::G0W0 || task == driver::task_t::G0W0_band))
+        period = librpa_int::api::get_dataset_instance(driver::h.get_c_handler())->pbc.period_array;
     return librpa::reader::read_Cs_evenly_distribute(ctx, dir_path, threshold, myid, nprocs,
-                                                     keyword, reader_version);
+                                                     keyword, reader_version, period);
 }
 
 void get_natom_ncell_from_first_Cs_file(int &n_atom, int &n_cell, const std::string &dir_path)

@@ -1375,8 +1375,8 @@ static void build_gf_Rt_libri_serial(
         const std::array<int,3> Ra{R.x,R.y,R.z};
         // global::ofs_myid << "Chi0 Handling IJs: " << IJs << " - R " << Ra << std::endl;
 
-        // Compute the full G(R, tau) matrix
-#pragma omp parallel for schedule(dynamic)
+        // Form independent k products in parallel and sum them in k-point order.
+#pragma omp parallel for ordered schedule(static, 1)
         for (int ik = 0; ik != nkpts; ik++)
         {
             double ang = - (kfrac_list[ik] * R) * TWO_PI;
@@ -1391,7 +1391,7 @@ static void build_gf_Rt_libri_serial(
                 LapackConnector::scal(naos, scale_ib, scaled_wfc_conj.c + naos * ib, 1);
             }
             auto mat = (kphase * transpose(ev1, false) * scaled_wfc_conj);
-#pragma omp critical
+#pragma omp ordered
             {
                 gf_cplx += mat;
             }
