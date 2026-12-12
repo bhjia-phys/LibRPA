@@ -1,0 +1,90 @@
+--- a/src/core/exx.cpp
++++ b/src/core/exx.cpp
+@@ -1679,6 +1679,22 @@
+                     auto Hexx_nband_nband_fb =
+                         init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
+ 
++
++                    const bool use_owned_k_projection=n_target_kpoints > this->mf.get_n_kpoints() && !use_root_dense_projection &&
++                        comm_h.nprocs>1 && !use_gpu_replace_scalapack && n_aos<=128 && n_bands<=128;
++                    BlacsCtxtHandler self;
++                    if(use_owned_k_projection) {
++                        self.reset_comm(MPI_COMM_SELF);
++                        self.set_grid(1,1);
++                    }
++                    const auto &local_grid=use_owned_k_projection ? self : blacs_ctxt_h;
++                    ArrayDesc self_aa(local_grid), self_ba(local_grid), self_bb(local_grid);
++                    Matz owned_ao;
++                    if(use_owned_k_projection) {
++                        self_aa.init_1b1p(n_aos,n_aos,0,0);
++                        self_ba.init_1b1p(n_bands,n_aos,0,0);
++                        self_bb.init_1b1p(n_bands,n_bands,0,0);
++                    }
+                     // Each process have all KS eigenvectors, extract local blocks
+                     for (size_t ik = 0; ik < kfrac_target.size(); ik++)
+                     {
+@@ -1699,6 +1715,64 @@
+                                     this->atbasis_wfc, this->atbasis_wfc, fourier, exx_is_local);
+                         global::profiler.stop("build_real_space_exx_6");
+                         // global::lib_printf("%s\n", str(Hexx_nao_nao).c_str());
++                        if (use_owned_k_projection)
++                        {
++                            const int rank=comm_h.myid, size=comm_h.nprocs;
++                            const int owner=static_cast<int>(ik % size);
++                            const auto pos=blacs_ctxt_h.get_pcoord(owner);
++                            ArrayDesc owner_ao(blacs_ctxt_h);
++                            owner_ao.init(n_aos,n_aos,n_aos,n_aos,pos.first,pos.second);
++                            auto tile=init_local_mat<complex<double>>(owner_ao,MAJOR::COL);
++                            ScalapackConnector::pgemr2d_f(n_aos,n_aos,Hexx_nao_nao.ptr(),1,1,
++                                desc_nao_nao.desc,tile.ptr(),1,1,owner_ao.desc,blacs_ctxt_h.ictxt);
++                            if (rank==owner) owned_ao=std::move(tile);
++                            if (owner!=size-1 && ik+1!=kfrac_target.size()) continue;
++                            const int first=static_cast<int>(ik)-owner;
++                            global::profiler.start("build_real_space_exx_7", "Rotate independent EXX k points");
++                            Matz ks;
++                            if (rank<=owner)
++                            {
++                                const auto &bra=wfc_target.at(isp).at(ispn_bra).at(first+rank);
++                                const auto &ket=wfc_target.at(isp).at(ispn_ket).at(first+rank);
++                                auto w=get_local_mat(bra.c,MAJOR::ROW,self_ba,MAJOR::COL).conj();
++                                auto wk=get_local_mat(ket.c,MAJOR::ROW,self_ba,MAJOR::COL).conj();
++                                auto tmp=init_local_mat<complex<double>>(self_ba,MAJOR::COL);
++                                ks=init_local_mat<complex<double>>(self_bb,MAJOR::COL);
++                                ScalapackConnector::pgemm_f('N','N',n_bands,n_aos,n_aos,1.0,
++                                    w.ptr(),1,1,self_ba.desc,owned_ao.ptr(),1,1,self_aa.desc,
++                                    0.0,tmp.ptr(),1,1,self_ba.desc);
++                                ScalapackConnector::pgemm_f('N','C',n_bands,n_bands,n_aos,-1.0,
++                                    tmp.ptr(),1,1,self_ba.desc,wk.ptr(),1,1,self_ba.desc,
++                                    0.0,ks.ptr(),1,1,self_bb.desc);
++                            }
++                            global::profiler.stop("build_real_space_exx_7");
++                            global::profiler.start("build_real_space_exx_8", "Collect Eexx to root process");
++                            complex<double> dummy{};
++                            for (int r=0;r<=owner;++r)
++                            {
++                                const auto p=blacs_ctxt_h.get_pcoord(r);
++                                ArrayDesc whole(blacs_ctxt_h);
++                                whole.init(n_bands,n_bands,n_bands,n_bands,p.first,p.second);
++                                ScalapackConnector::pgemr2d_f(n_bands,n_bands,rank==r?ks.ptr():&dummy,1,1,
++                                    whole.desc,Hexx_nband_nband_fb.ptr(),1,1,desc_nband_nband_fb.desc,
++                                    blacs_ctxt_h.ictxt);
++                                const int k=first+r;
++                                if (this->exx_KS.count(isp) == 0 || this->exx_KS.at(isp).count(k) == 0)
++                                {
++                                    this->exx_KS[isp][k] = Hexx_nband_nband_fb.copy();
++                                    this->exx_KS[isp][k] = C_ZERO;
++                                    if (blacs_ctxt_h.myid == 0)
++                                        for (int ib = 0; ib != n_bands; ib++)
++                                            this->Eexx[isp][k][ib] = 0.0;
++                                }
++                                this->exx_KS[isp][k] += Hexx_nband_nband_fb;
++                                if (blacs_ctxt_h.myid==0)
++                                    for (int ib=0;ib<n_bands;++ib)
++                                        this->Eexx[isp][k][ib]+=Hexx_nband_nband_fb(ib,ib).real();
++                            }
++                            global::profiler.stop("build_real_space_exx_8");
++                            continue;
++                        }
+                         if (use_root_dense_projection)
+                         {
+                             global::profiler.start(

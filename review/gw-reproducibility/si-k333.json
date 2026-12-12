@@ -1,0 +1,116 @@
+{
+  "layouts": {
+    "1x1m1": {
+      "repeats": 2,
+      "files": 5,
+      "matching": [
+        "qsgw_eigenvalues.dat",
+        "qsgw_qp.csv",
+        "qsgw_checkpoint.bin",
+        "qsgw_matrices.dat",
+        "qsgw_iterations.dat"
+      ],
+      "checkpoint": "2906f765b1b54d2dae4f65c37665c700aa9493af453b143792984a8590fa4083"
+    },
+    "1x4m1": {
+      "repeats": 3,
+      "files": 5,
+      "matching": [
+        "qsgw_eigenvalues.dat",
+        "qsgw_qp.csv",
+        "qsgw_checkpoint.bin",
+        "qsgw_matrices.dat",
+        "qsgw_iterations.dat"
+      ],
+      "checkpoint": "2906f765b1b54d2dae4f65c37665c700aa9493af453b143792984a8590fa4083"
+    },
+    "1x4m2": {
+      "repeats": 2,
+      "files": 5,
+      "matching": [
+        "qsgw_eigenvalues.dat",
+        "qsgw_qp.csv",
+        "qsgw_checkpoint.bin",
+        "qsgw_matrices.dat",
+        "qsgw_iterations.dat"
+      ],
+      "checkpoint": "466f4fde5e692863f607cbb68b228c805254bff665e1e8aff264149e38ed98d1"
+    },
+    "2x2m1": {
+      "repeats": 2,
+      "files": 5,
+      "matching": [
+        "qsgw_eigenvalues.dat",
+        "qsgw_qp.csv",
+        "qsgw_checkpoint.bin",
+        "qsgw_matrices.dat",
+        "qsgw_iterations.dat"
+      ],
+      "checkpoint": "7ab73a74613e462423aebb68a5e799e22c77a2242be3ee94967d16ad7fb5d872"
+    },
+    "4x1m1": {
+      "repeats": 2,
+      "files": 5,
+      "matching": [
+        "qsgw_eigenvalues.dat",
+        "qsgw_qp.csv",
+        "qsgw_checkpoint.bin",
+        "qsgw_matrices.dat",
+        "qsgw_iterations.dat"
+      ],
+      "checkpoint": "895b09f20fcf72e00ba6432da2a1cec00033334d0fbcd5e7d3f3ace490994256"
+    },
+    "4x1m2": {
+      "repeats": 2,
+      "files": 5,
+      "matching": [
+        "qsgw_eigenvalues.dat",
+        "qsgw_qp.csv",
+        "qsgw_checkpoint.bin",
+        "qsgw_matrices.dat",
+        "qsgw_iterations.dat"
+      ],
+      "checkpoint": "8bd8066b5b83584f51b2f24c34aba3e7a6679028a2f49729fc0b9dafe8da3cd7"
+    },
+    "4x2m1": {
+      "repeats": 2,
+      "files": 5,
+      "matching": [
+        "qsgw_eigenvalues.dat",
+        "qsgw_qp.csv",
+        "qsgw_checkpoint.bin",
+        "qsgw_matrices.dat",
+        "qsgw_iterations.dat"
+      ],
+      "checkpoint": "895b09f20fcf72e00ba6432da2a1cec00033334d0fbcd5e7d3f3ace490994256"
+    }
+  },
+  "same_layout": {
+    "mesh_eV": [
+      0.0,
+      "4x2m1-a/4x2m1-b"
+    ],
+    "qp_eV": [
+      0.0,
+      "4x2m1-a/4x2m1-b"
+    ],
+    "solver_status_changes": [
+      0,
+      "4x2m1-a/4x2m1-b"
+    ]
+  },
+  "cross_layout": {
+    "mesh_eV": [
+      5.002220859751105e-12,
+      "2x2m1-b/4x2m1-b"
+    ],
+    "qp_eV": [
+      6.821210263296962e-13,
+      "4x2m1-b/1x4m2-b"
+    ],
+    "solver_status_changes": [
+      0,
+      "4x2m1-b/4x1m2-b"
+    ]
+  }
+}

@@ -1,0 +1,351 @@
+--- a/src/core/chi0.cpp
++++ b/src/core/chi0.cpp
+@@ -2119,7 +2119,7 @@
+     global::profiler.start("chi0_libri_routing_set_parallel");
+ #if !defined(__DDLA_RI) && !defined(__CUDA_RI) && !defined(__HIP_RI)
+     rpa.lri.parallel =
+-        std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, Tdata>>(atom_nw);
++        std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, Tdata>>(atom_nw, true);
+ #endif
+     rpa.set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+     global::profiler.stop("chi0_libri_routing_set_parallel");
+--- a/src/core/chi0.h
++++ b/src/core/chi0.h
+@@ -134,6 +134,11 @@
+                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                const BlacsCtxtHandler &blacs_ctxt_h);
+     const std::map<double, std::map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>> & get_chi0_q() const { return chi0_q; }
++    void diag_replace_q(const std::vector<Vector3_Order<double>>& q, decltype(chi0_q) blocks)
++    {
++        qpoint_view_.representatives=q;
++        chi0_q=std::move(blocks);
++    }
+     const SymmetryQPointView &qpoint_view() const { return qpoint_view_; }
+     const std::vector<Vector3_Order<double>> &active_qpoints() const { return qpoint_view_.representatives; }
+     double q_weight(const Vector3_Order<double> &q) const { return qpoint_view_.weights.at(q); }
+--- a/src/core/epsilon.cpp
++++ b/src/core/epsilon.cpp
+@@ -1,3 +1,5 @@
++#include <cstring>
++#include <type_traits>
+ #include "epsilon.h"
+ #include <math.h>
+ #include <omp.h>
+@@ -2574,6 +2576,114 @@
+     const auto part_range = chi0.atbasis_abf.get_part_range();
+ 
+     const auto &comm_h = blacs_h.comm_h();
++// Included inside historical compute_Wc_freq_q_blacs only in the isolated CPU replay.
++static thread_local bool inside_qowner = false;
++if (!inside_qowner)
++{
++    const auto all_q = chi0.active_qpoints();
++    const auto fs = chi0.tfg.get_freq_nodes();
++    const int rank = comm_h.myid, ranks = comm_h.nprocs;
++    if (use_gpu_replace_scalapack || use_elpa_sqrt_coulomb || debug || n_abf > 512
++        || all_q.size() != 8 || fs.size() != 16 || ranks > 8 || option_dielect_func == 3)
++        throw std::runtime_error("q-owner diagnostic expects historical small CPU case");
++    using Bytes = std::vector<char>;
++    std::vector<Bytes> send(ranks);
++    auto append = [](Bytes &out, const void *src, size_t size) {
++        const char *p = static_cast<const char *>(src);
++        out.insert(out.end(),p,p+size);
++    };
++    auto exchange = [&]() {
++        std::vector<int> sc(ranks),rc(ranks),ss(ranks),rs(ranks);
++        for (int t=0;t<ranks;++t) sc[t]=static_cast<int>(send[t].size());
++        MPI_Alltoall(sc.data(),1,MPI_INT,rc.data(),1,MPI_INT,comm_h.comm);
++        for (int t=1;t<ranks;++t) { ss[t]=ss[t-1]+sc[t-1]; rs[t]=rs[t-1]+rc[t-1]; }
++        Bytes tx; tx.reserve(ss.back()+sc.back());
++        for (auto &x:send) { tx.insert(tx.end(),x.begin(),x.end()); Bytes().swap(x); }
++        Bytes rx(rs.back()+rc.back());
++        MPI_Alltoallv(tx.data(),sc.data(),ss.data(),MPI_BYTE,rx.data(),rc.data(),rs.data(),MPI_BYTE,comm_h.comm);
++        return rx;
++    };
++    auto pack = [&](int q,int type,int i,int j,const ComplexMatrix &a){
++        auto &out=send[q%ranks];
++        const int hdr[]={q,type,i,j,a.nr,a.nc};
++        append(out,hdr,sizeof(hdr)); append(out,a.c,16UL*a.size);
++    };
++    for (int q=0;q<static_cast<int>(all_q.size());++q)
++    {
++        for (int t=0;t<2;++t)
++            for (const auto &im : (t==0 ? coulmat_eps : coulmat_wc)) for(const auto &jm:im.second)
++                pack(q,-1-t,im.first,jm.first,*jm.second.at(all_q[q]));
++        for(int f=0;f<static_cast<int>(fs.size());++f) {
++            const auto &src=chi0.get_chi0_q();
++            auto sf=src.find(fs[f]);
++            if(sf==src.end() || !sf->second.count(all_q[q])) continue;
++            for(const auto &im:sf->second.at(all_q[q])) for(const auto &jm:im.second)
++                pack(q,f,im.first,jm.first,jm.second);
++        }
++    }
++    auto in=exchange();
++    std::decay_t<decltype(chi0.get_chi0_q())> blocks;
++    atpair_k_cplx_mat_t local_eps,local_wc;
++    std::set<std::array<int,4>> seen;
++    for(size_t pos=0;pos<in.size();)
++    {
++        int h[6]; std::memcpy(h,in.data()+pos,sizeof(h)); pos+=sizeof(h);
++        if(h[0]%ranks!=rank || h[4]!=chi0.atbasis_abf.get_atom_nb(h[2]) || h[5]!=chi0.atbasis_abf.get_atom_nb(h[3]))
++            throw std::runtime_error("q-owner input block shape/owner mismatch");
++        if(!seen.insert({h[0],h[1],h[2],h[3]}).second)
++            throw std::runtime_error("q-owner sees multiple source blocks for the same key");
++        ComplexMatrix a(h[4],h[5],false);
++        const auto bytes=16UL*a.size;
++        if(in.size()-pos<bytes) throw std::runtime_error("incomplete q-owner block");
++        std::memcpy(a.c,in.data()+pos,bytes); pos+=bytes;
++        if (h[1]>=0) {
++            blocks[fs[h[1]]][all_q[h[0]]][h[2]][h[3]]=std::move(a);
++        } else {
++            (h[1]==-1 ? local_eps : local_wc)[h[2]][h[3]][all_q[h[0]]]=std::make_shared<ComplexMatrix>(std::move(a));
++        }
++    }
++    Bytes().swap(in);
++    std::vector<Vector3_Order<double>> own;
++    for(int q=rank;q<static_cast<int>(all_q.size());q+=ranks) own.push_back(all_q[q]);
++    chi0.diag_replace_q(own,std::move(blocks));
++    BlacsCtxtHandler solo(MPI_COMM_SELF); solo.init(); solo.set_grid(1,1);
++    ArrayDesc one(solo); one.init_1b1p(n_abf,n_abf,0,0);
++    inside_qowner=true;
++    auto full=compute_Wc_freq_q_blacs(chi0,local_eps,local_wc,sqrt_coulomb_threshold,replace_w_head,
++        option_dielect_func,epsmac_LF_imagfreq,df_headwing,solo,one,debug,output_dir,
++        use_cholesky_gw_wc,false,false);
++    inside_qowner=false;
++    chi0.diag_replace_q(all_q,{});
++    std::vector<std::vector<std::pair<int,int>>> pixels(ranks);
++    for(int c=0;c<n_abf;++c) for(int r=0;r<n_abf;++r)
++        pixels[ad.get_pnum(ad.g2p_r().at(r),ad.g2p_c().at(c))].emplace_back(r,c);
++    for (int q=rank;q<static_cast<int>(all_q.size());q+=ranks) for(int f=0;f<static_cast<int>(fs.size());++f) {
++        const auto &w=full.at(fs[f]).at(all_q[q]);
++        for(int t=0;t<ranks;++t) {
++            const int hdr[]={q,f,static_cast<int>(pixels[t].size())};
++            append(send[t],hdr,sizeof(hdr));
++            for(const auto &[r,c]:pixels[t]) {
++                auto v=w(r,c); append(send[t],&v,sizeof(v));
++            }
++        }
++    }
++    auto tiles=exchange();
++    for(size_t pos=0;pos<tiles.size();) {
++        int h[3]; std::memcpy(h,tiles.data()+pos,sizeof(h)); pos+=sizeof(h);
++        auto w=init_local_mat<complex<double>>(ad,MAJOR::COL);
++        if(h[2]!=ad.m_loc()*ad.n_loc() || Wc_freq_q[fs[h[1]]].count(all_q[h[0]]))
++            throw std::runtime_error("unexpected q-owner output tile");
++        const size_t bytes=16UL*h[2];
++        if(tiles.size()-pos<bytes) throw std::runtime_error("incomplete q-owner tile");
++        if(bytes) std::memcpy(w.ptr(),tiles.data()+pos,bytes);
++        pos+=bytes;
++        Wc_freq_q[fs[h[1]]][all_q[h[0]]]=std::move(w);
++    }
++    for(auto f:fs) if(Wc_freq_q.at(f).size()!=all_q.size()) throw std::runtime_error("missing q-owner tile");
++    return Wc_freq_q;
++}
++
++
+ 
+     if (comm_h.myid == 0)
+     {
+--- a/src/core/exx.cpp
++++ b/src/core/exx.cpp
+@@ -571,7 +571,7 @@
+     {
+ #if !defined(__DDLA_RI) && !defined(__CUDA_RI) && !defined(__HIP_RI)
+         exx_libri_cplx.lri.parallel =
+-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw);
++            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw, true);
+ #endif
+         exx_libri_cplx.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
+                                     this->pbc.period_array);
+@@ -580,7 +580,7 @@
+     {
+ #if !defined(__DDLA_RI) && !defined(__CUDA_RI) && !defined(__HIP_RI)
+         exx_libri.lri.parallel =
+-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw);
++            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw, true);
+ #endif
+         exx_libri.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
+                                this->pbc.period_array);
+--- a/src/core/gw.cpp
++++ b/src/core/gw.cpp
+@@ -1536,7 +1536,7 @@
+     {
+ #if !defined(__DDLA_RI) && !defined(__CUDA_RI) && !defined(__HIP_RI)
+         gw_libri_cplx.lri.parallel =
+-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw);
++            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw, true);
+ #endif
+         gw_libri_cplx.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+         ztensor_map data_libri;
+@@ -1558,7 +1558,7 @@
+     {
+ #if !defined(__DDLA_RI) && !defined(__CUDA_RI) && !defined(__HIP_RI)
+         gw_libri.lri.parallel =
+-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw);
++            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw, true);
+ #endif
+         gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+         gw_libri.set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
+@@ -2664,6 +2664,22 @@
+                     global::profiler.stop("g0w0_build_sigc_KS_find_bvk");
+ 
+                     global::profiler.start("g0w0_build_sigc_KS_rotate_kserial");
++                    const bool use_owned_k_projection=source_is_band_path && !use_root_dense_projection &&
++                        comm_h.nprocs>1 && !use_gpu_replace_scalapack && n_aos<=128 && n_bands<=128;
++                    BlacsCtxtHandler self;
++                    if(use_owned_k_projection) {
++                        self.reset_comm(MPI_COMM_SELF);
++                        self.set_grid(1,1);
++                    }
++                    const auto &local_grid=use_owned_k_projection ? self : rotation_blacs_h;
++                    ArrayDesc self_aa(local_grid), self_ba(local_grid), self_bb(local_grid);
++                    Matz owned_ao;
++                    if(use_owned_k_projection) {
++                        self_aa.init_1b1p(n_aos,n_aos,0,0);
++                        self_ba.init_1b1p(n_bands,n_aos,0,0);
++                        self_bb.init_1b1p(n_bands,n_bands,0,0);
++                    }
++
+                     desc_nband_nband_fb.init(n_bands, n_bands, n_bands, n_bands, 0, 0);
+                     auto sigc_nband_nband_fb = init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
+                     for (const auto& freq: this->tfg.get_freq_nodes())
+@@ -2693,6 +2709,69 @@
+                                     sigc_nao_nao, desc_nao_nao, this->output_dir, source,
+                                     isp, ispn_bra, ispn_ket, n_spinor, ik, ifreq);
+                             }
++if (use_owned_k_projection)
++{
++    // Each group of MPI ranks owns independent k tasks at this frequency. The
++    // input and output distributed arrays retain the caller's original layout.
++    const int rank=comm_h.myid, size=comm_h.nprocs;
++    const int owner=static_cast<int>(ik % size);
++    const auto coordinate=rotation_blacs_h.get_pcoord(owner);
++    ArrayDesc owner_ao(rotation_blacs_h);
++    owner_ao.init(n_aos,n_aos,n_aos,n_aos,coordinate.first,coordinate.second);
++    auto tile=init_local_mat<cplxdb>(owner_ao,MAJOR::COL);
++    ScalapackConnector::pgemr2d_f(n_aos,n_aos,sigc_nao_nao.ptr(),1,1,desc_nao_nao.desc,
++                                  tile.ptr(),1,1,owner_ao.desc,rotation_blacs_h.ictxt);
++    if(rank==owner) owned_ao=std::move(tile);
++    if(owner!=size-1 && ik+1!=kfrac_target.size()) continue;
++    const int first=static_cast<int>(ik)-owner;
++    const int count=owner+1;
++    Matz ks;
++    std::vector<cplxdb> diag(n_bands);
++    if(rank<count) {
++        const int k=first+rank;
++        const auto &bra=wfc_target.at(isp).at(ispn_bra).at(k);
++        auto w=get_local_mat(bra.c,MAJOR::ROW,self_ba,MAJOR::COL).conj();
++        auto temp=multiply_scalapack(w,self_ba,owned_ao,self_aa,self_ba);
++        ks=init_local_mat<cplxdb>(self_bb,MAJOR::COL);
++        if(ispn_bra==ispn_ket) {
++            ScalapackConnector::pgemm_f('N','C',n_bands,n_bands,n_aos,1.0,temp.ptr(),1,1,
++                self_ba.desc,w.ptr(),1,1,self_ba.desc,0.0,ks.ptr(),1,1,self_bb.desc);
++        } else {
++            const auto &ket=wfc_target.at(isp).at(ispn_ket).at(k);
++            auto wk=get_local_mat(ket.c,MAJOR::ROW,self_ba,MAJOR::COL);
++            ScalapackConnector::pgemm_f('N','T',n_bands,n_bands,n_aos,1.0,temp.ptr(),1,1,
++                self_ba.desc,wk.ptr(),1,1,self_ba.desc,0.0,ks.ptr(),1,1,self_bb.desc);
++        }
++        for(int ib=0;ib<n_bands;++ib) diag[ib]=ks(ib,ib);
++    }
++    if(this->output_sigc_ks_mat_kf) {
++        cplxdb dummy{};
++        for(int r=0;r<count;++r) {
++            const auto pos=rotation_blacs_h.get_pcoord(r);
++            ArrayDesc full(rotation_blacs_h);
++            full.init(n_bands,n_bands,n_bands,n_bands,pos.first,pos.second);
++            ScalapackConnector::pgemr2d_f(n_bands,n_bands,rank==r?ks.ptr():&dummy,1,1,full.desc,
++                sigc_nband_nband_opt.ptr(),1,1,desc_nband_nband_opt.desc,rotation_blacs_h.ictxt);
++            store_sigc_local(isp,first+r,freq,sigc_nband_nband_opt);
++        }
++    }
++    // Only diagonals are consumed on root when the full matrix was not requested.
++    // Last group can have fewer k points; zero-length ranks supply a valid pointer.
++    std::vector<int> counts(size),displs(size);
++    for(int r=0;r<count;++r) { counts[r]=n_bands; displs[r]=r*n_bands; }
++    std::vector<cplxdb> received(rank==0?count*n_bands:1);
++    MPI_Gatherv(diag.data(),rank<count?n_bands:0,MPI_C_DOUBLE_COMPLEX,received.data(),
++                counts.data(),displs.data(),MPI_C_DOUBLE_COMPLEX,0,comm_h.comm);
++    if(rank==0) for(int r=0;r<count;++r) {
++        auto &map=this->sigc_diag_is_ik_f_KS[isp][first+r];
++        auto begin=received.begin()+r*n_bands;
++        auto it=map.find(freq);
++        if(it==map.end()) map.emplace(freq,std::vector<cplxdb>(begin,begin+n_bands));
++        else for(int ib=0;ib<n_bands;++ib) it->second[ib]+=begin[ib];
++    }
++    continue;
++}
++
+                             if (use_root_dense_projection)
+                             {
+                                 auto sigc_nao_nao_fb =
+--- a/thirdparty/LibRI/include/RI/parallel/Parallel_LRI_Equally_Weighted.h
++++ b/thirdparty/LibRI/include/RI/parallel/Parallel_LRI_Equally_Weighted.h
+@@ -19,13 +19,15 @@
+ 	using Tatom_pos = std::array<double,Ndim>;		// tmp
+ 
+ 	Parallel_LRI_Equally_Weighted(
+-		const std::map<TA,std::size_t> &atoms_weight_in)
+-		: atoms_weight(atoms_weight_in){}
++		const std::map<TA,std::size_t> &atoms_weight_in,
++		const bool own_output_atoms_in = false)
++		: atoms_weight(atoms_weight_in), own_output_atoms(own_output_atoms_in){}
+ 	// atoms_weight[iA] = the number of atomic orbitals of atom iA, used to balance the load
+ 	//                    across processes. Empty => balance the atom count instead.
+ 
+   public:	// private:
+ 	const std::map<TA,std::size_t> atoms_weight;
++	const bool own_output_atoms;
+ 
+   public:	// private:
+ 	virtual void set_parallel_loop4(
+--- a/thirdparty/LibRI/include/RI/parallel/Parallel_LRI_Equally_Weighted.hpp
++++ b/thirdparty/LibRI/include/RI/parallel/Parallel_LRI_Equally_Weighted.hpp
+@@ -31,6 +31,47 @@
+ 	const std::vector<TA> &atoms_vec,
+ 	const std::set<Label::Aab_Aab> &labels)
+ {
++	if (own_output_atoms)
++	{
++		// Each output atom pair has one owner for all labels and lattice translations.
++		// Leave contracted indices in their original one-rank traversal order.
++		const auto owners = Distribute_Equally_Weighted::distribute_atoms(
++			this->mpi_comm, atoms_vec, this->period, 2, false, this->atoms_weight);
++		const auto all = Divide_Atoms::traversal_atom_period(atoms_vec, this->period);
++		const auto left = Divide_Atoms::traversal_atom_period(owners.first, this->period);
++		const auto &right = owners.second.at(0);
++		for (const auto label : labels)
++		{
++			auto &axes = this->list_A[label];
++			axes.a01 = atoms_vec;
++			axes.a2 = all;
++			axes.b01 = all;
++			axes.b2 = all;
++			switch (label)
++			{
++			case Label::Aab_Aab::a01b01_a01b01:
++				axes.a2 = left;
++				axes.b2 = right;
++				break;
++			case Label::Aab_Aab::a01b01_a01b2:
++				axes.a2 = left;
++				axes.b01 = right;
++				break;
++			case Label::Aab_Aab::a01b01_a2b01:
++				axes.a01 = owners.first;
++				axes.b2 = right;
++				break;
++			case Label::Aab_Aab::a01b01_a2b2:
++			case Label::Aab_Aab::a01b2_a2b01:
++				axes.a01 = owners.first;
++				axes.b01 = right;
++				break;
++			default:
++				throw std::invalid_argument("unknown loop3 label family");
++			}
++		}
++		return;
++	}
+ 	constexpr std::size_t num_index = 2;
+ 	const std::pair<std::vector<TA>, std::vector<std::vector<std::pair<TA,TC>>>>
+ 		atoms_split_list1 = Distribute_Equally_Weighted::distribute_atoms_periods(
