@@ -9,6 +9,21 @@ using namespace librpa_int;
 
 int main()
 {
+#if defined(LIBRPA_USE_HIP) && defined(LIBRPA_USE_LIBGDLA)
+    {
+        LibrpaOptions input;
+        librpa_init_options(&input);
+        input.use_gpu = LIBRPA_SWITCH_ON;
+        input.parallel_routing = LIBRPA_ROUTING_LIBGDLA;
+        for (const char *solver : {"scalapack", "ddla"})
+        {
+            std::strcpy(input.eigensolver_method, solver);
+            const auto resolved = resolve_linear_algebra_options(input);
+            assert(std::strcmp(resolved.linear_algorithm, "ddla") == 0);
+            assert(std::strcmp(resolved.eigensolver_method, solver) == 0);
+        }
+    }
+#endif
     // No device or MPI allocation is needed to resolve the requested policy.
     for (bool gpu : {false, true})
             for (const char* linear : {"scalapack", "ddla"})

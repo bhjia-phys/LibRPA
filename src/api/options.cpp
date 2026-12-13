@@ -209,7 +209,16 @@ LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& in
             throw LIBRPA_RUNTIME_ERROR("parallel_routing=libgdla with use_gpu=true requires a GPU-enabled LibDDLA");
 #endif
         linear = "ddla";
-        if (eigen == "scalapack")
+        // HIP LibGDLA can use device GEMMs with a host Coulomb eigensolver.
+        // Preserve that selection for small per-q grids without changing
+        // the GPU solver policy of other backends.
+#if defined(LIBRPA_USE_HIP) && defined(LIBRPA_USE_LIBGDLA)
+        const bool host_solver = opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA &&
+                                 eigen == "scalapack";
+#else
+        constexpr bool host_solver = false;
+#endif
+        if (eigen == "scalapack" && !host_solver)
 #ifdef LIBRPA_USE_ELPA
             eigen = "elpa";
 #else
