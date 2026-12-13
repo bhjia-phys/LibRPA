@@ -2240,7 +2240,8 @@ void G0W0::build_spacetime(
 
                         std::array<gdla::contractions::Native, 2> sigma;
                         global::profiler.start("g0w0_build_spacetime_5", "Call LibGDLA cal_Sigmas");
-                        const bool paired = !periodic_gdla && try_gdla_paired_sigmas(*gw_gdla, signs, sigma, 0);
+                        // The backend can share C^T W across signs when their screened G layouts match.
+                        const bool paired = try_gdla_paired_sigmas(*gw_gdla, signs, sigma, 0);
                         if (!paired)
                         {
                             for (std::size_t sign = 0; sign < signs.size(); ++sign)
