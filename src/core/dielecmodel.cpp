@@ -673,14 +673,10 @@ ComplexMatrix rotate_headwing_wfc_to_kstar_member(
         throw std::runtime_error("headwing WFC rotation dimension mismatch");
     }
 
-    // `rotation` is the coefficient-side matrix for the generated member.
-    // The non-TR route is C_bz = C_ibz M. This was checked directly against
-    // full-BZ PyATB WFCs for nondegenerate Si bands.
-    if (member.time_reversal)
-    {
-        return conj(wfc_ibz) * rotation;
-    }
-    return wfc_ibz * rotation;
+    // Time reversal conjugates the spatial phase as well as the coefficients.
+    auto wfc_bz = wfc_ibz * rotation;
+    if (member.time_reversal) wfc_bz = conj(wfc_bz);
+    return wfc_bz;
 }
 
 std::array<ComplexMatrix, 2> rotate_headwing_spinor_wfc_to_kstar_member(
@@ -1930,8 +1926,13 @@ void diele_func::cal_head_symmetric()
     const auto member_targets =
         librpa_int::build_symmetry_kstar_member_kfrac_targets(ctx, pbc_);
 
-    // PyATB velocity inputs on an IBZ grid use the active-grid occupation normalization.
-    // Expanding each representative to the full BZ therefore scales every member uniformly.
+    // Two storage conventions share this loop. Native ABACUS band_out carries the
+    // k-star multiplicity in the IBZ occupation (2*|star|/N_k per point), so every
+    // star member may take only 1/|star| of its representative's weight. Uniform
+    // inputs (PyATB bundle, FHI-aims) store the plain occupation, so the active-grid
+    // rescaling nk/n_kpoints_bz already gives each member the physical BZ weight.
+    // The SOC route normalizes its occupations to f/N_IBZ beforehand and keeps the
+    // active-grid rescaling in both conventions.
     const std::size_t n_kpoints_bz = ctx.count_kstar_members();
     const double bz_weight_scale = static_cast<double>(nk) / static_cast<double>(n_kpoints_bz);
     const bool use_kblacs = use_matching_kpoint_blacs(nk, kblacs_ctxt_);
@@ -1997,10 +1998,14 @@ void diele_func::cal_head_symmetric()
                     for (int iunocc = 0; iunocc != n_states; iunocc++)
                     {
                         if (iocc >= iunocc) continue;
+                        const double member_scale =
+                            (use_soc || !ibz_occupations_star_weighted)
+                                ? bz_weight_scale
+                                : 1.0 / static_cast<double>(star.members.size());
                         const double factor =
-                            bz_weight_scale * headwing_transition_weight(wg(ik_ibz, iocc),
-                                                                         wg(ik_ibz, iunocc), n_spin,
-                                                                         use_soc);
+                            member_scale * headwing_transition_weight(wg(ik_ibz, iocc),
+                                                                      wg(ik_ibz, iunocc), n_spin,
+                                                                      use_soc);
                         if (factor <= 1.e-8) continue;
 
                         const double egap =
@@ -2640,8 +2645,12 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
 
                             const double egap =
                                 eigenvalues[isp](ik_ibz, iunocc) - eigenvalues[isp](ik_ibz, iocc);
-                            const double wg_occ = wg(ik_ibz, iocc) * bz_weight_scale_wing;
-                            const double wg_unocc = wg(ik_ibz, iunocc) * bz_weight_scale_wing;
+                            const double wg_member_scale =
+                                (use_soc_wing || !ibz_occupations_star_weighted)
+                                    ? bz_weight_scale_wing
+                                    : 1.0 / static_cast<double>(star.members.size());
+                            const double wg_occ = wg(ik_ibz, iocc) * wg_member_scale;
+                            const double wg_unocc = wg(ik_ibz, iunocc) * wg_member_scale;
                             double factor1 = 0.0;
                             double factor2 = 0.0;
                             if (use_soc_wing)

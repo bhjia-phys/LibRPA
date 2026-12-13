@@ -24,6 +24,7 @@ set(LIBRPA_DRIVER_NAME         "chi0_main.exe")
 # Convention:
 # - `LIBRPA_USE_` for thirdparty/external components
 # - `LIBRPA_ENABLE_` for internal components (binding, test, ...)
+option(LIBRPA_USE_FFTW             "Use double-precision FFTW for periodic spatial transforms" OFF)
 option(LIBRPA_USE_LIBRI            "Use LibRI for tensor contraction in LibRPA" ON)
 option(LIBRPA_USE_LIBGDLA          "Build optional LibGDLA real Gamma and periodic chi0 and GW contractions" OFF)
 option(LIBRPA_USE_LIBRI_GPU        "Use GPU tensor contractions in LibRI" OFF)
@@ -502,6 +503,7 @@ if(LIBRPA_USE_DDLA)
   string(APPEND LIBRPA_THIRDPARTY_SUMMARY " ")
   message(STATUS "LibDDLA source: ${_libddla_status} ${_libddla_source_dir} ${LIBDDLA_PATH}")
 endif()
+message(STATUS "Use FFTW                       : ${LIBRPA_USE_FFTW}")
 message(STATUS "Use LibDDLA                    : ${LIBRPA_USE_DDLA}")
 
 if(LIBRPA_USE_HIP)

@@ -38,6 +38,10 @@ endmacro()
 
 # add serial tests
 config_test(test_la_connector_single_rank 1)
+if(LIBRPA_USE_FFTW)
+  config_test(test_spatial_fft 1)
+  set_tests_properties(test_spatial_fft PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_MAX_ACTIVE_LEVELS=1")
+endif()
 config_test(test_wc_cholesky 4)
 add_test(NAME test_wc_cholesky_serial COMMAND $<TARGET_FILE:test_wc_cholesky>)
 if(IntelMKL_FOUND)
@@ -162,6 +166,17 @@ foreach(target
   )
   config_test(${target} 4)
 endforeach()
+
+add_test(NAME test_epsilon_gpu_grid_missing_dimension
+  COMMAND mpirun -np 4 $<TARGET_FILE:test_epsilon> --headwing-gpu-grid 1)
+set_tests_properties(test_epsilon_gpu_grid_missing_dimension
+  PROPERTIES WILL_FAIL TRUE PROCESSORS 4 TIMEOUT 60)
+if(NOT LIBRPA_USE_LIBRI OR (NOT LIBRPA_USE_CUDA AND NOT LIBRPA_USE_HIP))
+  add_test(NAME test_epsilon_gpu_grid_unsupported_build
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_epsilon> --headwing-gpu-grid 1 4)
+  set_tests_properties(test_epsilon_gpu_grid_unsupported_build
+    PROPERTIES WILL_FAIL TRUE PROCESSORS 4 TIMEOUT 60)
+endif()
 
 # Some processes own no block columns. Check that the matrix helpers do not
 # index the empty row buffer (libstdc++ assertions) and do not pass its null
@@ -359,6 +374,10 @@ if(LIBRPA_LIBRI_HAS_HARTREE)
 endif()
 
 config_test(test_conventional_chi0 1)
+if(LIBRPA_USE_FFTW)
+  target_compile_definitions(test_conventional_chi0 PRIVATE LIBRPA_USE_FFTW)
+  target_compile_definitions(test_epsilon PRIVATE LIBRPA_USE_FFTW)
+endif()
 add_test(NAME test_conventional_chi0_mpi2 COMMAND mpirun -np 2 $<TARGET_FILE:test_conventional_chi0>)
 add_test(NAME test_conventional_chi0_mpi4 COMMAND mpirun -np 4 $<TARGET_FILE:test_conventional_chi0>)
 set_tests_properties(test_conventional_chi0 test_conventional_chi0_mpi2 test_conventional_chi0_mpi4

@@ -24,6 +24,7 @@
 #include "../mpi/base_mpi.h"
 #include "../utils/constants.h"
 #include "mpi_test_config.h"
+#include "fft_test_log.h"
 
 using namespace librpa_int;
 
@@ -315,6 +316,48 @@ void assert_wq_rspace_maps_close(
                 assert_complex_close(actual_block(0, 0), expected_block(0, 0), 1e-12);
             }
         }
+    }
+}
+
+// One Bloch phase gives a delta at R = -1. A wrong sign moves the peak
+// to +1 and a missing normalization changes its height by a factor of three.
+void test_wc_fourier_single_mode()
+{
+    const auto pbc = make_wq_full_pbc();
+    const auto &comm = global::mpi_comm_global_h;
+    const AtomicBasis basis(std::vector<std::size_t>{2, 19});
+    std::map<double, std::map<Vector3_Order<double>, Matz>> dense;
+    atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old pairs;
+    for (const auto &q : pbc.klist)
+    {
+        Matz row(2, 19, MAJOR::ROW), col(2, 19, MAJOR::COL);
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 19; ++j)
+                row(i, j) = col(i, j) =
+                    std::complex<double>(i + 1, j - 3) * std::polar(1., -TWO_PI * q.x);
+        pairs[0][1][q] = std::move(row);
+        dense[0.5][q] = std::move(col);
+    }
+    FFTTestLog log;
+    const auto wr = FT_Wc_freq_q(comm, dense, pbc, true);
+    assert(dense.empty());
+    const auto atom = FT_Wc_q2R(comm, basis, SymmetryContext{}, pairs, TFGrids{}, pbc,
+                                 pbc.Rlist, false, "", false);
+    log.check_fft("FFTW dense Wc q->R batches: ");
+    log.check_fft("FFTW atom-pair Wc q->R blocks: ");
+    for (const auto &r : pbc.Rlist)
+    {
+        const auto &x = wr.at(0.5).at(r);
+        const auto &y = atom.at(0).at(1).at(r);
+        assert(x.major() == MAJOR::COL && y.major() == MAJOR::ROW);
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 19; ++j)
+            {
+                const auto expected = (r.x + 1) % 3 == 0 ? std::complex<double>(i + 1, j - 3)
+                                                         : std::complex<double>{};
+                assert_complex_close(x(i, j), expected, 1.e-12);
+                assert_complex_close(y(i, j), expected, 1.e-12);
+            }
     }
 }
 
@@ -1764,6 +1807,34 @@ void test_gamma_wc_retained_identity(const BlacsCtxtHandler &blacs_h, const bool
         verify_gamma_wc_retained_identity(blacs_h, false, false, 3, 1, false, gpu, false, n);
 }
 
+#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
+void test_rectangular_gpu_headwing(const int rows, const int cols)
+{
+    BlacsCtxtHandler grid(MPI_COMM_WORLD);
+    grid.init();
+    if (rows < 1 || cols < 1 || rows == cols ||
+        grid.nprocs % rows != 0 || cols != grid.nprocs / rows)
+        throw std::invalid_argument("GPU head/wing test requires a rectangular grid covering all ranks");
+    grid.set_grid(rows, cols);
+    grid.init_ddla_handle(ddla::DdlaBackend::GPU);
+
+    // Check the production projection and rank-one update against the analytic Wc,
+    // including Cholesky-to-LU retry when the scalar head is negative.
+    const std::vector<double> head{1.25, -0.5, 1.1};
+    test_wc_layout(grid, "ddla", false, head, true, false, false, true);
+    test_wc_layout(grid, "ddla", true, head, true, false, false, true, false, 0, 2);
+    verify_gamma_wc_retained_identity(grid, true, false, 5, 2, false, true,
+                                      false, 4, true, "ddla");
+
+    // Full head/wing follows an independent route, including filtered modes.
+    verify_gamma_wc_retained_identity(grid, true, false, 3, 2, false, true);
+    verify_gamma_wc_retained_identity(grid, true, true, 53, 2, false, true, true);
+    if (grid.myid == 0)
+        std::cout << "GPU rectangular head/wing checks passed on "
+                  << rows << 'x' << cols << std::endl;
+}
+#endif
+
 #endif
 
 }  // namespace
@@ -1775,6 +1846,27 @@ int main(int argc, char *argv[])
     librpa_int::global::init_global_mpi(MPI_COMM_WORLD);
     librpa_int::global::init_global_io(false, "stdout", false);
 
+    int status = 0;
+    if (argc > 1 && std::string(argv[1]) == "--headwing-gpu-grid")
+    {
+        if (argc != 4)
+        {
+            if (global::mpi_comm_global_h.is_root())
+                std::cerr << "Usage: test_epsilon --headwing-gpu-grid ROWS COLS\n";
+            status = 2;
+        }
+        else
+        {
+#if defined(LIBRPA_USE_LIBRI) && (defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP))
+            test_rectangular_gpu_headwing(std::stoi(argv[2]), std::stoi(argv[3]));
+#else
+            if (global::mpi_comm_global_h.is_root())
+                std::cerr << "--headwing-gpu-grid requires LibRI and a CUDA/HIP build\n";
+            status = 2;
+#endif
+        }
+    }
+    else
     {
         BlacsCtxtHandler blacs_h(MPI_COMM_WORLD);
         blacs_h.init();
@@ -1783,6 +1875,7 @@ int main(int argc, char *argv[])
         test_gamma_s_head_vector(blacs_h);
         test_head_only_trace_logdet_can_use_reduced_response(blacs_h);
         test_trace_logdet_accounts_for_complex_row_pivot(blacs_h);
+        test_wc_fourier_single_mode();
         test_wq_to_wr_symmetry_reduced_q_matches_full_bz();
         test_wq_to_wr_antiunitary_member_conjugates();
         test_wq_to_wr_symmetry_collective_handles_empty_local_rank();
@@ -1863,5 +1956,5 @@ int main(int argc, char *argv[])
     librpa_int::global::finalize_global_io();
     librpa_int::global::finalize_global_mpi();
     MPI_Finalize();
-    return 0;
+    return status;
 }
