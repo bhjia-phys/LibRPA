@@ -285,6 +285,29 @@ to enable it (default `OFF`). For an external ELPA, check whether it was
 built with OpenMP and whether its OpenMP runtime is compatible with
 LibRPA and BLAS.
 
+### Experimental q batches for the periodic LibGDLA response
+
+Set `use_chi0_q_batch = t` in the standalone driver to process the real,
+periodic LibGDLA response with `use_shrink_chi = t`. This development option
+defaults to false. It applies to the per-time-node transform with at least
+two q points. SOC, symmetry-restored LibRI, and delayed transforms retain
+their original paths.
+
+The transform uses a positive, unnormalized three-dimensional FFT on a
+complete unshifted mesh with at most 4096 points. Builds with FFTW use
+its real transform. Without FFTW only power-of-two dimensions use the
+built-in FFT. Other meshes or incomplete R blocks use the original phases in
+a tiled real GEMM. MPI distributes complete matrices in batches. Each
+OpenMP thread projects one q at a time. Set `OMP_MAX_ACTIVE_LEVELS=1`
+with an OpenMP BLAS, or limit a pthread BLAS to one thread per call.
+For small batches the number of active threads can be lower.
+
+The main temporary buffers are limited to 1 GiB per MPI rank, further
+limited by a positive `libri_chi0_collect_max_bytes`. This budget excludes
+inputs, output matrices, metadata, and BLAS/MPI working memory. When a batch
+does not fit, or the ownership or dimensions are unsupported, the driver
+uses the original ScaLAPACK route. Set `use_chi0_q_batch = f` to force it.
+
 ### k-point parallelism for W
 
 W follows the existing SCF eigenvector setting:

@@ -44,6 +44,9 @@
 #include "utils_atomic_basis_blacs.h"
 #ifdef LIBRPA_USE_LIBRI
 #include "../utils/libri_contraction_device.h"
+#ifdef LIBRPA_USE_LIBGDLA
+#include "chi0_q_batch.h"
+#endif
 #include <RI/physics/RPA.h>
 #endif
 #include <array>
@@ -2824,24 +2827,44 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             {
                 map<double, map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>>
                     chi0_tau_q;
-                for (auto q : qlist)
+                bool batched = false;
+#ifdef LIBRPA_USE_LIBGDLA
+                if constexpr (std::is_same_v<Tdata, double>)
                 {
-                    for (auto atpair : atpairs_ABF)
+                    if (global::dev_opts.use_chi0_q_batch && gdla_periodic_rpa)
                     {
-                        auto Mu = atpair.first;
-                        auto Nu = atpair.second;
-                        chi0_tau_q[tau][q][Mu][Nu].create(abf_Cs[Mu], abf_Cs[Nu]);
+                        profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
+                        batched = chi0_q_batch::transform(
+                            chi0s_IJR, qlist, atpairs_ABF, pbc.latvec, mf.get_n_spins(), sinvS,
+                            abf_Cs, atbasis_abf, blacs_ctxt_h, collect_max_bytes, chi0_tau_q[tau],
+                            period_array);
+                        profiler.stop("chi0_q_batch");
+                        if (batched) chi0s_IJR.clear();
+                        else global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
                     }
                 }
-                profiler.start("chi0_libri_routing_ft_Rq");
-                chi_libri_ft_Rq<Tdata>(isp, mf.get_n_spins(), it, tfg, abf_Cs, pbc,
-                                       chi0s_IJR, qlist,
-                                       atpairs_ABF, chi0_tau_q);
-                profiler.stop("chi0_libri_routing_ft_Rq");
-                chi0s_IJR.clear();
-                profiler.start("shrink_chi0_abfs", "Do shrink transformation");
-                shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf, blacs_ctxt_h);
-                profiler.stop("shrink_chi0_abfs");
+#endif
+                if (!batched)
+                {
+                    for (auto q : qlist)
+                    {
+                        for (auto atpair : atpairs_ABF)
+                        {
+                            auto Mu = atpair.first;
+                            auto Nu = atpair.second;
+                            chi0_tau_q[tau][q][Mu][Nu].create(abf_Cs[Mu], abf_Cs[Nu]);
+                        }
+                    }
+                    profiler.start("chi0_libri_routing_ft_Rq");
+                    chi_libri_ft_Rq<Tdata>(isp, mf.get_n_spins(), it, tfg, abf_Cs, pbc,
+                                           chi0s_IJR, qlist,
+                                           atpairs_ABF, chi0_tau_q);
+                    profiler.stop("chi0_libri_routing_ft_Rq");
+                    chi0s_IJR.clear();
+                    profiler.start("shrink_chi0_abfs", "Do shrink transformation");
+                    shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf, blacs_ctxt_h);
+                    profiler.stop("shrink_chi0_abfs");
+                }
                 profiler.start("chi0_libri_routing_ft_tw");
                 chi_libri_ft_tw(isp, mf.get_n_spins(), it, tfg, chi0_tau_q, qlist, atpairs_ABF,
                                 chi0_q);

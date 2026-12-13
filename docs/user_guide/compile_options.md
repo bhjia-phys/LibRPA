@@ -145,6 +145,27 @@ The log identifies the selected Γ-point or periodic solver for each stage.
 Spinor or complex tensors and symmetry-reduced real-space sectors use
 LibRI. Screened interaction and exact exchange use their existing backends.
 
+The periodic response memory optimizations come from the LibGDLA installation.
+The tested revision of [LibGDLA #23](https://github.com/userchba/LibGDLA/pull/23)
+is `96799b0399162e002ed6961b634dc8bf262ad497`. Use the same LibDDLA
+installation and compatible LibRI headers for both libraries.
+
+For a HIP build with FFTW, add these options to the standard configuration.
+
+```sh
+cmake -S . -B build -DLIBRPA_USE_LIBRI=ON -DLIBRPA_USE_LIBRI_GPU=ON \
+  -DLIBRPA_USE_LIBGDLA=ON -DLIBRPA_USE_DDLA=ON -DLIBRPA_USE_HIP=ON \
+  -DLIBDDLA_PATH="$DDLA_PREFIX" -DLibDDLA_DIR="$DDLA_PREFIX/lib/cmake/LibDDLA" \
+  -DLibGDLA_DIR="$GDLA_PREFIX/lib/cmake/LibGDLA" -DLIBRPA_USE_FFTW=ON \
+  -DFFTW3_ROOT="$FFTW_PREFIX"
+```
+
+With HIP, `parallel_routing = libgdla` and `use_gpu = t`, the default
+ScaLAPACK selection in builds without ELPA keeps the Coulomb eigensolver
+on the CPU. Set `eigensolver_method = ddla` to select the device solver.
+Both choices retain the LibGDLA GPU contractions and DDLA linear algebra.
+Check that FFTW and BLAS load a compatible OpenMP runtime.
+
 (librpa-use-libri-gpu)=
 ### `LIBRPA_USE_LIBRI_GPU`
 

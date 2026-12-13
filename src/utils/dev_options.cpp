@@ -6,6 +6,7 @@ namespace librpa_int
 DevOptions::DevOptions() :
     use_chi0_q_uhap_split(false),
     use_delayed_ft_shrink(false),
+    use_chi0_q_batch(false),
     use_real_dense_gw_wc(false),
     use_mixed_type_ddla(false)
 {}

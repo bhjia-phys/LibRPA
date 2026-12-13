@@ -38,6 +38,11 @@ public:
     template <class T>
     bool r_to_q(const Cells &rs, const std::vector<const T *> &src, const std::vector<Z *> &dst,
                 std::size_t elements, double scale);
+    // A real input can hold the independent Fourier coefficients in place.
+    // The q-pair destinations are exclusive planes, null for redundant modes.
+    using RealPlanes = std::array<double *, 2>;
+    bool r_to_q_packed(const Cells &rs, const std::vector<double *> &src,
+                       const std::vector<RealPlanes> &planes, std::size_t elements, double scale);
     bool q_to_r(const Cells &rs, const std::vector<const Z *> &src, const std::vector<Z *> &dst,
                 std::size_t elements);
 };

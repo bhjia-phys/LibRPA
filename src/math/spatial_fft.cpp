@@ -99,8 +99,8 @@ struct SpatialFFT::Plan
         return handle != nullptr;
     }
 
-    template <class T>
-    bool run(const Cells &rs, const std::vector<const T *> &src, const std::vector<Z *> &dst,
+    template <class T, class Destination>
+    bool run(const Cells &rs, const std::vector<const T *> &src, const std::vector<Destination> &dst,
              std::size_t elements, double scale)
     {
         constexpr bool real = std::is_same_v<T, double>;
@@ -146,8 +146,16 @@ struct SpatialFFT::Plan
             {
                 const auto *values = out + to[b] * width;
                 const double imag = real && conjugate[b] ? -scale : scale;
-                for (int k = 0; k < len; ++k)
-                    dst[b][e + k] = Z(scale * values[k][0], imag * values[k][1]);
+                if constexpr (std::is_same_v<Destination, RealPlanes>)
+                {
+                    if (!dst[b][0]) continue;
+                    for (int k = 0; k < len; ++k) dst[b][0][e + k] = scale * values[k][0];
+                    if (dst[b][1])
+                        for (int k = 0; k < len; ++k) dst[b][1][e + k] = imag * values[k][1];
+                }
+                else
+                    for (int k = 0; k < len; ++k)
+                        dst[b][e + k] = Z(scale * values[k][0], imag * values[k][1]);
             }
         }
         return true;
@@ -184,6 +192,14 @@ template bool SpatialFFT::r_to_q(const Cells &, const std::vector<const double *
                                  const std::vector<Z *> &, std::size_t, double);
 template bool SpatialFFT::r_to_q(const Cells &, const std::vector<const Z *> &,
                                  const std::vector<Z *> &, std::size_t, double);
+
+bool SpatialFFT::r_to_q_packed(const Cells &rs, const std::vector<double *> &src,
+                               const std::vector<RealPlanes> &planes, std::size_t elements, double scale)
+{
+    // Each worker reads all R values for its tile before overwriting any of them.
+    return plan_ && plan_->kind == Kind::real_r_to_q &&
+           plan_->run(rs, std::vector<const double *>(src.begin(), src.end()), planes, elements, scale);
+}
 
 bool SpatialFFT::q_to_r(const Cells &rs, const std::vector<const Z *> &src,
                         const std::vector<Z *> &dst, std::size_t elements)
