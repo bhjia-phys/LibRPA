@@ -61,7 +61,7 @@ void check_fft()
     assert(!RealFFTGrid(period, lat, q).available());
 }
 
-void check(const BlacsCtxtHandler &grid, int spins, bool regular = false)
+void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool device = false)
 {
     AtomicBasis large(std::vector<std::size_t>{3, 2}), small(std::vector<std::size_t>{1, 2});
     const Matrix3 lat(1, 0.23, 0, 0.32, 1.2, 0, -0.1, 0.4, 1);
@@ -115,7 +115,7 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false)
         assert(!transform(input, qs, pairs, lat, spins, u, large, small, grid, 0, out, period));
         assert(out.empty());
     }
-    assert(transform(input, qs, pairs, lat, spins, u, large, small, grid, 0, out, period));
+    assert(transform(input, qs, pairs, lat, spins, u, large, small, grid, 0, out, period, device));
     assert(out.size() == (pairs.empty() ? 0 : qs.size()));
     for (const auto &q : qs)
     {
@@ -151,6 +151,50 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false)
                 }
         }
     }
+    // Independent complex W blocks. The diagonal atom blocks deliberately
+    // contain two different triangles and the off-diagonal has a missing partner.
+    WBlocks wc;
+    auto w = [](int i, int j, const Q &q) {
+        return Z(0.7 * i + j - q.y, .13 * j - .04 * i + q.x);
+    };
+    for (const auto &[i, j] : pairs)
+        for (const auto &q : qs)
+        {
+            Matz v(small[i], small[j]);
+            for (int a = 0; a < v.nr(); ++a)
+                for (int b = 0; b < v.nc(); ++b) v(a, b) = w(i + a, j + b, q);
+            wc[i][j][q] = std::move(v);
+        }
+    // If a single owner is missing a q, even empty peers must fall back.
+    if (wc.count(0) && wc.at(0).count(0)) wc.at(0).at(0).erase(qs.back());
+    assert(!unfold(wc, qs, u, large, small, grid, 0, device));
+    if (wc.count(0) && wc.at(0).count(0))
+    {
+        Matz v(1, 1);
+        v(0, 0) = w(0, 0, qs.back());
+        wc.at(0).at(0)[qs.back()] = std::move(v);
+    }
+    assert(!unfold(wc, qs, u, large, small, grid, grid.myid == 0 ? 1 : 0, device));
+    assert(unfold(wc, qs, u, large, small, grid, 0, device));
+    for (const auto &[i, j] : pairs)
+        for (const auto &q : qs)
+        {
+            const auto &x = u.at(q);
+            const auto &v = wc.at(i).at(j).at(q);
+            assert(v.nr() == int(large[i]) && v.nc() == int(large[j]));
+            for (int a = 0; a < v.nr(); ++a)
+                for (int b = 0; b < v.nc(); ++b)
+                {
+                    Z ref{};
+                    for (int k = 0; k < 3; ++k)
+                        for (int h = 0; h < 3; ++h)
+                        {
+                            const Z wh = h == 0 && k > 0 ? std::conj(w(h, k, q)) : w(k, h, q);
+                            ref += std::conj(x(k, 3 * i + a)) * wh * x(h, 3 * j + b);
+                        }
+                    assert(std::abs(v(a, b) - ref) < 2.e-12);
+                }
+        }
 }
 }  // namespace
 int main(int argc, char **argv)
@@ -164,6 +208,18 @@ int main(int argc, char **argv)
         grid.set_square_grid();
         check(grid, 1);
         check(grid, 1, true);
+        // Before initialization even GPU builds must collectively use the CPU.
+        check(grid, 2, false, true);
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (argc == 2 && std::string(argv[1]) == "--gpu")
+        {
+            grid.init_ddla_handle(ddla::DdlaBackend::GPU);
+            assert(DeviceProjection::create(grid, 5, 3, 2, true));
+            check(grid, 1, false, true);
+            check(grid, 2, true, true);
+            if (grid.myid == 0) std::cout << "GPU projection checks passed\n";
+        }
+#endif
         grid.set_horizontal_grid();
         check(grid, 2);
         check(grid, 2, true);

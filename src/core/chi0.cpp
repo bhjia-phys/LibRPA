@@ -2831,13 +2831,14 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #ifdef LIBRPA_USE_LIBGDLA
                 if constexpr (std::is_same_v<Tdata, double>)
                 {
-                    if (global::dev_opts.use_chi0_q_batch && gdla_periodic_rpa)
+                    if ((global::dev_opts.use_chi0_q_batch || global::dev_opts.use_gpu_q_batch) &&
+                        gdla_periodic_rpa)
                     {
                         profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
                         batched = chi0_q_batch::transform(
                             chi0s_IJR, qlist, atpairs_ABF, pbc.latvec, mf.get_n_spins(), sinvS,
                             abf_Cs, atbasis_abf, blacs_ctxt_h, collect_max_bytes, chi0_tau_q[tau],
-                            period_array);
+                            period_array, global::dev_opts.use_gpu_q_batch);
                         profiler.stop("chi0_q_batch");
                         if (batched) chi0s_IJR.clear();
                         else global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
@@ -3842,6 +3843,17 @@ void Chi0::unfold_abfs_Wc_q(
 {
     using global::profiler;
     using global::ofs_myid;
+
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
+    if (global::dev_opts.use_wc_q_batch || global::dev_opts.use_gpu_q_batch)
+    {
+        const std::size_t limit = libri_collect_max_bytes > 0 ? libri_collect_max_bytes : 0;
+        if (chi0_q_batch::unfold(Wc_q, qlist, sinvS, abf_unfold, atbasis_abf, blacs_ctxt_h,
+                                 limit, global::dev_opts.use_gpu_q_batch))
+            return;
+        ofs_myid << "Wc q batch unavailable, using ScaLAPACK\n";
+    }
+#endif
 
     const bool debug = false;
     const int all_mu = abf_unfold.nb_total;

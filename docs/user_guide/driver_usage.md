@@ -287,26 +287,42 @@ LibRPA and BLAS.
 
 ### Experimental q batches for the periodic LibGDLA response
 
-Set `use_chi0_q_batch = t` in the standalone driver to process the real,
-periodic LibGDLA response with `use_shrink_chi = t`. This development option
-defaults to false. It applies to the per-time-node transform with at least
-two q points. SOC, symmetry-restored LibRI, and delayed transforms retain
-their original paths.
+The standalone driver supports three experimental q-batch options in a
+LibGDLA build. All default to false. Enable `use_shrink_abfs = t` and
+`use_shrink_chi = t` for a compressed GW calculation.
 
-The transform uses a positive, unnormalized three-dimensional FFT on a
-complete unshifted mesh with at most 4096 points. Builds with FFTW use
+| Option | Operation |
+| --- | --- |
+| `use_chi0_q_batch = t` | Fourier transform and project the real periodic LibGDLA response at each time node on the CPU. |
+| `use_wc_q_batch = t` | Expand the compressed atom-pair Wc matrices on the CPU before their q-to-R transform. This also applies to frequency export. |
+| `use_gpu_q_batch = t` | Request both batches and run their dense products on the dataset's LibDDLA GPU handle. This takes precedence over the two CPU switches. |
+
+For the GPU path, set `use_gpu = t` and `use_gpu_q_batch = t` with
+`parallel_routing = libgdla`. Each q owner uses two complex FP64 batched
+GEMMs per window. Compression computes `U chi0 U^H` and expansion computes
+`U^H Wc U`, where U has the compressed basis on its rows. The intermediate
+stays on the device. MPI redistribution, packing and Fourier transforms
+remain on the host. Check the `chi0 q batch:` and `Wc q batch:` lines in
+per-rank logs for `GPU=1`. If any rank cannot set up the device workspace,
+all ranks use CPU batches. Errors during GPU execution stop the calculation.
+
+The response transform uses a positive, unnormalized three-dimensional FFT on
+a complete unshifted mesh with at most 4096 points. Builds with FFTW use
 its real transform. Without FFTW only power-of-two dimensions use the
 built-in FFT. Other meshes or incomplete R blocks use the original phases in
-a tiled real GEMM. MPI distributes complete matrices in batches. Each
-OpenMP thread projects one q at a time. Set `OMP_MAX_ACTIVE_LEVELS=1`
-with an OpenMP BLAS, or limit a pthread BLAS to one thread per call.
-For small batches the number of active threads can be lower.
+a tiled real GEMM. SOC, symmetry-restored LibRI and delayed response
+transforms retain their original response paths.
 
-The main temporary buffers are limited to 1 GiB per MPI rank, further
-limited by a positive `libri_chi0_collect_max_bytes`. This budget excludes
-inputs, output matrices, metadata, and BLAS/MPI working memory. When a batch
-does not fit, or the ownership or dimensions are unsupported, the driver
-uses the original ScaLAPACK route. Set `use_chi0_q_batch = f` to force it.
+MPI distributes complete matrices in windows with at most one q per
+OpenMP thread on each rank. Set `OMP_MAX_ACTIVE_LEVELS=1` with an OpenMP
+BLAS, or limit a pthread BLAS to one thread per call. The main temporary
+host buffers are capped at 1 GiB per rank. A positive
+`libri_chi0_collect_max_bytes` further limits the response buffers.
+This excludes inputs, output matrices, metadata and BLAS/MPI working
+memory. Device storage per local q is approximately `16 * (n + m)^2`
+bytes for original and compressed basis sizes n and m. The existing
+ScaLAPACK path handles single q points, unsupported ownership or dimensions,
+and batches that cannot fit. Leave all three options off to force that path.
 
 ### k-point parallelism for W
 
