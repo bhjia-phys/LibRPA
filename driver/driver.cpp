@@ -52,7 +52,7 @@ DriverParams::DriverParams():
     fn_dielfunc("dielecfunc_out"),
     fn_vxc_scf("vxc_out"),
     prefix_velocity("mommat_ks_kpt_"),
-    g0w0_headwing_velocity("file"),
+    option_velocity("pyatb"),
     g0w0_fn_hr(""),
     g0w0_fn_hr_spin1(""),
     g0w0_fn_sr(""),
@@ -67,7 +67,6 @@ DriverParams::DriverParams():
     i_state_low(0),
     i_state_high(default_i_state_high),
     output_hamgnn(false),
-    use_pyatb(false),
     output_gw_spec_func(false),
     sf_omega_start(0.0),
     sf_omega_end(1.0),
@@ -206,7 +205,6 @@ std::string DriverParams::format()
             normal_pair(output_energy_qp),
             normal_pair(output_gw_spec_func),
             normal_pair(output_hamgnn),
-            normal_pair(use_pyatb),
         };
     for (const auto &[k, v]: bool_params)
         ss << k << " = " << std::boolalpha << v << std::endl;
@@ -222,11 +220,6 @@ std::string DriverParams::format()
     std::string normalized_task = task;
     std::transform(normalized_task.begin(), normalized_task.end(),
                    normalized_task.begin(), [](unsigned char c) { return std::tolower(c); });
-    if (requested_option_dielect_func == 6)
-    {
-        ss << "option_dielect_func_requested = 6" << std::endl;
-        ss << "option_dielect_func_effective = 3" << std::endl;
-    }
     if (normalized_task == "hartree")
     {
         ss << "hartree_reference_scale = " << hartree_reference_scale << '\n';
@@ -234,8 +227,8 @@ std::string DriverParams::format()
     }
     if (normalized_task == "g0w0" || normalized_task == "g0w0_band")
     {
-        ss << "g0w0_headwing_velocity = " << g0w0_headwing_velocity << std::endl;
-        if (g0w0_headwing_velocity == "native")
+        ss << "option_velocity = " << option_velocity << std::endl;
+        if (option_velocity == "native")
         {
             ss << "g0w0_fn_hr = " << g0w0_fn_hr << std::endl;
             ss << "g0w0_fn_hr_spin1 = " << g0w0_fn_hr_spin1 << std::endl;
@@ -358,7 +351,6 @@ std::vector<std::pair<size_t, size_t>> local_atpair;
 librpa::Handler h;
 
 librpa::Options opts;
-int requested_option_dielect_func = 0;
 
 #define normal_pair(name) {#name, opts.name}
 #define bool_pair(name) {#name, get_bool(opts.name)}
@@ -387,6 +379,9 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
             normal_pair(libri_g0w0_threshold_Wc),
             normal_pair(qpe_solver_thres),
             normal_pair(qpe_solver_damp_factor),
+            normal_pair(anacon_aaa_tolerance),
+            normal_pair(anacon_ridge_lambda),
+            normal_pair(anacon_ridge_den_weight),
             normal_pair(sf_gf_omega_shift),
             normal_pair(sf_sigc_omega_shift),
         };
@@ -421,7 +416,10 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
             {"tfgrids_type", get_tfgrid_string(opts.tfgrids_type)},
             {"anacon_tfgrids_type", get_tfgrid_string(opts.anacon_tfgrids_type)},
             {"parallel_routing", get_routing_string(opts.parallel_routing)},
+            {"chi0_method", get_method_string(opts.chi0_method)},
             {"rpa_headwing_mode", opts.rpa_headwing_mode},
+            {"eigensolver_method", opts.eigensolver_method},
+            {"linear_algorithm", opts.linear_algorithm},
         };
 
     const std::vector<std::pair<std::string, bool>> bool_params
@@ -437,11 +435,7 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
             bool_pair(output_abacus_gw_gf),
             bool_pair(use_shrink_abfs),
             bool_pair(use_shrink_chi),
-            bool_pair(use_scalapack_ecrpa),
-            bool_pair(use_scalapack_gw_wc),
-            bool_pair(use_cholesky_gw_wc),
-            bool_pair(use_gpu_replace_scalapack),
-            bool_pair(use_elpa_sqrt_coulomb),
+            bool_pair(use_gpu),
             bool_pair(use_kpara_scf_eigvec),
             bool_pair(read_sigc_mat_rf),
             bool_pair(output_gw_sigc_ks_kf),
@@ -454,6 +448,8 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
             bool_pair(output_gw_sigc_mat_rt),
             bool_pair(output_wc_rf),
             bool_pair(output_wc_rf_atom_pair),
+            bool_pair(output_chi0_rf),
+            bool_pair(output_chi0_static),
             bool_pair(use_qpe_adaptive_damp),
             bool_pair(use_qpe_legacy_update),
             bool_pair(override_qpe_solver_nan),
@@ -461,6 +457,7 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
         };
 
     for (const auto &[k, v] : str_params) ss << k << " = " << v << endl;
+    ss << "anacon_method = " << get_anacon_string(opts.anacon_method) << endl;
 
     for (const auto &[k, v] : int_params) ss << k << " = " << v << endl;
 
@@ -476,6 +473,22 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
 
 #undef normal_pair
 #undef bool_pair
+
+LibrpaAnalyContMethod get_anacon_method(const std::string &method)
+{
+    if (method == "pade") return LIBRPA_ANACON_PADE;
+    if (method == "aaa") return LIBRPA_ANACON_AAA;
+    if (method == "ridge") return LIBRPA_ANACON_RIDGE;
+    throw std::runtime_error("anacon_method must be pade, aaa or ridge");
+}
+
+std::string get_anacon_string(LibrpaAnalyContMethod method) noexcept
+{
+    if (method == LIBRPA_ANACON_PADE) return "pade";
+    if (method == LIBRPA_ANACON_AAA) return "aaa";
+    if (method == LIBRPA_ANACON_RIDGE) return "ridge";
+    return "unset";
+}
 
 LibrpaTimeFreqGrid get_tfgrid_type(const std::string& grid_str)
 {
@@ -523,6 +536,7 @@ LibrpaParallelRouting get_parallel_routing(const std::string& routing_str_low)
     if (routing_str_low == "rtau") return LIBRPA_ROUTING_RTAU;
     if (routing_str_low == "atompair") return LIBRPA_ROUTING_ATOMPAIR;
     if (routing_str_low == "libri") return LIBRPA_ROUTING_LIBRI;
+    if (routing_str_low == "libgdla") return LIBRPA_ROUTING_LIBGDLA;
     throw std::runtime_error("Unknown parallel routing string: " + routing_str_low);
 }
 
@@ -532,6 +546,23 @@ std::string get_routing_string(LibrpaParallelRouting routing)
     if (routing == LIBRPA_ROUTING_ATOMPAIR) return "atompair";
     if (routing == LIBRPA_ROUTING_RTAU) return "rtau";
     if (routing == LIBRPA_ROUTING_LIBRI) return "libri";
+    if (routing == LIBRPA_ROUTING_LIBGDLA) return "libgdla";
+    return "unset";
+}
+
+LibrpaMethod get_method(const std::string& method_str_low)
+{
+    if (method_str_low == "auto") return LIBRPA_METHOD_AUTO;
+    if (method_str_low == "space_time") return LIBRPA_METHOD_SPACE_TIME;
+    if (method_str_low == "conventional") return LIBRPA_METHOD_CONVENTIONAL;
+    throw std::runtime_error("Unknown method string: " + method_str_low);
+}
+
+std::string get_method_string(LibrpaMethod method)
+{
+    if (method == LIBRPA_METHOD_AUTO) return "auto";
+    if (method == LIBRPA_METHOD_SPACE_TIME) return "space_time";
+    if (method == LIBRPA_METHOD_CONVENTIONAL) return "conventional";
     return "unset";
 }
 

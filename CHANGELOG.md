@@ -2,6 +2,139 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Replaced the `g0w0_headwing_velocity` selector with `option_velocity`, whose values are `pyatb` (default) and `native`, and removed the `option_dielect_func = 6` driver preset. Every analytic head/wing option (`3`, `4`, `53`) accepts either velocity source through the new selector, so the preset no longer served a distinct purpose. Inputs that still set `option_dielect_func = 6` must switch to `option_dielect_func = 3` with `option_velocity = native`; inputs that set `g0w0_headwing_velocity = file` must use `option_velocity = pyatb`. The `use_pyatb` switch is gone; it only guarded rejections. The external optical bundle directory is `pyatb_librpa_df/`.
+
+- Removed `use_scalapack_ecrpa` and `use_scalapack_gw_wc` from inputs and the
+  C/Fortran options structure. Recompile library clients and remove both
+  keywords from input files. ScaLAPACK is selected automatically for supported
+  RPA routes; Wc always uses the shared descriptor-based implementation.
+  R-tau and builds without LibRI retain automatic conventional RPA assembly.
+  Removed five unused epsilon helpers and the unused MP2 placeholder.
+
+- Replaced `use_elpa_sqrt_coulomb` with `eigensolver_method = scalapack|ddla|elpa`
+  for distributed Coulomb matrix powers. Recompile applications using the C or
+  Fortran options structure. Old input keywords now produce a migration error.
+  The default remains ELPA when compiled in, otherwise ScaLAPACK. A DDLA or ELPA
+  selection falls back to ScaLAPACK when that solver is not compiled in.
+  `use_gpu_replace_scalapack` selects DDLA's GPU or CPU backend in CUDA/HIP builds.
+
+- Raised LibRPA's CMake minimum to 3.18 to match its own use of `FindCUDAToolkit` and `CMP0104`. The standalone download and source-preparation scripts remain compatible with 3.13.
+- Stopped shipping third-party sources. Default configuration uses network access, cached archives or prepared sources. For offline builds, download archives with `cmake/LibRPADownloadThirdparty.cmake` on a connected machine and transfer them to the build machine.
+- Resolve explicit include directories without searching system paths. Invalid paths stop configuration without a download fallback.
+- Changed the real-space EXX and Sigma_c output to one indexed binary layout. EXX writes one `ExxR_ispin_SS_s_BK_myid_NNNNN.bin` file per MPI rank and spin/spinor channel instead of one file per (I,J,R) block, and keeps its real or complex storage. Sigma_c changes its extension from `.dat` to `.bin` and stores its frequency in the header. Every file starts with a header that holds a magic string, a byte-order marker, the layout version, the kind, the number of ranks, the rank, the scalar type, the block count, and a run identifier shared by all files of one output. A reader takes the file set from the file of rank 0 (its rank count and run identifier), uses ranks `0..nprocs-1` of that run, and ignores files of higher ranks, which an earlier run with more ranks leaves in the directory. The Sigma_c restart does this and stops on a missing file or a file of another run. External readers and filename patterns must be updated ([#65](https://github.com/AESM-Group/LibRPA/pull/65)).
+- Removed automatic loading of `cmake.inc` and the `LIBRPA_USE_CMAKE_INC` build option. Use CMake `-C` initial cache files or `-D` arguments instead ([#85](https://github.com/AESM-Group/LibRPA/issues/85)).
+
+### Added
+
+- Added `output_chi0_rf` and `output_chi0_static` (default off) to export the
+  bare chi0 of `task = rpa` and single-shot `task = g0w0` in the full auxiliary
+  basis, also with `use_shrink_abfs = t`: at the grid node of smallest |omega|,
+  and at omega = 0 from a separate build on the doubled minimax time quadrature.
+  Full-crystal symmetry writes representative q-points with Delta operators.
+  The file formats are described under Output Control in the runtime parameters
+  ([#104](https://github.com/AESM-Group/LibRPA/pull/104)).
+- Added `linear_algorithm = scalapack|ddla` alongside `eigensolver_method` for
+  independent dense-operation and Coulomb-eigensolver selection. The existing
+  `use_gpu_replace_scalapack` flag promotes native operations to DDLA and native
+  diagonalization to ELPA, or GPU DDLA when ELPA is unavailable.
+- Added `LIBRPA_USE_DDLA` independently of CUDA/HIP, allowing CPU-only DDLA
+  eigensolvers and managed builds without GPU toolkits. GPU builds enable DDLA
+  by default; CPU-only builds keep it optional and disabled by default.
+- Added `LIBRPA_THIRDPARTY_ARCHIVE_DIR` for archive storage, `LIBRPA_THIRDPARTY_DOWNLOAD`, and separate download and source-preparation scripts with archive SHA-256 verification. Prepared sources stay in each checkout's `thirdparty/src/`. Local source edits are preserved with an `unpinned` warning.
+- Added `LIBDDLA_SOURCE_DIR`, `GREENX_SOURCE_DIR` and `ELPA_SOURCE_DIR` for local source builds, pristine LibComm/greenX/ELPA overlays, parent dependency targets, and dependency source summaries. Added `GREENX_PATH` for installations, with compatibility warnings for prebuilt greenX, ELPA and LibDDLA. Rejected ambiguous source/installation paths.
+- Added opt-in AAA and ridge analytic continuation for GW/QSGW/cRPA, retaining
+  the original Pade default. Set `anacon_method=aaa` or `anacon_method=ridge`;
+  ridge uses coefficient penalty `1e-12` and denominator weight `10` unless
+  overridden. Values and derivatives are shared by quasiparticle solvers,
+  spectra, resampling and QSGW matrices. Rebuild host bindings for the extended
+  options structure. Unmet AAA tolerance is reported; numerical continuation
+  failures leave affected GW diagnostic states or spectral frequencies as NaN.
+  The standalone cRPA fit retains all source nodes independently of GW counts.
+- Added conventional k-space RPA energies, for all parallel routings and for
+  builds without LibRI. Required replicated scalar or collinear eigenvectors on
+  the full k mesh, `use_symmetry_rpa = false`, and `use_shrink_abfs = false`.
+- Added the option `chi0_method` (`auto`, `space_time`, `conventional`) and the
+  enum `LibrpaMethod`. `auto` selected the conventional method on frequency-only
+  grids such as `tfgrids_type = GL`, and the space-time method otherwise.
+  `conventional` also used the frequency nodes of grids with time nodes, such as
+  `minimax`.
+- Rejected frequency-only grids and `chi0_method = conventional` at the start
+  of GW and cRPA calculations.
+- Stopped RPA energy calculations at the start in builds without LibRI when
+  `use_scalapack_ecrpa = true` with the `atompair` or `libri` routing. They
+  previously stopped after the response was built.
+
+### Changed
+
+- Restricted real FP64 Wc screening to eligible Gamma-only meshes, including scalar head-only corrections. Every q on a multi-k mesh now uses complex FP64 throughout screening.
+
+- Aligned backend adapters with the released LibDDLA public interfaces and
+  upstream LibRI's staged GPU callbacks. Use native mixed GEMM without custom
+  caller-workspace extensions. See [third-party maintenance](docs/develop/thirdparty.md)
+  for exact dependency revisions and portability patches.
+- Kept C++ linear-algebra connectors together under `src/math`, with raw
+  external declarations under `src/interface`. Centralized one-rank host
+  BLAS/LAPACK dispatch in `LaConnector`, retaining explicit DDLA/ELPA choices,
+  and removed the separate replicated LAPACK Wc path.
+- Unified distributed matrix powers in `power_hemat_la` and `power_hemat_la_real`.
+  ScaLAPACK, DDLA and ELPA share diagonalization, filtering, scaling and
+  reconstruction on the caller's distribution. Outer calculations supply
+  handles and GPU A/Z/scaled buffers and select the device.
+- Unified distributed eigensolver calls under `LaConnector::pheev`, with caller-owned
+  host/device matrices and DDLA backend selection from the existing handle. Corrected
+  the real ScaLAPACK SYEV Fortran argument list so workspace queries and `INFO`
+  reporting use the native interface.
+- GreenX selection now uses the supplied target, source path or installation prefix, with managed sources as the default. The legacy selection switch is deprecated and ignored.
+- Renamed ELPA source-build settings to `LIBRPA_ELPA_KERNEL`, `LIBRPA_ELPA_OPENMP`, `LIBRPA_ELPA_CONFIGURE_ARGS` and `LIBRPA_ELPA_LIBS`. Source versions now come from the selected source tree; the manifest controls the downloaded release.
+- Standardized installation prefix options as `LIBDDLA_PATH`, `ELPA_PATH` and `GREENX_PATH`.
+- Unified ELPA selection under `LIBRPA_USE_ELPA`, which defaults to `OFF`. Setting it to `ON` builds managed sources when no dependency is supplied. A parent ELPA target, source path or installation prefix enables ELPA automatically.
+- Updated cereal for LibRI tuple serialization and LibRI for its portable
+  allocator and public DDLA adapter. LibRPA no longer patches LibRI.
+
+### Deprecated
+
+- Deprecated legacy `SigcRF_*.dat` checkpoints. Restart still reads them with a
+  warning; new checkpoints use the indexed `.bin` format. Legacy reading will
+  be removed in a future release ([#65](https://github.com/AESM-Group/LibRPA/pull/65)).
+  The legacy files have no header, so the restart still takes their rank count from the
+  largest rank in the file names; leftover files of an earlier run with more ranks must be
+  removed by hand.
+
+### Fixed
+
+- Fixed Gamma screening of Hermitian complex Coulomb matrices and complex
+  macroscopic head values in the internal Wc interface. Before this fix,
+  the Gamma square roots dropped imaginary Coulomb entries, and Cholesky
+  could incorrectly succeed on a non-Hermitian head-corrected dielectric.
+  On two-by-two tests of revision `7e1a5cf`, maximum Wc entry errors were
+  0.242 and 0.0298, respectively. The public GW scalar-head input is real.
+
+- Fixed mixed matrix layouts in the dense LAPACK screened-interaction path (`use_scalapack_gw_wc = false`), present in v0.5.0 through v0.9.0. The mismatch caused an assertion failure and could give incorrect complex screened interactions when assertions were disabled. The numerical error depends on the input ([#66](https://github.com/AESM-Group/LibRPA/issues/66)).
+- Ignored Git metadata (`.git` file or directory) at the root of a user-supplied source path when computing third-party tree hashes. A submodule or clone at the pinned commit now has status `pinned` and not `unpinned`. Overlay copies leave out the root `.git`, so patching works for a submodule.
+- Detected parent greenX targets automatically, avoiding duplicate targets.
+- Synchronized dependency versions in the license list with the manifest.
+- Made the managed LibDDLA CPU build portable to macOS: optional BLAS thread
+  controls remain optional at link time, and unsupported per-thread resource
+  counters use explicitly labeled process counters. Added a macOS CPU build check.
+- Rejected failed Gamma RPA block LU factorizations before reading incomplete
+  factors in Release builds, with collective status checks and GPU cleanup.
+- Trimmed and validated backend input names so inline comments and trailing
+  whitespace do not silently change the selected backend.
+- Passed the OpenMP runtime to the ELPA source build with MKL, so that ELPA's `configure` can link `mkl_intel_thread`.
+- Handled ranks with no local Wc elements in the complex cosine transform of Wc, which divided by zero when computing batch sizes ([#65](https://github.com/AESM-Group/LibRPA/pull/65)).
+
+- Fixed the `map::at` failure of RPA energies with `parallel_routing = rtau` for
+  more than one q point on more than one MPI rank.
+- Restored the full-BZ `W(R)` reconstruction for the auxiliary-basis shrink
+  path when the k list holds every Brillouin-zone member, which is how the
+  FHI-aims reader exports its SCF k-points. Both k-point forms, the reduced
+  (IBZ) list and the full-Brillouin-zone list, are now accepted and reach the
+  same accumulation.
+- Linked `mkl_gnu_thread` for GCC C++ and selected the MKL BLACS library from the MPI headers. Configuration rejects detected OpenMP runtime conflicts in ELPA source builds and prebuilt dependencies.
+- Kept the native head/wing full-grid frame with the task that armed it. Both public velocity setters now drop it, and creating a QSGW task drops an inherited one, so a handler reused across tasks can no longer differentiate a stale mesh and velocity while producing plausible numbers.
+
 ## [0.9.0] - 2026-10-31
 
 ### Breaking changes

@@ -40,15 +40,17 @@
 #include "ri.h"
 #include "utils_atomic_basis_blacs.h"
 #ifdef LIBRPA_USE_LIBRI
-#ifndef __GPU_RI
-#include <RI/parallel/Parallel_LRI_Equally_Weighted.h>
-#endif
+#include "../utils/libri_contraction_device.h"
 #include <RI/physics/RPA.h>
-#include <RI/physics/symmetry/Symmetry_Filter.h>
 #endif
 #include <array>
 #include <map>
 
+#ifdef LIBRPA_USE_LIBGDLA
+#include <optional>
+#include <gdla/contractions.hpp>
+#include "gdla_backend.h"
+#endif
 
 namespace librpa_int {
 
@@ -550,42 +552,6 @@ static bool can_use_chi0_rspace_symmetry(
     return symmetry_ctx.count_irreducible_blocks() < n_full_blocks;
 }
 
-template <typename TA, typename TC, typename Tdata>
-class OutputOnlyFilter_Chi0_Symmetry : public RI::Filter_Atom<TA, std::pair<TA, TC>>
-{
-  public:
-    using TAC = std::pair<TA, TC>;
-
-    OutputOnlyFilter_Chi0_Symmetry(
-        const TC &period,
-        const std::map<std::pair<TA, TA>, std::set<TC>> &irreducible_sector)
-        : symmetry_(period, irreducible_sector)
-    {
-    }
-
-    bool filter_for2(const RI::Label::ab_ab &label,
-                     const TA &A1,
-                     const TAC &A2) const override
-    {
-        if (label == RI::Label::ab_ab::a1b2_a2b1)
-            return !this->symmetry_.in_irreducible_sector(A1, A2);
-        return false;
-    }
-
-    bool filter_for32(const RI::Label::ab_ab &label,
-                      const TA &A1,
-                      const TAC &,
-                      const TAC &A3) const override
-    {
-        if (label == RI::Label::ab_ab::a1b1_a2b2)
-            return !this->symmetry_.in_irreducible_sector(A1, A3);
-        return false;
-    }
-
-  private:
-    RI::Symmetry_Filter<TA, TC, Tdata> symmetry_;
-};
-
 template <typename Tdata>
 static RI::Tensor<Tdata> convert_complex_matrix_to_libri_tensor_chi0(
     const ComplexMatrix &matrix)
@@ -824,8 +790,6 @@ Chi0::Chi0(const MeanField &mf_in, const AtomicBasis &atbasis_wfc_in,
     nbands_G = -1;
 }
 
-namespace
-{
 void check_chi0_collective_error(const MpiCommHandler &comm, const std::string &error)
 {
     const int failed = !error.empty();
@@ -835,7 +799,6 @@ void check_chi0_collective_error(const MpiCommHandler &comm, const std::string &
         throw LIBRPA_RUNTIME_ERROR(
             (error.empty() ? "Chi0: another rank rejected the response operation" : error));
 }
-}  // namespace
 
 void Chi0::set_band_selection(const BandSelection &selection)
 {
@@ -970,22 +933,35 @@ void Chi0::replace_chi0_q_by_difference(const Chi0QMap &full)
     chi0_q.swap(difference);
 }
 
-void Chi0::build(LibrpaParallelRouting routing, const Cs_LRI &Cs,
+void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LRI &Cs,
                  const std::vector<atpair_t> &atpairs_ABF, const AtomicBasis &abf_Cs,
                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                 const BlacsCtxtHandler &blacs_ctxt_h)
+                 const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu, bool store_real_gamma)
 {
     using librpa_int::global::lib_printf;
+
+    std::string method_error;
+    bool use_space_time = tfg.has_time_grids();
+    if (method == LIBRPA_METHOD_SPACE_TIME)
+    {
+        if (!use_space_time)
+            method_error = "chi0_method = space_time requires a grid with time nodes";
+    }
+    else if (method == LIBRPA_METHOD_CONVENTIONAL)
+        use_space_time = false;
+    else if (method != LIBRPA_METHOD_AUTO && method != LIBRPA_METHOD_UNSET)
+        method_error = "Unknown chi0_method";
+    check_chi0_collective_error(comm_h, method_error);
 
     // Selected responses use the same replicated scalar/spinor LIBRI kernel as P0.
     // Other routes must not silently ignore an attached selection.
     if (!band_selection_.empty())
     {
         const bool supported =
-            routing == LIBRPA_ROUTING_LIBRI && !is_mf_eigvec_k_distributed_ &&
+            uses_libri_layout(routing) && !is_mf_eigvec_k_distributed_ &&
             (!use_symmetry_context || qstar_only_symmetry) &&
             (mf.get_n_spinor() == 1 || (mf.get_n_spinor() == 2 && mf.get_n_spins() == 1)) &&
-            tfg.has_time_grids();
+            use_space_time;
         check_chi0_collective_error(
             comm_h, supported ? ""
                               : "Chi0 selected bands require scalar/spinor full-grid LIBRI with "
@@ -1006,9 +982,8 @@ void Chi0::build(LibrpaParallelRouting routing, const Cs_LRI &Cs,
     gf_save = gf_discard = 0;
     // reset chi0_q in case the method was called before
     chi0_q.clear();
+    real_gamma_chi0_.clear();
     Rlist_gf.clear();
-
-    bool use_space_time = false;
 
     // If not using shrinking (sinvS is empty), abf_Cs must be the same as the initial atbasis_abf
     if (sinvS.size() == 0)
@@ -1016,14 +991,12 @@ void Chi0::build(LibrpaParallelRouting routing, const Cs_LRI &Cs,
         if (abf_Cs != atbasis_abf)
             throw LIBRPA_RUNTIME_ERROR("abf_Cs != atbasis_abf for non-shrinking chi0");
     }
-    // Switch on space-time method when time grids and weights are available
-    if (tfg.has_time_grids())
-    {
-        use_space_time = true;
-    }
 
     if (comm_h.is_root())
+    {
         tfg.show();
+        lib_printf("Chi0 method: %s\n", use_space_time ? "space-time" : "conventional");
+    }
     comm_h.barrier();
 
     const int natom = atbasis_abf.n_atoms;
@@ -1034,7 +1007,7 @@ void Chi0::build(LibrpaParallelRouting routing, const Cs_LRI &Cs,
         for ( auto R: this->pbc.Rlist )
             Rlist_gf.push_back(R);
 
-        if (routing == LIBRPA_ROUTING_LIBRI)
+        if (uses_libri_layout(routing))
         {
             const auto atpairs_gf = generate_atom_pair_from_nat(natom, true);
             if (comm_h.is_root())
@@ -1042,8 +1015,8 @@ void Chi0::build(LibrpaParallelRouting routing, const Cs_LRI &Cs,
                                                atpairs_gf.size() * Rlist_gf.size());
             this->IJRs_gf_local = librpa_int::dispatch_vector_prod(
                 atpairs_gf, Rlist_gf, comm_h.myid, comm_h.nprocs, true, true);
-            global::lib_printf("| Number of GFs IJR on Proc %4d: %zu\n", comm_h.myid,
-                                           this->IJRs_gf_local.size());
+            printf_comm_coll(comm_h, "| Number of GFs IJR on Proc %4d: %zu\n", comm_h.myid,
+                             this->IJRs_gf_local.size());
         }
         else
         {
@@ -1063,12 +1036,17 @@ void Chi0::build(LibrpaParallelRouting routing, const Cs_LRI &Cs,
                 global::lib_printf("| Discarded Green's function: %zu\n\n", gf_discard);
             }
         }
-        build_chi0_q_space_time(routing, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h);
+        build_chi0_q_space_time(routing, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h, use_gpu,
+                               store_real_gamma);
     }
     else
     {
+        check_chi0_collective_error(comm_h,
+            !sinvS.empty() || abf_Cs != atbasis_abf
+                ? "Conventional chi0 does not support auxiliary shrinking"
+                : "");
         // conventional method does not need to build Green's function explicitly
-        build_chi0_q_conventional(Cs, atpairs_ABF);
+        build_chi0_q_conventional(routing, Cs, atpairs_ABF);
     }
 
     // Free the intermediate Green's functions to lower memory load
@@ -1202,22 +1180,27 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                                    const vector<atpair_t> &atpairs_ABF,
                                    const AtomicBasis &abf_shrink,
                                    std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                   const BlacsCtxtHandler &blacs_ctxt_h)
+                                   const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu,
+                                   bool store_real_gamma)
 {
     const bool use_soc = mf.get_n_spinor() > 1;
    // int R_tau_size = Rlist_gf.size() * tfg_.size();
-    if (routing == LIBRPA_ROUTING_LIBRI)
+    if (uses_libri_layout(routing))
     {
+        const bool request_gdla = routing == LIBRPA_ROUTING_LIBGDLA;
         if (comm_h.is_root())
         {
-            std::cout << "Use LibRI for chi0" << std::endl;
+            std::cout << (request_gdla ? "Use LibGDLA for supported chi0 contractions" : "Use LibRI for chi0")
+                      << std::endl;
         }
         if (use_soc)
             build_chi0_q_space_time_LibRI_routing<std::complex<double>>(Cs, atpairs_ABF, abf_shrink,
-                                                                        sinvS, blacs_ctxt_h);
+                                                                        sinvS, blacs_ctxt_h, request_gdla, use_gpu,
+                                                                        false);
         else
             build_chi0_q_space_time_LibRI_routing<double>(Cs, atpairs_ABF, abf_shrink, sinvS,
-                                                          blacs_ctxt_h);
+                                                          blacs_ctxt_h, request_gdla, use_gpu,
+                                                          store_real_gamma);
     }
     else if (routing == LIBRPA_ROUTING_RTAU)
     {
@@ -2173,7 +2156,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                                  const std::vector<atpair_t> &atpairs_ABF,
                                                  const AtomicBasis &abf_Cs,
                                                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                                 const BlacsCtxtHandler &blacs_ctxt_h)
+                                                 const BlacsCtxtHandler &blacs_ctxt_h,
+                                                 [[maybe_unused]] bool request_gdla,
+                                                 [[maybe_unused]] bool use_gpu, bool store_real_gamma)
 {
     using global::profiler;
     using global::lib_printf;
@@ -2270,8 +2255,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         atoms_pos.insert(pair<int, std::array<double, 3>>{i, {0, 0, 0}});
     }
 
+    const bool keep_real_gamma = store_real_gamma && std::is_same_v<Tdata, double> &&
+        !use_shrink_chi && pbc.get_n_cells_bvk() == 1 && pbc.kfrac_list.size() == 1 &&
+        is_gamma_point(pbc.kfrac_list.front()) && qlist.size() == 1 && is_gamma_point(qlist.front());
     const auto estimate_chi0_q_mem_gb =
-        [this](const std::vector<Vector3_Order<double>> &qpoints,
+        [this, keep_real_gamma](const std::vector<Vector3_Order<double>> &qpoints,
                const std::vector<atpair_t> &atpairs)
     {
         double mem_gb = 0.0;
@@ -2281,7 +2269,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             auto Nu = atpair.second;
             mem_gb += atbasis_abf[Mu] * atbasis_abf[Nu];
         }
-        return mem_gb * tfg.get_n_grids() * qpoints.size() * 1.6e-8;
+        return mem_gb * tfg.get_n_grids() * qpoints.size() *
+               (keep_real_gamma ? sizeof(double) : sizeof(std::complex<double>)) * 1e-9;
     };
 
     map<double, map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>> chi0_q_split;
@@ -2316,18 +2305,58 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
 
     RI::RPA<int, int, 3, Tdata> rpa;
-#ifdef __GPU_RI
-    rpa.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
-    rpa.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-#endif
     global::profiler.start("chi0_libri_routing_set_parallel");
-#ifndef __GPU_RI
-    rpa.lri.parallel =
-        std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, Tdata>>(atom_nw);
+#ifdef LIBRPA_USE_LIBGDLA
+    std::optional<gdla::contractions::Polarizability> gdla_rpa;
+    std::optional<gdla::contractions::PeriodicPolarizability<double>> gdla_periodic_rpa;
+    std::optional<GdlaChi0Dispatch> last_gdla_chi0_dispatch;
+    if (request_gdla)
+    {
+        if constexpr (std::is_same_v<Tdata, double>)
+        {
+            if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_periodic_grid(pbc))
+            {
+                gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
+                gdla_periodic_rpa->use_gpu(use_gpu);
+                const char *symmetry = gdla_use_chi0_transpose_symmetry(*gdla_periodic_rpa);
+                gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+                printf_comm_root(comm_h, "LibGDLA periodic chi0 backend=%s symmetry=%s\n",
+                                 gdla_contraction_device(use_gpu), symmetry);
+            }
+            else if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_gamma_grid(pbc))
+            {
+                gdla_rpa.emplace();
+                gdla_rpa->use_atom_pairs(atom_nw, abf_Cs.get_atom_nb_map<int>());
+                gdla_rpa->use_gpu(use_gpu);
+                gdla_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+                gdla_rpa->set_symmetry(false, {});
+                printf_comm_root(comm_h, "LibGDLA Gamma chi0 backend=%s\n",
+                                 gdla_contraction_device(use_gpu));
+            }
+        }
+        if (!gdla_rpa && !gdla_periodic_rpa)
+            printf_comm_root(comm_h, "Using LibRI chi0 for this calculation's tensor or symmetry settings\n");
+    }
+    if (!gdla_rpa && !gdla_periodic_rpa)
 #endif
-    rpa.set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+    {
+        const bool libri_gpu = configure_libri_contraction_device(rpa.lri, atom_nw, use_gpu);
+        printf_comm_root(comm_h, "LibRI chi0 backend=%s\n", libri_gpu ? "GPU" : "CPU");
+        rpa.set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+    }
     global::profiler.stop("chi0_libri_routing_set_parallel");
+    const auto with_chi0_solver = [&](const auto &operation) -> decltype(auto) {
+#ifdef LIBRPA_USE_LIBGDLA
+        if constexpr (std::is_same_v<Tdata, double>)
+        {
+            if (gdla_rpa)
+                return operation(*gdla_rpa);
+            if (gdla_periodic_rpa)
+                return operation(*gdla_periodic_rpa);
+        }
+#endif
+        return operation(rpa);
+    };
     const auto libri_chi0_irreducible_sector =
         use_chi0_rspace_symmetry ? convert_symmetry_irreducible_sector_to_libri_chi0(
                                        this->symmetry_context.irreducible_sector, period_array)
@@ -2337,11 +2366,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         if (comm_h.is_root())
             global::lib_printf(
                 "Reducing chi0 real-space blocks with symmetry irreducible sectors\n");
-        rpa.lri.filter_atom =
-            std::make_shared<OutputOnlyFilter_Chi0_Symmetry<int, std::array<int, 3>, Tdata>>(
-                rpa.lri.period, libri_chi0_irreducible_sector);
+        rpa.set_symmetry(true, libri_chi0_irreducible_sector);
     }
-    // rpa.chi0s is still produced on the global LibRI communicator.  The q/uhap
+    // The solvers produce chi0s on the same full communicator. The q/uhap
     // split narrows the requested atom pairs first; once Cs/Gs are scoped to the
     // two-level groups, this is the communicator boundary to switch.
     const MPI_Comm chi0_collect_comm = comm_h.comm;
@@ -2392,7 +2419,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         rpa.set_Cs(data_libri, libri_threshold_C);
     }
     else
-        rpa.set_Cs(Cs.data_libri, libri_threshold_C);
+        with_chi0_solver([&](auto &solver) { solver.set_Cs(Cs.data_libri, libri_threshold_C); });
 
     // Cs_libri.clear();
     // librpa_int::utils::release_free_mem();
@@ -2537,21 +2564,39 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             for (auto &[JR, tensor] : blocks)
                                 for (auto &value : *tensor.data) value = std::conj(value);
                     global::profiler.start("chi0_set_Gs");
-                    rpa.set_Gs_pos(gf_po_libri, libri_threshold_G);
-                    rpa.set_Gs_neg(gf_ne_libri, libri_threshold_G);
+                    with_chi0_solver([&](auto &solver) {
+                        solver.set_Gs_pos(gf_po_libri, libri_threshold_G);
+                        solver.set_Gs_neg(gf_ne_libri, libri_threshold_G);
+                    });
                     global::profiler.stop("chi0_set_Gs");
                     global::profiler.start("chi0_cal_entry_wait", LIBRPA_VERBOSE_DEBUG);
                     comm_h.barrier();
                     global::profiler.stop("chi0_cal_entry_wait");
                     global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
-                    rpa.cal_chi0s();
+                    with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
                     global::profiler.stop("chi0_libri_routing_cal_chi0s");
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (comm_h.is_root() && (gdla_rpa || gdla_periodic_rpa))
+                    {
+                        const auto dispatch = gdla_rpa ? gdla_chi0_dispatch(*gdla_rpa, 0)
+                                                      : gdla_chi0_dispatch(*gdla_periodic_rpa, 0);
+                        if (dispatch != last_gdla_chi0_dispatch)
+                        {
+                            printf_comm_root(comm_h, "LibGDLA %s chi0 dispatch i_tau=%zu layout=%s transport=%s\n",
+                                             gdla_rpa ? "Gamma" : "periodic", it + 1,
+                                             dispatch.first.data(), dispatch.second.data());
+                            last_gdla_chi0_dispatch = dispatch;
+                        }
+                    }
+#endif
                     global::ofs_myid << "rpa.cal_chi0s finished, tau = " << tau << "\n";
 
                     global::profiler.start("chi0_libri_routing_free_gf");
-                    rpa.free_Gs_neg();
-                    rpa.free_Gs_pos();
+                    with_chi0_solver([](auto &solver) {
+                        solver.free_Gs_neg();
+                        solver.free_Gs_pos();
+                    });
                     global::profiler.stop("chi0_libri_routing_free_gf");
 
                     global::profiler.start("chi0_collect_entry_wait", LIBRPA_VERBOSE_DEBUG);
@@ -2559,6 +2604,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.stop("chi0_collect_entry_wait");
                     // collect chi0 on selected atpairs and, for q/uhap split, selected R vectors
                     global::profiler.start("chi0_libri_routing_collect_Rs", "Collect R blocks");
+                    auto &local_chi0s = with_chi0_solver([](auto &solver) -> auto & { return solver.chi0s; });
                     if (comm_h.nprocs > 1)
                     {
                         if (use_chi0_rspace_symmetry)
@@ -2575,10 +2621,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                              << ", padding_request = " << padding_request << "\n";
                             const Chi0CollectMap<Tdata> tmp_chi0 =
                                 collect_chi0_map2<Tdata>(
-                                    chi0_collect_comm, rpa.chi0s, request);
+                                    chi0_collect_comm, local_chi0s, request);
                             if (!padding_request)
                                 accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                         else if (use_q_uhap_split)
                         {
@@ -2594,19 +2640,19 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                              << ", padding_request = " << padding_request << "\n";
                             const Chi0CollectMap<Tdata> tmp_chi0 =
                                 collect_chi0_map2<Tdata>(
-                                    chi0_collect_comm, rpa.chi0s, request);
+                                    chi0_collect_comm, local_chi0s, request);
                             if (!padding_request)
                                 accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                         else if (use_byte_collect_chunks)
                         {
-                            // Move, not copy, the freshly computed rpa.chi0s blocks into the
+                            // Move, not copy, the freshly computed local_chi0s blocks into the
                             // byte-budget chunks.  selected_chunks[ichunk] is cleared immediately
                             // after communication, so peak memory is roughly one communication
                             // chunk plus the accumulated locally owned result.
                             auto selected_chunks =
-                                split_chi0_map_by_collect_plan<Tdata>(byte_collect_plan, rpa.chi0s);
+                                split_chi0_map_by_collect_plan<Tdata>(byte_collect_plan, local_chi0s);
                             const auto nchunks = byte_collect_plan.nchunks();
                             for (std::size_t ichunk = 0; ichunk != nchunks; ++ichunk)
                             {
@@ -2661,7 +2707,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 const auto end = std::min(begin + s0_chunk, s0_all.size());
                                 for (auto i = begin; i != end; ++i)
                                     chunk_s0.insert(s0_all[i]);
-                                auto selected = take_chi0_collect_s0_chunk<Tdata>(rpa.chi0s, chunk_s0);
+                                auto selected = take_chi0_collect_s0_chunk<Tdata>(local_chi0s, chunk_s0);
                                 global::ofs_myid << "chi0_libri_routing_collect_Rs s0_chunk "
                                                  << (ichunk + 1) << " selected_blocks = "
                                  << get_num_keys(selected)
@@ -2676,21 +2722,21 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 selected.clear();
                                 accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
                             }
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                         else
                         {
                             const Chi0CollectMap<Tdata> tmp_chi0 =
-                                collect_chi0_map2_first<Tdata>(chi0_collect_comm, rpa.chi0s, s0_s1);
+                                collect_chi0_map2_first<Tdata>(chi0_collect_comm, local_chi0s, s0_s1);
                             accumulate_chi0_collect_map(chi0s_IJR, tmp_chi0);
-                            rpa.chi0s.clear();
+                            local_chi0s.clear();
                         }
                     }
                     else
                     {
                         // Single MPI task, no need to perform communication.
-                        accumulate_chi0_collect_map(chi0s_IJR, rpa.chi0s);
-                        rpa.chi0s.clear();
+                        accumulate_chi0_collect_map(chi0s_IJR, local_chi0s);
+                        local_chi0s.clear();
                     }
                     global::profiler.stop("chi0_libri_routing_collect_Rs");
                 }
@@ -2788,6 +2834,26 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     this->symmetry_context.rspace_sector_stars,
                     abf_Cs, period_array, atpairs_chi0);
                 profiler.stop("chi0_libri_routing_symmetry_restore_R");
+            }
+            if constexpr (std::is_same_v<Tdata, double>)
+            {
+                if (keep_real_gamma)
+                {
+                    // At Gamma every Fourier weight is one. Adopt the row-major
+                    // R-space payload directly and sum any equivalent cells.
+                    auto &gamma_blocks = real_gamma_chi0_[freq];
+                    for (const auto &[I, rights] : it_freq_R->second)
+                        for (const auto &[JR, tensor] : rights)
+                        {
+                            const auto J = JR.first;
+                            auto &blocks = gamma_blocks[I];
+                            const auto [pos, inserted] = blocks.try_emplace(
+                                J, as_int(atbasis_abf[I]), as_int(atbasis_abf[J]), tensor.data, MAJOR::ROW);
+                            if (!inserted) *pos->second.sptr() += *tensor.data;
+                        }
+                    it_freq_R = chi0_freq_R.erase(it_freq_R);
+                    continue;
+                }
             }
             if (use_delayed_ft_shrink)
             {
@@ -3009,7 +3075,7 @@ void Chi0::build_chi0_q_space_time_atom_pair_routing(const Cs_LRI &Cs,
 
     profiler.start("atom_pair_routing", "Loop over atom pairs");
     //auto tot_pair = dispatch_vector(atpairs_ABF, librpa_int::mpi_comm_global_h.myid, para_mpi.get_size(), false);
-    lib_printf("Number of atom pairs on Proc %4d: %zu\n", comm_h.myid, atpairs_ABF.size());
+    printf_comm_coll(comm_h, "Number of atom pairs on Proc %4d: %zu\n", comm_h.myid, atpairs_ABF.size());
     comm_h.barrier();
     omp_lock_t chi0_lock;
     omp_init_lock(&chi0_lock);
@@ -3312,13 +3378,6 @@ matrix Chi0::compute_chi0_s_munu_tau_R(const atpair_R_mat_t &Cs_IJR,
     return O_sum;
 }
 
-void Chi0::build_chi0_q_conventional(const Cs_LRI &Cs,
-                                     const vector<atpair_t> &atpair_ABF)
-{
-    // TODO: low implementation priority
-    throw std::logic_error("Not implemented");
-}
-
 //! Compute the real-space independent reponse function in space-time method on a particular time
 /*!
  * @param[in] gf_occ_ab_t: occupied Green's function at time tau in a particular spin alpha-beta
@@ -3606,8 +3665,23 @@ static map<size_t, matrix> compute_chi0_munu_tau_LRI_saveN_noreshape(
     return chi0_tau;
 }
 
+void Chi0::promote_real_gamma_chi0(double freq)
+{
+    auto entry = real_gamma_chi0_.extract(freq);
+    if (entry.empty()) return;
+    auto &blocks = chi0_q[freq][active_qpoints().front()];
+    for (const auto &[I, rights] : entry.mapped())
+        for (const auto &[J, real] : rights)
+        {
+            auto &block = blocks[I][J];
+            block.create(real.nr(), real.nc(), false);
+            std::copy_n(real.ptr(), real.size(), block.c);
+        }
+}
+
 void Chi0::free_chi0_q(const double freq, const Vector3_Order<double> q)
 {
+    if (real_gamma_chi0_.erase(freq)) return;
     auto &chi0_for_free = chi0_q.at(freq).at(q);
     chi0_for_free.clear();
     ap_n_map<ComplexMatrix>().swap(chi0_for_free);

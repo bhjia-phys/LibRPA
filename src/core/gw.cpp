@@ -32,10 +32,9 @@
 #include "../utils/error.h"
 #include "../utils/libri_utils.h"
 #include "../utils/profiler.h"
-#include "../gpu/la_connector.h"
+#include "../math/la_connector.h"
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-#include <ddla/ddla_connector.h>
-using namespace ddla;
+#include <ddla/ddla.h>
 #endif
 #include "../utils/utils_mem.h"
 #include "symmetry_context.h"
@@ -51,21 +50,54 @@ using namespace ddla;
 #include "utils_complexmatrix.h"
 
 #ifdef LIBRPA_USE_LIBRI
+#include "../utils/libri_contraction_device.h"
 #include <RI/global/Tensor.h>
-#ifndef __GPU_RI
-#include <RI/parallel/Parallel_LRI_Equally_Weighted.h>
-#endif
 #include <RI/physics/GW.h>
-#include <RI/physics/symmetry/Symmetry_Filter.h>
+#include "../utils/libri_output_filter.h"
 using RI::Tensor;
 using RI::Communicate_Tensors_Map_Judge::comm_map2;
 using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
+#endif
+
+#ifdef LIBRPA_USE_LIBGDLA
+#include <optional>
+#include <gdla/contractions.hpp>
+#include "gdla_backend.h"
 #endif
 
 namespace librpa_int
 {
 
 using std::vector;
+
+#ifdef LIBRPA_USE_LIBGDLA
+// The Gamma tuning APIs are optional across LibGDLA packages.
+template <typename Solver>
+static auto configure_gdla_cpu_panels(Solver &solver, int)
+    -> decltype(solver.use_dense_panels(8), void())
+{
+    solver.use_dense_panels(8);
+}
+
+template <typename Solver>
+static void configure_gdla_cpu_panels(Solver &, long)
+{
+}
+
+template <typename Solver, typename Result>
+static auto try_gdla_paired_sigmas(Solver &solver, const std::array<std::string, 2> &signs,
+                                  Result &result, int)
+    -> decltype(solver.try_cal_Sigmas_pair("", "", signs, result))
+{
+    return solver.try_cal_Sigmas_pair("", "", signs, result);
+}
+
+template <typename Solver, typename Result>
+static bool try_gdla_paired_sigmas(Solver &, const std::array<std::string, 2> &, Result &, long)
+{
+    return false;
+}
+#endif
 
 static int infer_target_n_bands(
     const MpiCommHandler &comm_h,
@@ -176,7 +208,8 @@ static std::vector<std::string> make_sigc_rf_filenames(
     const int ispinor_ket, const int n_spinor, const int iomega, const int myid)
 {
     const auto dir = path_as_directory(input_dir);
-    std::vector<std::string> names;
+    std::vector<std::string> names{
+        rspace_matrix_filename(input_dir, "SigcRF", ispin, ispinor_bra, ispinor_ket, myid, iomega)};
 
     std::ostringstream ss;
     ss << dir << "SigcRF_ispin_" << std::setfill('0') << std::setw(2) << ispin
@@ -200,12 +233,12 @@ static std::vector<std::string> make_sigc_rf_filenames(
     return names;
 }
 
-static int parse_sigc_rf_myid(const std::string &file_path)
+static int parse_sigc_rf_myid(const std::string &file_path, const bool indexed)
 {
     const auto name = base_name(file_path);
     const auto tag = std::string{"_myid_"};
     const auto pos = name.rfind(tag);
-    const auto suffix = std::string{".dat"};
+    const auto suffix = std::string{indexed ? ".bin" : ".dat"};
     if (pos == std::string::npos || name.size() < suffix.size()
         || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
         return -1;
@@ -224,14 +257,15 @@ static int parse_sigc_rf_myid(const std::string &file_path)
     return myid;
 }
 
-static int discover_sigc_rf_nprocs_old(const std::string &input_dir)
+static int discover_sigc_rf_nprocs_old(const std::string &input_dir, bool &indexed)
 {
-    // Old SigcRF files have no manifest; largest _myid_ is the old rank count.
+    // Prefer the new format as a set; never mix old and new shards.
+    const auto files = discover_files_with_prefix(input_dir, "SigcRF_");
+    indexed = std::any_of(files.begin(), files.end(),
+                          [](const auto &fn) { return parse_sigc_rf_myid(fn, true) >= 0; });
     int myid_max = -1;
-    for (const auto &file_path: discover_files_with_prefix(input_dir, "SigcRF_"))
-    {
-        myid_max = std::max(myid_max, parse_sigc_rf_myid(file_path));
-    }
+    for (const auto &file_path : files)
+        myid_max = std::max(myid_max, parse_sigc_rf_myid(file_path, indexed));
     return myid_max + 1;
 }
 
@@ -257,16 +291,16 @@ static std::pair<int, int> sigc_rf_file_range_for_rank(
     return {begin, begin + count_sigc_rf_files_for_rank(nfiles, nprocs, myid)};
 }
 
-static std::string find_sigc_rf_file(
-    const std::string &input_dir, const int ispin, const int ispinor_bra,
-    const int ispinor_ket, const int n_spinor, const int iomega, const int myid,
-    bool *found)
+static std::string find_sigc_rf_file(const std::string &input_dir, const int ispin,
+                                     const int ispinor_bra, const int ispinor_ket,
+                                     const int n_spinor, const int iomega, const int myid,
+                                     const bool indexed, bool *found)
 {
     const auto candidates = make_sigc_rf_filenames(
         input_dir, ispin, ispinor_bra, ispinor_ket, n_spinor, iomega, myid);
     for (const auto &candidate: candidates)
     {
-        if (file_exists(candidate))
+        if (parse_sigc_rf_myid(candidate, indexed) >= 0 && file_exists(candidate))
         {
             require_readable_file(candidate);
             if (found != nullptr) *found = true;
@@ -274,7 +308,7 @@ static std::string find_sigc_rf_file(
         }
     }
     if (found != nullptr) *found = false;
-    return candidates.front();
+    return candidates[indexed ? 0 : 1];
 }
 
 static void read_exact(std::ifstream &ifs, void *dst, const std::streamsize n,
@@ -282,6 +316,75 @@ static void read_exact(std::ifstream &ifs, void *dst, const std::streamsize n,
 {
     if (!ifs.read(static_cast<char *>(dst), n))
         throw LIBRPA_RUNTIME_ERROR("failed to read SigC checkpoint file: " + fn);
+}
+
+static void read_indexed_sigc(std::ifstream &ifs, const std::string &fn, const AtomicBasis &basis,
+                              const PeriodicBoundaryData &pbc, const double expected_omega,
+                              const int expected_nprocs, const int expected_myid,
+                              const std::uint64_t expected_run_id,
+                              ap_p_map<std::map<Vector3_Order<int>, Matz>> &blocks)
+{
+    const auto header = read_rspace_header(ifs, fn);
+    if (header.kind != RspaceKind::SigcRF)
+        throw LIBRPA_RUNTIME_ERROR("file is not a SigC checkpoint (wrong kind): " + fn);
+    if (header.nprocs != expected_nprocs || header.myid != expected_myid)
+        throw LIBRPA_RUNTIME_ERROR("SigC checkpoint rank information does not match its set: " + fn);
+    if (header.run_id != expected_run_id)
+        throw LIBRPA_RUNTIME_ERROR(
+            "SigC checkpoint belongs to another run (leftover file in the directory?): " + fn);
+    if (std::abs(*header.omega - expected_omega) > 1e-12 * std::max(1.0, std::abs(expected_omega)))
+        throw LIBRPA_RUNTIME_ERROR("SigC checkpoint frequency mismatch: " + fn);
+    if (header.dtype != 1)
+        throw LIBRPA_RUNTIME_ERROR("SigC checkpoint requires complex<double> payloads: " + fn);
+    const auto n_blocks = static_cast<std::size_t>(header.n_blocks);
+
+    const auto table_start = ifs.tellg();
+    ifs.seekg(0, std::ios::end);
+    const auto file_end = ifs.tellg();
+    const std::size_t record_bytes = 7 * sizeof(int) + sizeof(std::size_t);
+    if (file_end < table_start ||
+        n_blocks > static_cast<std::size_t>(file_end - table_start) / record_bytes)
+        throw LIBRPA_RUNTIME_ERROR("truncated SigC checkpoint index: " + fn);
+    const auto table_end = static_cast<std::size_t>(table_start) + n_blocks * record_bytes;
+    ifs.seekg(table_start);
+    std::vector<std::pair<std::size_t, std::size_t>> payloads;
+    payloads.reserve(n_blocks);
+    for (std::size_t idx = 0; idx != n_blocks; ++idx)
+    {
+        int dims[7];
+        std::size_t offset;
+        read_exact(ifs, dims, sizeof(dims), fn);
+        read_exact(ifs, &offset, sizeof(offset), fn);
+        const auto next_record = ifs.tellg();
+        const int I = dims[3], J = dims[4];
+        if (I < 0 || J < 0 || as_size(I) >= basis.n_atoms || as_size(J) >= basis.n_atoms)
+            throw LIBRPA_RUNTIME_ERROR("SigC checkpoint atom index is out of range: " + fn);
+        if (dims[5] != as_int(basis.get_atom_nb(I)) || dims[6] != as_int(basis.get_atom_nb(J)))
+            throw LIBRPA_RUNTIME_ERROR("SigC checkpoint block size mismatch: " + fn);
+        const auto nbytes = as_size(dims[5]) * as_size(dims[6]) * sizeof(cplxdb);
+        if (offset < table_end || offset > static_cast<std::size_t>(file_end) ||
+            nbytes > static_cast<std::size_t>(file_end) - offset)
+            throw LIBRPA_RUNTIME_ERROR("SigC checkpoint payload is out of range: " + fn);
+        payloads.emplace_back(offset, offset + nbytes);
+        const Vector3_Order<int> R{dims[0], dims[1], dims[2]};
+        // As in the legacy reader, reject blocks outside the current BvK cell set,
+        // for example from a checkpoint of a different k-mesh.
+        if (pbc.get_R_index(R) < 0)
+            throw LIBRPA_RUNTIME_ERROR("SigC checkpoint R vector is not in the current R list: " +
+                                       fn);
+        auto &R_blocks = blocks[{I, J}];
+        if (R_blocks.count(R)) throw LIBRPA_RUNTIME_ERROR("duplicate SigC checkpoint block: " + fn);
+        Matz mat(dims[5], dims[6], MAJOR::ROW);
+        ifs.seekg(static_cast<std::streamoff>(offset));
+        read_exact(ifs, mat.ptr(), static_cast<std::streamsize>(nbytes), fn);
+        R_blocks.emplace(R, std::move(mat));
+        ifs.seekg(next_record);
+    }
+    // Two records must not share payload bytes; the regression backend rejects this as well.
+    std::sort(payloads.begin(), payloads.end());
+    for (std::size_t i = 1; i < payloads.size(); ++i)
+        if (payloads[i - 1].second > payloads[i].first)
+            throw LIBRPA_RUNTIME_ERROR("overlapping SigC checkpoint payloads: " + fn);
 }
 
 static bool use_symmetry_ibz_root_projection(
@@ -330,70 +433,6 @@ convert_symmetry_irreducible_sector_to_libri_gw(
 }
 
 #ifdef LIBRPA_USE_LIBRI
-template <typename TA, typename TC, typename Tdata>
-class OutputOnlyFilter_GW_Symmetry : public RI::Filter_Atom<TA, std::pair<TA, TC>>
-{
-  public:
-    using TAC = std::pair<TA, TC>;
-
-    OutputOnlyFilter_GW_Symmetry(
-        const TC& period,
-        const std::map<std::pair<TA, TA>, std::set<TC>>& irreducible_sector)
-        : symmetry_(period, irreducible_sector)
-    {
-    }
-
-    bool filter_for32(const RI::Label::ab_ab& label,
-                      const TAC& A1,
-                      const TAC&,
-                      const TAC& A3) const override
-    {
-        switch (label)
-        {
-            case RI::Label::ab_ab::a0b0_a1b1:
-                return !this->symmetry_.in_irreducible_sector(A1, A3);
-            default:
-                return false;
-        }
-    }
-
-    bool filter_for32(const RI::Label::ab_ab& label,
-                      const TAC& A1,
-                      const TA&,
-                      const TAC& A3) const override
-    {
-        switch (label)
-        {
-            case RI::Label::ab_ab::a0b0_a1b2:
-                return !this->symmetry_.in_irreducible_sector(A3, A1);
-            default:
-                return false;
-        }
-    }
-
-    bool filter_for32(const RI::Label::ab_ab& label,
-                      const TA& A1,
-                      const TAC& A2,
-                      const TAC& A3) const override
-    {
-        switch (label)
-        {
-            case RI::Label::ab_ab::a0b0_a2b1:
-            case RI::Label::ab_ab::a0b0_a2b2:
-                return !this->symmetry_.in_irreducible_sector(A1, A3);
-            // GPU contractions provide their output pair as A2 and A3.
-            case RI::Label::ab_ab::a0b0_a1b1:
-            case RI::Label::ab_ab::a0b0_a1b2:
-                return !this->symmetry_.in_irreducible_sector(A2, A3);
-            default:
-                return false;
-        }
-    }
-
-  private:
-    RI::Symmetry_Filter<TA, TC, Tdata> symmetry_;
-};
-
 template <typename Tdata>
 static RI::Tensor<Tdata> convert_complex_matrix_to_libri_tensor_gw(
     const ComplexMatrix& matrix)
@@ -759,18 +798,82 @@ void G0W0::read_sigc(const std::string &input_dir)
                             path_as_directory(input_dir).c_str());
     global::profiler.start("g0w0_read_sigc(R,iw) in NAO");
 
-    const int nprocs_old = discover_sigc_rf_nprocs_old(input_dir);
+    bool indexed = false;
+    // Number of ranks suggested by the file names; for legacy files this is the rank count.
+    int nprocs_old = discover_sigc_rf_nprocs_old(input_dir, indexed);
     if (nprocs_old == 0)
         throw LIBRPA_RUNTIME_ERROR("no SigC checkpoint files found in: " + path_as_directory(input_dir));
+    const int n_spinor = mf.get_n_spinor();
+    std::uint64_t run_id_old = 0;
+    if (!indexed)
+        global::lib_printf_root(
+            LIBRPA_VERBOSE_WARN,
+            "Warning: legacy SigcRF .dat checkpoints are deprecated and will be removed in a "
+            "future release. Reading is still supported; new checkpoints use the .bin format.\n");
+    else
+    {
+        // The header of the first file defines the set of files of the run: the number of
+        // ranks and the run identifier. File names alone cannot tell leftovers of an
+        // earlier run from this one. Rank 0 reads it and shares the result.
+        const int nprocs_named = nprocs_old;
+        int header_ok = 0;
+        std::string header_error;
+        int info[2] = {0, 0};
+        std::uint64_t run_id = 0;
+        if (comm_h.is_root())
+        {
+            const auto fn0 =
+                make_sigc_rf_filenames(input_dir, 0, 0, 0, n_spinor, 0, 0).front();
+            try
+            {
+                if (!file_exists(fn0))
+                    throw LIBRPA_RUNTIME_ERROR("missing SigC checkpoint file: " + fn0);
+                std::ifstream ifs0(fn0, std::ios::binary);
+                if (!ifs0) throw LIBRPA_RUNTIME_ERROR("cannot open SigC checkpoint file: " + fn0);
+                const auto header0 = read_rspace_header(ifs0, fn0);
+                if (header0.kind != RspaceKind::SigcRF || header0.myid != 0)
+                    throw LIBRPA_RUNTIME_ERROR("unexpected header of SigC checkpoint file: " + fn0);
+                // Files of ranks up to nprocs - 1 must all be present among the names.
+                if (header0.nprocs > nprocs_named)
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "SigC checkpoint was written by " + std::to_string(header0.nprocs) +
+                        " ranks, but the directory has files of only " +
+                        std::to_string(nprocs_named) + " ranks: " + path_as_directory(input_dir));
+                info[0] = header0.nprocs;
+                run_id = header0.run_id;
+                header_ok = 1;
+            }
+            catch (const std::exception &e)
+            {
+                header_error = e.what();
+            }
+        }
+        info[1] = header_ok;
+        MPI_Bcast(info, 2, MPI_INT, 0, comm_h.comm);
+        MPI_Bcast(&run_id, 1, MPI_UINT64_T, 0, comm_h.comm);
+        if (!info[1])
+        {
+            if (comm_h.is_root()) global::ofs_myid << header_error << std::endl;
+            throw LIBRPA_RUNTIME_ERROR("invalid SigC checkpoint header: " +
+                                       (comm_h.is_root() ? header_error : std::string("see rank 0")));
+        }
+        nprocs_old = info[0];
+        run_id_old = run_id;
+        if (nprocs_named > nprocs_old)
+            global::lib_printf_root(
+                LIBRPA_VERBOSE_WARN,
+                "Warning: ignoring SigcRF files of ranks %d and above; the checkpoint in %s was "
+                "written by %d rank(s).\n",
+                nprocs_old, path_as_directory(input_dir).c_str(), nprocs_old);
+    }
 
     const auto myid_old_range = sigc_rf_file_range_for_rank(
-        nprocs_old, global::size_global, global::myid_global);
+        nprocs_old, comm_h.nprocs, comm_h.myid);
     const int myid_old_begin = myid_old_range.first;
     const int myid_old_end = myid_old_range.second;
     global::lib_printf_root("Detected SigcRF files from %d MPI rank(s); current job has %d rank(s).\n",
-                            nprocs_old, global::size_global);
+                            nprocs_old, comm_h.nprocs);
 
-    const int n_spinor = mf.get_n_spinor();
     int missing_file_local = 0;
     std::string missing_file;
     for (int ispin = 0; ispin != mf.get_n_spins(); ++ispin)
@@ -784,9 +887,9 @@ void G0W0::read_sigc(const std::string &input_dir)
                     for (int myid_old = myid_old_begin; myid_old != myid_old_end; ++myid_old)
                     {
                         bool found = false;
-                        const auto fn = find_sigc_rf_file(
-                            input_dir, ispin, ispinor_bra, ispinor_ket,
-                            n_spinor, as_int(iomega), myid_old, &found);
+                        const auto fn =
+                            find_sigc_rf_file(input_dir, ispin, ispinor_bra, ispinor_ket, n_spinor,
+                                              as_int(iomega), myid_old, indexed, &found);
                         if (!found)
                         {
                             missing_file_local = 1;
@@ -807,55 +910,88 @@ void G0W0::read_sigc(const std::string &input_dir)
                                   + path_as_directory(input_dir));
     }
 
-    for (int ispin = 0; ispin != mf.get_n_spins(); ++ispin)
+    // A read error on one rank must not leave the others waiting in the collectives below:
+    // collect the error, then fail on all ranks together.
+    auto read_all_files = [&]()
     {
-        for (int ispinor_bra = 0; ispinor_bra != n_spinor; ++ispinor_bra)
+        for (int ispin = 0; ispin != mf.get_n_spins(); ++ispin)
         {
-            for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
+            for (int ispinor_bra = 0; ispinor_bra != n_spinor; ++ispinor_bra)
             {
-                for (size_t iomega = 0; iomega != tfg.get_n_grids(); ++iomega)
+                for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
                 {
-                    for (int myid_old = myid_old_begin; myid_old != myid_old_end; ++myid_old)
+                    for (size_t iomega = 0; iomega != tfg.get_n_grids(); ++iomega)
                     {
-                        const auto fn = find_sigc_rf_file(
-                            input_dir, ispin, ispinor_bra, ispinor_ket,
-                            n_spinor, as_int(iomega), myid_old, nullptr);
-                        std::ifstream ifs_sigmac_r(fn, std::ios::binary);
-                        if (!ifs_sigmac_r)
-                            throw LIBRPA_RUNTIME_ERROR("cannot open SigC checkpoint file: " + fn);
-
-                        size_t n_IJR_myid = 0;
-                        read_exact(ifs_sigmac_r, &n_IJR_myid, sizeof(n_IJR_myid), fn);
-
-                        const auto omega = tfg.get_freq_nodes()[iomega];
-                        for (size_t idx = 0; idx != n_IJR_myid; ++idx)
+                        for (int myid_old = myid_old_begin; myid_old != myid_old_end; ++myid_old)
                         {
-                            size_t dims[5];
-                            read_exact(ifs_sigmac_r, dims, 5 * sizeof(size_t), fn);
+                            const auto fn =
+                                find_sigc_rf_file(input_dir, ispin, ispinor_bra, ispinor_ket, n_spinor,
+                                                  as_int(iomega), myid_old, indexed, nullptr);
+                            std::ifstream ifs_sigmac_r(fn, std::ios::binary);
+                            if (!ifs_sigmac_r)
+                                throw LIBRPA_RUNTIME_ERROR("cannot open SigC checkpoint file: " + fn);
 
-                            if (dims[0] >= pbc.Rlist.size())
-                                throw LIBRPA_RUNTIME_ERROR("SigC checkpoint R index is out of range: " + fn);
-                            if (dims[1] >= atbasis_wfc.n_atoms || dims[2] >= atbasis_wfc.n_atoms)
-                                throw LIBRPA_RUNTIME_ERROR("SigC checkpoint atom index is out of range: " + fn);
+                            const auto omega = tfg.get_freq_nodes()[iomega];
+                            if (indexed)
+                            {
+                                read_indexed_sigc(
+                                    ifs_sigmac_r, fn, atbasis_wfc, pbc, omega, nprocs_old,
+                                    myid_old, run_id_old,
+                                    sigc_is_f_IJ_R[ispin][ispinor_bra][ispinor_ket][omega]);
+                                continue;
+                            }
+                            size_t n_IJR_myid = 0;
+                            read_exact(ifs_sigmac_r, &n_IJR_myid, sizeof(n_IJR_myid), fn);
 
-                            const int I = as_int(dims[1]);
-                            const int J = as_int(dims[2]);
-                            const auto n_I = atbasis_wfc.get_atom_nb(I);
-                            const auto n_J = atbasis_wfc.get_atom_nb(J);
-                            if (dims[3] != n_I || dims[4] != n_J)
-                                throw LIBRPA_RUNTIME_ERROR("SigC checkpoint block size mismatch: " + fn);
+                            for (size_t idx = 0; idx != n_IJR_myid; ++idx)
+                            {
+                                size_t dims[5];
+                                read_exact(ifs_sigmac_r, dims, 5 * sizeof(size_t), fn);
 
-                            Matz sigc(as_int(n_I), as_int(n_J), MAJOR::ROW);
-                            read_exact(ifs_sigmac_r, sigc.ptr(),
-                                       static_cast<std::streamsize>(n_I * n_J * sizeof(cplxdb)),
-                                       fn);
-                            sigc_is_f_IJ_R[ispin][ispinor_bra][ispinor_ket][omega][{I, J}]
-                                          [pbc.Rlist[dims[0]]] = std::move(sigc);
+                                if (dims[0] >= pbc.Rlist.size())
+                                    throw LIBRPA_RUNTIME_ERROR("SigC checkpoint R index is out of range: " + fn);
+                                if (dims[1] >= atbasis_wfc.n_atoms || dims[2] >= atbasis_wfc.n_atoms)
+                                    throw LIBRPA_RUNTIME_ERROR("SigC checkpoint atom index is out of range: " + fn);
+
+                                const int I = as_int(dims[1]);
+                                const int J = as_int(dims[2]);
+                                const auto n_I = atbasis_wfc.get_atom_nb(I);
+                                const auto n_J = atbasis_wfc.get_atom_nb(J);
+                                if (dims[3] != n_I || dims[4] != n_J)
+                                    throw LIBRPA_RUNTIME_ERROR("SigC checkpoint block size mismatch: " + fn);
+
+                                Matz sigc(as_int(n_I), as_int(n_J), MAJOR::ROW);
+                                read_exact(ifs_sigmac_r, sigc.ptr(),
+                                           static_cast<std::streamsize>(n_I * n_J * sizeof(cplxdb)),
+                                           fn);
+                                sigc_is_f_IJ_R[ispin][ispinor_bra][ispinor_ket][omega][{I, J}]
+                                              [pbc.Rlist[dims[0]]] = std::move(sigc);
+                            }
                         }
                     }
                 }
             }
         }
+    };
+    std::string read_error;
+    try
+    {
+        read_all_files();
+    }
+    catch (const std::exception &e)
+    {
+        read_error = e.what();
+    }
+    int read_failed_local = read_error.empty() ? 0 : 1;
+    int read_failed_any = 0;
+    comm_h.allreduce(&read_failed_local, &read_failed_any, 1, MPI_MAX);
+    if (read_failed_any)
+    {
+        if (read_failed_local) global::ofs_myid << read_error << std::endl;
+        reset_rspace();
+        throw LIBRPA_RUNTIME_ERROR("failed to read SigC checkpoint from " +
+                                   path_as_directory(input_dir) + ": " +
+                                   (read_failed_local ? read_error : std::string("see the failing rank")));
     }
 
     is_rspace_built_ = true;
@@ -936,6 +1072,13 @@ void G0W0::collect_sigc_rf_output_shards()
 void G0W0::write_sigc_rf_output_files() const
 {
     const int n_spinor = mf.get_n_spinor();
+    // One identifier for all files of this output, shared by every channel and frequency,
+    // so that a restart can reject files left over from another run.
+    RspaceFileInfo file_info;
+    file_info.kind = RspaceKind::SigcRF;
+    file_info.nprocs = comm_h.nprocs;
+    file_info.myid = comm_h.myid;
+    file_info.run_id = make_rspace_run_id(comm_h.comm);
     for (int ispin = 0; ispin != mf.get_n_spins(); ++ispin)
     {
         for (int ispinor_bra = 0; ispinor_bra != n_spinor; ++ispinor_bra)
@@ -946,12 +1089,14 @@ void G0W0::write_sigc_rf_output_files() const
                 {
                     const auto fn =
                         make_sigc_rf_filenames(output_dir, ispin, ispinor_bra, ispinor_ket,
-                                               n_spinor, as_int(iomega), global::myid_global)
+                                               n_spinor, as_int(iomega), comm_h.myid)
                             .front();
                     const auto omega = tfg.get_freq_nodes()[iomega];
                     const auto &sigc_IJ_R =
                         sigc_is_f_IJ_R.at(ispin).at(ispinor_bra).at(ispinor_ket).at(omega);
-                    int write_ok = write_rspace_matrices_binary(sigc_IJ_R, atbasis_wfc, pbc, fn);
+                    file_info.omega = omega;
+                    int write_ok = write_rspace_matrices_binary<cplxdb>(sigc_IJ_R, atbasis_wfc, fn,
+                                                                        file_info);
                     MPI_Allreduce(MPI_IN_PLACE, &write_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
                     if (!write_ok)
                         throw LIBRPA_RUNTIME_ERROR("failed to write SigC output file: " + fn);
@@ -1392,13 +1537,15 @@ void G0W0::build_spacetime(
     const AtomicBasis *basis_aux_compressed,
     const AtomicBasis *basis_aux_unfold,
     const BlacsCtxtHandler *blacs_ctxt_h,
-    const ArrayDesc *desc_wfc_in)
+    const ArrayDesc *desc_wfc_in,
+    std::map<double, std::map<Vector3_Order<int>, Matd>> *Wc_gamma_freq_R,
+    [[maybe_unused]] bool use_gpu)
 {
     using global::profiler;
     using global::lib_printf_root;
     using global::ofs_myid;
 
-    if (parallel_routing != LIBRPA_ROUTING_LIBRI)
+    if (!uses_libri_layout(parallel_routing))
     {
         comm_h.barrier();
         throw LIBRPA_RUNTIME_ERROR("not implemented");
@@ -1509,9 +1656,8 @@ void G0W0::build_spacetime(
         }
 
         profiler.start("g0w0_build_spacetime_wt_ft_wc", "Tranform Wc (q,w) -> (q,t)");
-        auto Wc_tau_q = CT_Wc_freq2time_q(comm_h, *basis_aux_compressed, *Wc_freq_q_atom_pair, tfg,
+        auto Wc_tau_q = CT_Wc_freq2time_q(comm_h, *basis_aux_compressed, std::move(*Wc_freq_q_atom_pair), tfg,
                                           pbc.get_n_cells_bvk(), pbc.Rlist, wc_qlist);
-        Wc_freq_q_atom_pair->clear();
         release_free_mem();
         profiler.stop("g0w0_build_spacetime_wt_ft_wc");
 
@@ -1598,7 +1744,7 @@ void G0W0::build_spacetime(
         profiler.start("g0w0_build_spacetime_ct_ft_wc", "Transform Wc (q,w) -> (R,t)");
         const bool use_real_dense_wc = global::dev_opts.use_real_dense_gw_wc
                                        && !use_complex_tensor && !output_wc_rf;
-        if (global::dev_opts.use_real_dense_gw_wc && !use_real_dense_wc)
+        if (Wc_gamma_freq_R == nullptr && global::dev_opts.use_real_dense_gw_wc && !use_real_dense_wc)
         {
             lib_printf_root(
                 "Developer real dense Wc path disabled for %s\n",
@@ -1606,16 +1752,19 @@ void G0W0::build_spacetime(
         }
 
         profiler.start("g0w0_build_spacetime_ct_ft_real_work", "Perform transformation");
-        if (use_real_dense_wc)
+        if (Wc_gamma_freq_R != nullptr || use_real_dense_wc)
         {
-            lib_printf_root("Using developer real-storage dense Wc CT/FT path\n");
-            auto Wc_tau_R_blacs = CT_FT_Wc_freq_q_real(
-                comm_h, Wc_freq_q, pbc, tfg, &ad_Wc, &atbasis_abf,
-                &qpoint_view, &symmetry_context);
+            if (Wc_gamma_freq_R == nullptr)
+                lib_printf_root("Using developer real-storage dense Wc CT/FT path\n");
+            auto Wc_tau_R_blacs = Wc_gamma_freq_R != nullptr
+                ? CT_Wc_gamma_real(*Wc_gamma_freq_R, pbc, tfg, output_wc_rf,
+                    ifreq_output_wc_start, ifreq_output_wc_end, output_wc_rf_atom_pair,
+                    output_dir, ad_Wc, atbasis_abf)
+                : CT_FT_Wc_freq_q_real(comm_h, Wc_freq_q, pbc, tfg, &ad_Wc, &atbasis_abf,
+                                         &qpoint_view, &symmetry_context);
             release_free_mem();
             profiler.stop("g0w0_build_spacetime_ct_ft_real_work");
-            prepare_dense_wc_libri<double>(Wc_tau_R_blacs, tau_Wc_libri,
-                                           atbasis_abf, ad_Wc);
+            prepare_dense_wc_libri<double>(Wc_tau_R_blacs, tau_Wc_libri, atbasis_abf, ad_Wc);
         }
         else
         {
@@ -1641,13 +1790,6 @@ void G0W0::build_spacetime(
 
     RI::GW<int, int, 3, double> gw_libri;
     RI::GW<int, int, 3, cplxdb> gw_libri_cplx;
-#ifdef __GPU_RI
-    gw_libri.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-    gw_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
-    gw_libri.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-    gw_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-#endif
 
     std::map<int,std::array<double,3>> atoms_pos;
     // Dummy atoms position
@@ -1658,10 +1800,8 @@ void G0W0::build_spacetime(
     global::profiler.start("g0w0_build_spacetime_2", "Setup LibRI G0W0 object and C data");
     if (use_complex_tensor)
     {
-#ifndef __GPU_RI
-        gw_libri_cplx.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw);
-#endif
+        const bool libri_gpu = configure_libri_contraction_device(gw_libri_cplx.lri, atom_nw, use_gpu);
+        printf_comm_root(comm_h, "LibRI CWCG backend=%s\n", libri_gpu ? "GPU" : "CPU");
         gw_libri_cplx.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
         ztensor_map data_libri;
         for (const auto &I_JR_C : LRI_Cs.data_libri)
@@ -1678,16 +1818,6 @@ void G0W0::build_spacetime(
         }
         gw_libri_cplx.set_Cs(data_libri, this->libri_threshold_C);
     }
-    else
-    {
-#ifndef __GPU_RI
-        gw_libri.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw);
-#endif
-        gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
-        gw_libri.set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
-    }
-
     const auto &symmetry_ctx = this->symmetry_context;
     const auto wfc_layouts = atbasis_wfc.build_species_basis_layouts(symmetry_ctx.atom_to_type);
     const auto n_full_rspace_blocks =
@@ -1709,6 +1839,48 @@ void G0W0::build_spacetime(
         rspace_symmetry_has_complete_band_space(mf, -1);
     const bool use_input_sigc_symmetry =
         sigc_rspace_symmetry_available && sigc_band_space_complete;
+#ifdef LIBRPA_USE_LIBGDLA
+    std::optional<gdla::contractions::GW> gw_gdla;
+    std::optional<bool> last_gdla_cwcg_paired;
+    const bool periodic_gdla = gdla_periodic_grid(pbc);
+    if (parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+    {
+        const auto time_nodes = tfg.get_time_nodes();
+        const bool supported = (periodic_gdla || gdla_gamma_grid(pbc))
+                            && !use_complex_tensor && !use_input_sigc_symmetry && natom > 0
+                            && std::all_of(time_nodes.begin(), time_nodes.end(), [](double t) { return t > 0.0; });
+        if (supported)
+        {
+            gw_gdla.emplace();
+            const auto naux = atbasis_abf.get_atom_nb_map<int>();
+            gw_gdla->use_gpu(use_gpu);
+            if (periodic_gdla || (use_gpu && comm_h.nprocs > 1))
+                gw_gdla->use_atom_pairs(atom_nw, naux);
+            else
+                gw_gdla->use_dense_blocks(atom_nw, naux);
+            if (!periodic_gdla && !use_gpu)
+                configure_gdla_cpu_panels(*gw_gdla, 0);
+            gw_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+            gw_gdla->set_symmetry(false, {});
+            gw_gdla->set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
+            printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks)\n",
+                             periodic_gdla ? "periodic" : "Gamma",
+                             gdla_contraction_device(use_gpu), comm_h.nprocs);
+        }
+        else
+            printf_comm_root(comm_h, "Using LibRI CWCG for this calculation's tensor or symmetry settings\n");
+    }
+    if (!use_complex_tensor && !gw_gdla)
+#else
+    if (!use_complex_tensor)
+#endif
+    {
+        const bool libri_gpu = configure_libri_contraction_device(gw_libri.lri, atom_nw, use_gpu);
+        printf_comm_root(comm_h, "LibRI CWCG backend=%s\n", libri_gpu ? "GPU" : "CPU");
+        gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+        gw_libri.set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
+    }
+
     if (sigc_rspace_symmetry_available && !sigc_band_space_complete && comm_h.is_root())
     {
         global::lib_printf(
@@ -1730,18 +1902,20 @@ void G0W0::build_spacetime(
         gw_libri_cplx.set_symmetry(false, {});
         if (use_complex_tensor)
         {
-            global::lib_printf(
+            printf_comm_root(
+                comm_h,
                 "Reducing GW real-space self-energy outputs with symmetry irreducible sectors\n");
             gw_libri_cplx.lri.filter_atom =
-                std::make_shared<OutputOnlyFilter_GW_Symmetry<int, std::array<int, 3>, cplxdb>>(
+                std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
                     gw_libri_cplx.lri.period, libri_sigc_irreducible_sector);
         }
         else
         {
-            global::lib_printf(
+            printf_comm_root(
+                comm_h,
                 "Reducing GW real-space self-energy outputs with symmetry irreducible sectors\n");
             gw_libri.lri.filter_atom =
-                std::make_shared<OutputOnlyFilter_GW_Symmetry<int, std::array<int, 3>, double>>(
+                std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, double>>(
                     gw_libri.lri.period, libri_sigc_irreducible_sector);
         }
     }
@@ -1811,7 +1985,12 @@ void G0W0::build_spacetime(
             {
                 n_obj_wc_libri += w.second.size();
             }
-            gw_libri.set_Ws(Wc_libri, this->libri_threshold_Wc);
+#ifdef LIBRPA_USE_LIBGDLA
+            if (gw_gdla)
+                gw_gdla->set_Ws(Wc_libri, this->libri_threshold_Wc);
+            else
+#endif
+                gw_libri.set_Ws(Wc_libri, this->libri_threshold_Wc);
             if (it != tau_Wc_libri.end()) tau_Wc_libri.erase(it);
         }
         profiler.stop("g0w0_setup_wc_set_Ws");
@@ -2050,6 +2229,43 @@ void G0W0::build_spacetime(
                                 profiler.get_cpu_time_last("g0w0_build_spacetime_4"));
                     }
 
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (gw_gdla)
+                    {
+                        const std::array<std::string, 2> signs{"positive", "negative"};
+                        global::profiler.start("g0w0_set_Gs", LIBRPA_VERBOSE_DEBUG);
+                        for (std::size_t sign = 0; sign < signs.size(); ++sign)
+                            gw_gdla->set_Gs(tau_gf_libri.at(taus[sign]), this->libri_threshold_G, signs[sign]);
+                        global::profiler.stop("g0w0_set_Gs");
+
+                        std::array<gdla::contractions::Native, 2> sigma;
+                        global::profiler.start("g0w0_build_spacetime_5", "Call LibGDLA cal_Sigmas");
+                        const bool paired = !periodic_gdla && try_gdla_paired_sigmas(*gw_gdla, signs, sigma, 0);
+                        if (!paired)
+                        {
+                            for (std::size_t sign = 0; sign < signs.size(); ++sign)
+                            {
+                                gw_gdla->cal_Sigmas({"", "", signs[sign]});
+                                sigma[sign] = std::move(gw_gdla->Sigmas);
+                            }
+                        }
+                        global::profiler.stop("g0w0_build_spacetime_5");
+                        if (comm_h.is_root() && paired != last_gdla_cwcg_paired)
+                        {
+                            printf_comm_root(comm_h, "LibGDLA %s CWCG dispatch i_spin=%d i_tau=%d signed_calls=%s\n",
+                                             periodic_gdla ? "periodic" : "Gamma", ispin + 1, itau + 1,
+                                             paired ? "paired" : "separate");
+                            last_gdla_cwcg_paired = paired;
+                        }
+                        global::profiler.start("g0w0_build_spacetime_5_clean", LIBRPA_VERBOSE_DEBUG);
+                        for (const auto &sign : signs) gw_gdla->free_Gs(sign);
+                        sigc_posi_tau = std::move(sigma[0]);
+                        sigc_nega_tau = std::move(sigma[1]);
+                        release_free_mem();
+                        global::profiler.stop("g0w0_build_spacetime_5_clean");
+                    }
+                    else
+#endif
                     for (auto t: taus)
                     {
                         size_t n_obj_gf_libri = 0;
@@ -2208,13 +2424,15 @@ void G0W0::build_spacetime(
                         }
                         wtime_g0w0_cal_sigc = omp_get_wtime() - wtime_g0w0_cal_sigc;
                         if (n_spinor > 1)
-                            global::lib_printf(
+                            printf_comm_coll(
+                                comm_h,
                                 "Task %4d. libRI G0W0, spin %1d, bra %1d, ket %1d, time grid %12.6f. Wc size %zu, GF "
                                 "size %zu. Wall time %f\n",
                                 comm_h.myid, ispin, ispinor_bra, ispinor_ket, t, n_obj_wc_libri, n_obj_gf_libri,
                                 wtime_g0w0_cal_sigc);
                         else
-                            global::lib_printf(
+                            printf_comm_coll(
+                                comm_h,
                                 "Task %4d. libRI G0W0, spin %1d, time grid %12.6f. Wc size %zu, GF "
                                 "size %zu. Wall time %f\n",
                                 comm_h.myid, ispin, t, n_obj_wc_libri, n_obj_gf_libri,
@@ -2278,7 +2496,12 @@ void G0W0::build_spacetime(
             }
         }
         global::profiler.start("g0w0_build_spacetime_free_Ws");
-        gw_libri.free_Ws();
+#ifdef LIBRPA_USE_LIBGDLA
+        if (gw_gdla)
+            gw_gdla->free_Ws();
+        else
+#endif
+            gw_libri.free_Ws();
         global::profiler.stop("g0w0_build_spacetime_free_Ws");
         // Release freed memory to OS, to resolve memory fragments in LibRI
         release_free_mem();
@@ -2399,10 +2622,11 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
         auto &rotation_blacs_h_nc = const_cast<BlacsCtxtHandler &>(rotation_blacs_h);
         if (rotation_blacs_h_nc.ddla_handle == nullptr)
             rotation_blacs_h_nc.init_ddla_handle();
-        desc_wfc_device.set_ddla_desc(rotation_blacs_h.ddla_handle);
-        desc_nao_nao_opt.set_ddla_desc(rotation_blacs_h.ddla_handle);
-        desc_nband_nao_opt.set_ddla_desc(rotation_blacs_h.ddla_handle);
-        desc_nband_nband_opt.set_ddla_desc(rotation_blacs_h.ddla_handle);
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(rotation_blacs_h.ddla_handle));
+        desc_wfc_device.set_ddla_handle(rotation_blacs_h.ddla_handle);
+        desc_nao_nao_opt.set_ddla_handle(rotation_blacs_h.ddla_handle);
+        desc_nband_nao_opt.set_ddla_handle(rotation_blacs_h.ddla_handle);
+        desc_nband_nband_opt.set_ddla_handle(rotation_blacs_h.ddla_handle);
 
         size_wfc = static_cast<size_t>(desc_wfc_device.m_loc()) *
                    desc_wfc_device.n_loc();
@@ -2412,11 +2636,11 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                     desc_nband_nao_opt.n_loc();
         size_sigc_nband = static_cast<size_t>(desc_nband_nband_opt.m_loc()) *
                           desc_nband_nband_opt.n_loc();
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_wfc_bra, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_wfc_ket, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_sigc_nao, std::max<size_t>(size_sigc_nao, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_temp, std::max<size_t>(size_temp, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_sigc_nband, std::max<size_t>(size_sigc_nband, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_wfc_bra, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_wfc_ket, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_sigc_nao, std::max<size_t>(size_sigc_nao, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_temp, std::max<size_t>(size_temp, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_sigc_nband, std::max<size_t>(size_sigc_nband, 1) * sizeof(std::complex<double>)));
     }
 #endif
 
@@ -2740,16 +2964,14 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
                             if (use_gpu_replace_scalapack)
                             {
+                                ddla::DDLA_CHECK(ddla::ddlaSetDevice(rotation_blacs_h.ddla_handle));
                                 if (size_wfc > 0)
                                 {
-                                    DEVICE_CHECK(deviceMemcpyAsync(d_wfc_bra, wfc_bra_ptr, size_wfc * sizeof(std::complex<double>),
-                                                                   deviceMemcpyHostToDevice, rotation_blacs_h.ddla_handle->stream));
-                                    DEVICE_CHECK(deviceMemcpyAsync(d_wfc_ket, wfc_ket_ptr, size_wfc * sizeof(std::complex<double>),
-                                                                   deviceMemcpyHostToDevice, rotation_blacs_h.ddla_handle->stream));
+                                    ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, d_wfc_bra, wfc_bra_ptr, size_wfc * sizeof(std::complex<double>)));
+                                    ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, d_wfc_ket, wfc_ket_ptr, size_wfc * sizeof(std::complex<double>)));
                                 }
                                 if (size_sigc_nao > 0)
-                                    DEVICE_CHECK(deviceMemcpyAsync(d_sigc_nao, sigc_nao_nao_opt.ptr(), size_sigc_nao * sizeof(std::complex<double>),
-                                                                   deviceMemcpyHostToDevice, rotation_blacs_h.ddla_handle->stream));
+                                    ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, d_sigc_nao, sigc_nao_nao_opt.ptr(), size_sigc_nao * sizeof(std::complex<double>)));
                                 LaConnector::pgemm(
                                     'C', 'N', n_bands, n_aos, n_aos, std::complex<double>{1.0, 0.0},
                                     d_wfc_bra, 1, 1, desc_wfc_device,
@@ -2763,10 +2985,8 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                     std::complex<double>{0.0, 0.0},
                                     d_sigc_nband, 1, 1, desc_nband_nband_opt);
                                 if (size_sigc_nband > 0)
-                                    DEVICE_CHECK(deviceMemcpyAsync(sigc_nband_nband_opt.ptr(), d_sigc_nband,
-                                                                   size_sigc_nband * sizeof(std::complex<double>),
-                                                                   deviceMemcpyDeviceToHost, rotation_blacs_h.ddla_handle->stream));
-                                DEVICE_CHECK(deviceStreamSynchronize(rotation_blacs_h.ddla_handle->stream));
+                                    ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, sigc_nband_nband_opt.ptr(), d_sigc_nband, size_sigc_nband * sizeof(std::complex<double>)));
+                                ddla::DDLA_CHECK(ddla::ddlaSynchronize(rotation_blacs_h.ddla_handle));
                             }
                             else
 #endif
@@ -3006,11 +3226,11 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
     if (use_gpu_replace_scalapack && use_klocal_rotation)
     {
-        DEVICE_CHECK(deviceFreeAsync(d_wfc_bra, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_wfc_ket, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_sigc_nao, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_temp, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_sigc_nband, rotation_blacs_h.ddla_handle->stream));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_wfc_bra));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_wfc_ket));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_sigc_nao));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_temp));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_sigc_nband));
     }
 #endif
 #endif

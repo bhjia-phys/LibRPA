@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <map>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,9 @@
 namespace librpa_int {
 
 bool rspace_symmetry_has_complete_band_space(const MeanField &mf, int n_bands);
+
+//! Throw on all ranks when the error message of any rank is not empty
+void check_chi0_collective_error(const MpiCommHandler &comm, const std::string &error);
 
 using Chi0QMap =
     std::map<double, std::map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>>;
@@ -63,6 +67,7 @@ private:
 
     //! chi0 data in frequency domain and reciprocal space, [omega][q]
     Chi0QMap chi0_q;
+    std::map<double, ap_n_map<Matd>> real_gamma_chi0_;
     SymmetryQPointView qpoint_view_;
 
     void build_gf_Rt(Vector3_Order<int> R, double tau);
@@ -78,7 +83,8 @@ private:
                                  const std::vector<atpair_t> &atpairs_ABF,
                                  const AtomicBasis &abf_Cs,
                                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                 const BlacsCtxtHandler &blacs_ctxt_h);
+                                 const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu,
+                                 bool store_real_gamma);
 
     // NOTE: the following three methods could be converted to static functions in chi0.cpp
     void build_chi0_q_space_time_atom_pair_routing(const Cs_LRI &Cs,
@@ -90,11 +96,11 @@ private:
                                                const std::vector<atpair_t> &atpairs_ABF,
                                                const AtomicBasis &abf_Cs,
                                                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                               const BlacsCtxtHandler &blacs_ctxt_h);
+                                               const BlacsCtxtHandler &blacs_ctxt_h, bool request_gdla,
+                                               bool use_gpu, bool store_real_gamma);
 
     //! Internal procedure to compute chi0_q in the conventional method, i.e. in frequency domain and reciprocal space
-    // TODO: implement the conventional method
-    void build_chi0_q_conventional(const Cs_LRI &Cs,
+    void build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI &Cs,
                                    const std::vector<atpair_t> &atpairs_ABF);
     /*!
      * s_alpha and s_beta are the spin component of unoccupied Green's function, G_{alpha, beta}(tau)
@@ -121,6 +127,8 @@ public:
     const TFGrids &tfg;
     const MpiCommHandler &comm_h;
     const KPointBlacsParallelContext &kblacs_ctxt;
+    //! SCF distribution state initialized from use_kpara_scf_eigvec.
+    bool is_mf_eigvec_k_distributed() const noexcept { return is_mf_eigvec_k_distributed_; }
 
     //! Reduce response q sampling only; retain original full-k GF and full real-space contractions.
     //! cRPA uses this route so the original endpoint mask is never lost in k-star restoration.
@@ -143,13 +151,21 @@ public:
          bool use_symmetry_context_in = true);
     ~Chi0() {};
     //! Build the independent response function in q-omega domain for ABFs on the atom pairs atpair_ABF and q-vectors in qlist
+    //! The unset and auto methods select the space-time method for grids with time nodes,
+    //! and the conventional method otherwise.
     void build(LibrpaParallelRouting routing,
+               LibrpaMethod method,
                const Cs_LRI &Cs,
                const std::vector<atpair_t> &atpair_ABF,
                const AtomicBasis &abf_Cs,
                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-               const BlacsCtxtHandler &blacs_ctxt_h);
+               const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu = false,
+               bool store_real_gamma = false);
+    //! The optional real Gamma storage is for a consuming Wc calculation.
+    //! Other builds keep the complex map contract used by RPA and cRPA.
     const Chi0QMap &get_chi0_q() const { return chi0_q; }
+    const std::map<double, ap_n_map<Matd>> &get_real_gamma_chi0() const { return real_gamma_chi0_; }
+    void promote_real_gamma_chi0(double freq);
     //! Collective setter. An empty outer table disables selection; an all-zero
     //! table builds zero response. Endpoint weights in [0,1] multiply both f and (1-f).
     void set_band_selection(const BandSelection &selection);

@@ -56,7 +56,9 @@ typedef struct
 
     //! Scheme of parallelization.
     /*!
-     * Available driver values: `auto`, `atompair`, `rtau`, `libri`.
+     * Available driver values: `auto`, `atompair`, `rtau`, `libri`, `libgdla`.
+     * With an enabled LibGDLA build, `libgdla` selects LibGDLA for supported
+     * real Gamma-point chi0 and GW contractions and uses the LibRI tensor layout.
      *
      * @par Default
      * LIBRPA_ROUTING_AUTO
@@ -68,7 +70,8 @@ typedef struct
     //! 0.0
     double vq_threshold;
 
-    //! Flag to specify parallel distribution of eigenvectors of SCF starting point.
+    //! Parallel distribution of SCF eigenvectors and screened-interaction W.
+    //! When enabled, W uses the SCF k-point process-group decomposition.
     //! @par Default
     //! false
     //! @par Status
@@ -79,6 +82,8 @@ typedef struct
     /*!
      * Available driver values: `GL`, `GC-I`, `GL-II`, `minimax`, `evenspaced`, `evenspaced_tf`.
      * The driver maps the unset API value to `minimax`.
+     * Only `minimax` and `evenspaced_tf` have time nodes.
+     * The other grids have frequency nodes only. See `chi0_method`.
      *
      * @par Default
      * LIBRPA_TFGRID_UNSET
@@ -250,6 +255,27 @@ typedef struct
     /* ============================================================================= */
     /* RPA specific */
 
+    //! Method to compute the response function chi0.
+    /*!
+     * Available driver values: `auto`, `space_time`, `conventional`.
+     * `auto` selects `space_time` for grids with time nodes, and `conventional` for
+     * frequency-only grids. The unset value is the same as `auto`.
+     *
+     * `space_time` uses the real-space Green's function at the time nodes, and needs a grid
+     * with time nodes.
+     *
+     * `conventional` sums over band transitions at the frequency nodes of any grid.
+     * It is available for RPA energies only. It requires replicated scalar or collinear
+     * eigenvectors on the full k mesh, `use_symmetry_rpa = false`, and
+     * `use_shrink_abfs = false`.
+     *
+     * GW and cRPA use `space_time`, and stop on a frequency-only grid or with `conventional`.
+     *
+     * @par Default
+     * LIBRPA_METHOD_AUTO
+     */
+    LibrpaMethod chi0_method;
+
     //! Threshold for real-space Green's function in response function calculation.
     //! @par Default
     //! 0.0
@@ -268,11 +294,6 @@ typedef struct
     //! @par Status
     //! Experimental
     long long libri_chi0_collect_max_bytes;
-
-    //! Flag to control whether to use ScaLAPACK to compute RPA correlation energy.
-    //! @par Default
-    //! true
-    LibrpaSwitch use_scalapack_ecrpa;
 
     /* ============================================================================= */
     /* ABF compression */
@@ -294,16 +315,37 @@ typedef struct
     /* ============================================================================= */
     /* GW specific */
 
-    //! Number of parameters for analytic continuation.
+    //! Analytic continuation method for GW energies, spectra and QSGW matrices.
+    //! Available driver values: `pade`, `aaa`, `ridge`.
     //! @par Default
-    //! -1 (uses all `nfreq` data)
+    //! LIBRPA_ANACON_PADE
+    LibrpaAnalyContMethod anacon_method;
+
+    //! Relative maximum source residual requested by AAA.
+    //! @par Default
+    //! 1.0e-13
+    double anacon_aaa_tolerance;
+
+    //! Ridge penalty on scaled nonconstant rational coefficients.
+    //! @par Default
+    //! 1.0e-12
+    double anacon_ridge_lambda;
+
+    //! Relative ridge penalty on denominator coefficients.
+    //! @par Default
+    //! 10.0
+    double anacon_ridge_den_weight;
+
+    //! Pade selected-node count, AAA support cap, or ridge coefficient count.
+    //! @par Default
+    //! -1 (uses the source point count)
     int n_params_anacon;
 
-    //! Number of parameters for the source-grid Pade used to resample GW analytic continuation.
+    //! Number of parameters for the source-grid fit used to resample GW analytic continuation.
     //! Negative values use `n_params_anacon`.
     //! This parameter only works when resampling imaginary-frequency grids is enabled via
-    //! a different frequency grids type (`anacon_tfgrids_type`) or number of grids points (`anacon_nfreq`)
-    //! from the direct evaluation of \f$\Sigma_c(i\omega)\f$.
+    //! a different frequency grids type (`anacon_tfgrids_type`) or number of grids points
+    //! (`anacon_nfreq`) from the direct evaluation of \f$\Sigma_c(i\omega)\f$.
     //! @par Default
     //! -1
     //! @par Status
@@ -340,7 +382,7 @@ typedef struct
     /*!
      * Available values:
      * - 0: damped residual-mixing self-consistent solver
-     * - 1: quasi-Newton self-consistent solver using the Pade derivative
+     * - 1: quasi-Newton self-consistent solver using the selected continuation derivative
      * - 2: perturbative solver linearized at the mean-field energy
      *
      * @par Default
@@ -425,31 +467,37 @@ typedef struct
     //! Experimental
     double sf_sigc_omega_shift;
 
-    //! Flag of using ScaLAPACK for computing Wc from chi0.
-    //! @par Default
-    //! true
-    LibrpaSwitch use_scalapack_gw_wc;
-
-    //! Flag of using cholesky factorization for computing Wc from chi0.
-    //! @par Default
-    //! false
-    //! @par Status
-    //! Experimental
-    LibrpaSwitch use_cholesky_gw_wc;
-
-    //! Flag of using GPU for computing Wc from chi0.
+    //! GPU acceleration of RI tensor contractions and supported distributed matrix operations.
+    //! For screened Coulomb, selects the distributed Wc route and promotes
+    //! ScaLAPACK linear operations to DDLA and ScaLAPACK eigenvectors to ELPA
+    //! (DDLA when ELPA is not built). Requires a CUDA/HIP build. LibRI GPU
+    //! contractions also require LIBRPA_USE_LIBRI_GPU=ON.
+    //! The legacy driver key use_gpu_replace_scalapack is accepted as an alias.
     //! @par Default
     //! Build-dependent: true when a CUDA/HIP build detects a device, false otherwise.
     //! @par Status
     //! Experimental
-    LibrpaSwitch use_gpu_replace_scalapack;
+    LibrpaSwitch use_gpu;
 
-    //! Flag of using ELPA for sqrt Coulomb matrix.
+    //! Distributed screened-Coulomb matrix operations: scalapack or ddla.
+    //! ScaLAPACK selection uses local BLAS/LAPACK on a one-rank host grid.
+    //! DDLA uses CPU arrays when use_gpu is false.
+    //! Unbuilt CPU DDLA falls back to ScaLAPACK.
     //! @par Default
-    //! Build-dependent: true with `LIBRPA_USE_ELPA`, false otherwise.
+    //! scalapack
     //! @par Status
     //! Experimental
-    LibrpaSwitch use_elpa_sqrt_coulomb;
+    char linear_algorithm[LIBRPA_MAX_STRLEN];
+
+    //! Eigensolver for distributed Coulomb matrix powers: scalapack, ddla, or elpa.
+    //! Unbuilt DDLA/ELPA choices fall back to ScaLAPACK. CPU-only DDLA uses CPU;
+    //! use_gpu selects CPU or GPU execution.
+    //! Replaces use_elpa_sqrt_coulomb. Recompile C and Fortran clients after this ABI change.
+    //! @par Default
+    //! Build-dependent: elpa with `LIBRPA_USE_ELPA`, scalapack otherwise.
+    //! @par Status
+    //! Experimental
+    char eigensolver_method[LIBRPA_MAX_STRLEN];
 
     //! Flag of replacing head of screened interaction by macroscopic dielectric function.
     //! @par Default
@@ -473,12 +521,32 @@ typedef struct
      *   Requires auxiliary l-shell metadata and the ScaLAPACK Wc path.
      *   Supported for three-dimensional G0W0 and G0W0 band calculations only.
      *
-     * Standalone G0W0/cRPA/QSGW drivers also accept preset 6. G0W0 differentiates
-     * original H/S/r; QSGW differentiates its complete current native-baseline
-     * Hamiltonian. Both resolve to numerical option 3 for analytic head and wing.
-     * This requires replace_w_head and use_scalapack_gw_wc, and use_pyatb=false.
-     * API callers supply velocity or numerical H/S/r blocks and select 3/4;
-     * they must not pass driver preset 6 into a numerical options struct.
+     * The standalone driver selects the velocity source with `option_velocity`:
+     * `pyatb` reads an external velocity matrix, `native` differentiates the
+     * real-space H/S/r blocks. QSGW uses its own `qsgw_headwing_velocity`
+     * selector with the `reference`, `rotate_reference`, and `current_hr`
+     * conventions. API callers supply velocity or numerical H/S/r blocks.
+     *
+     * @note Single-Gamma real Wc screening requires scalar real-valued orbitals
+     * and a real auxiliary basis in the representation used for screening,
+     * including after auxiliary-basis compression or transformation. This is
+     * an input contract, not a matrix-value test; Gamma sampling and absence
+     * of SOC alone do not guarantee it. Arbitrary complex-rephased auxiliary
+     * representations have no automatic complex fallback in this real path.
+     * Full head/wing screening retains its existing complex implementation.
+     *
+     * @note When a Gamma head correction is supplied, options 5 and 53 require
+     * the s-only submatrix of the bare Coulomb used in the dielectric to have
+     * a real symmetric representation in the active auxiliary basis, including
+     * after compression or transformation. Complex storage of real entries is
+     * allowed. Auxiliary l-shell metadata must match that basis, with at least
+     * one s shell and a positive s-head mode. This requirement also applies to
+     * Gamma on a multi-k mesh with complex Wc. The s-head construction extracts
+     * real components and uses a real symmetric eigensolver; it has no
+     * imaginary-part tolerance diagnostic or automatic complex s-head fallback.
+     * A complex-rephased s block with nonzero imaginary entries is unsupported.
+     * This is separate from real-Wc selection; option 3 does not use the s-only
+     * head construction, and full head/wing screening remains complex.
      *
      * @par Default
      * 0
@@ -509,6 +577,13 @@ typedef struct
     int rpa_headwing_body_start;
 
     //! Flag of reading NAO correlation self-energy matrix in real-space/frequency form.
+    //! Reads indexed SigcRF .bin checkpoints. The file of rank 0 gives the number of
+    //! ranks and the run_id of the checkpoint; files of higher ranks in the directory are
+    //! ignored with a warning, and a missing file, a file of another run, or a rank
+    //! count that disagrees with the header stops the run. The number of ranks of the
+    //! restart job may differ. Legacy .dat checkpoints remain readable but are
+    //! deprecated and will be removed in a future release; for them the number of
+    //! ranks is still taken from the largest rank in the file names.
     //! @par Default
     //! false
     //! @par Status
@@ -604,14 +679,26 @@ typedef struct
     LibrpaSwitch output_exx_mat_k;
 
     //! Output real-space NAO exact-exchange blocks after symmetry restoration,
-    //! before redistribution for k-space projection. Files in output_dir:
-    //! ExxR_ispin_S_spinor_BRA_KET_I_I_J_J_R_X_Y_Z.bin (zero-based indices).
-    //! Uses the Sigma_c(R,iw) checkpoint layout: native size_t block count (1),
-    //! size_t[5] (R index in Rlist, I, J, rows, columns), then row-major complex
-    //! doubles in Hartree, including the exchange minus sign.
-    //! Only stored blocks are written, without additional
-    //! threshold filtering. MPI contributions are summed on rank zero, one
-    //! row atom at a time. Independent of the KS-state output range.
+    //! before redistribution for k-space projection. One file per MPI rank and
+    //! spin/spinor channel in output_dir:
+    //! ExxR_ispin_SS_s_BK_myid_NNNNN.bin (B, K: bra and ket spinor indices).
+    //! Shares the indexed layout of the Sigma_c(R,iw) output. Native byte order.
+    //! Header (48 bytes, fields in this order): char[8] magic "LIBRPAIJ", uint32
+    //! endian marker 0x01020304, int32 version (1), int32 kind (0 for ExxR), int32
+    //! nprocs and int32 myid (size of the writing MPI communicator and the rank of this
+    //! file), int32 scalar type (0 double, 1 complex double), uint64 run_id, uint64
+    //! block count. Then one record per block with int32[7] (R1, R2, R3, I, J, rows,
+    //! columns) and the uint64 absolute payload offset, followed by the row-major
+    //! payloads. Scalar-spinor runs store real doubles; spinor runs store complex
+    //! doubles. Values are in Hartree and include the exchange minus sign. Only stored
+    //! blocks are written, without additional threshold filtering. After MPI summation
+    //! each (I,J,R) block is written by exactly one rank, so the partition into files
+    //! depends on the number of ranks.
+    //! The run_id is nonzero and equal in all files of one output. Files of an earlier
+    //! run in the same directory are not removed. A reader must take the file set from
+    //! the file of rank 0: its nprocs and run_id; use exactly the ranks 0..nprocs-1 with
+    //! this run_id; ignore files of higher ranks; and reject duplicate (I,J,R) blocks.
+    //! Independent of the KS-state output range.
     //! @par Default
     //! false
     //! @par Status
@@ -655,6 +742,12 @@ typedef struct
     LibrpaSwitch output_gw_sigc_mat_rt;
 
     //! Output correlation self-energy matrix in NAO basis (real space, imaginary frequency domain).
+    //! One file per MPI rank, spin/spinor channel and frequency in output_dir:
+    //! SigcRF_ispin_SS_s_BK_iomega_FFF_myid_NNNNN.bin. The layout and the rules for
+    //! readers are those of output_exx_mat_r, with kind 1 and a header of 56 bytes: the
+    //! frequency (double) follows the block count. Payloads are complex doubles. The
+    //! run_id is the same in all files of the output, whatever the spin, spinor and
+    //! frequency.
     //! @par Default
     //! false
     //! @par Status
@@ -688,6 +781,20 @@ typedef struct
     //! @par Status
     //! Experimental
     int ifreq_output_wc_end;
+
+    //! Export bare chi0 at the grid node of smallest |omega|, in the full auxiliary basis, to output_dir/chi0_lowest (task rpa and g0w0 only).
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    LibrpaSwitch output_chi0_rf;
+
+    //! Export bare chi0 at omega = 0 from a separate build on the rescaled minimax time grid, in the full auxiliary basis, to output_dir/chi0_static (task rpa and g0w0 only).
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    LibrpaSwitch output_chi0_static;
 
 } LibrpaOptions;
 

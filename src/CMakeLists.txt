@@ -12,7 +12,12 @@ else()
   add_library(rpa_lib STATIC)
 endif()
 
-add_dependencies(rpa_lib LibGXMiniMax)
+get_target_property(_greenx_imported ${LIBRPA_GREENX_TARGET} IMPORTED)
+if(NOT _greenx_imported)
+  add_dependencies(rpa_lib ${LIBRPA_GREENX_TARGET})
+  target_include_directories(rpa_lib PRIVATE
+    $<TARGET_PROPERTY:${LIBRPA_GREENX_TARGET},Fortran_MODULE_DIRECTORY>)
+endif()
 
 set_target_properties(rpa_lib PROPERTIES
   OUTPUT_NAME rpa
@@ -20,10 +25,23 @@ set_target_properties(rpa_lib PROPERTIES
   SOVERSION ${CMAKE_PROJECT_VERSION}
 )
 
-target_link_libraries(rpa_lib PRIVATE LibGXMiniMax)
-target_include_directories(rpa_lib PRIVATE
-  $<TARGET_PROPERTY:LibGXMiniMax,Fortran_MODULE_DIRECTORY>
-)
+target_link_libraries(rpa_lib PRIVATE ${LIBRPA_GREENX_TARGET})
+
+if(LIBRPA_USE_LIBGDLA)
+  if(LIBRPA_BUNDLED_DDLA_PROJECT_TARGET)
+    message(FATAL_ERROR "Set LIBDDLA_PATH to the same installed LibDDLA used to build LibGDLA")
+  endif()
+  # Resolve the tensor headers from the same paths as LibRPA.
+  if(LibRI_INCLUDE_DIR)
+    set(LIBRI_INCLUDE_DIR "${LibRI_INCLUDE_DIR}")
+  endif()
+  if(Cereal_INCLUDE_DIR)
+    set(CEREAL_INCLUDE_DIR "${Cereal_INCLUDE_DIR}")
+  endif()
+  find_package(LibGDLA CONFIG REQUIRED)
+  target_link_libraries(rpa_lib PRIVATE gdla::gdla)
+  target_compile_definitions(rpa_lib PRIVATE LIBRPA_USE_LIBGDLA)
+endif()
 
 if(LIBRPA_ELPA_TARGET)
   # Public LibRPA headers include ELPA declarations, so consumers need the
@@ -62,10 +80,13 @@ target_include_directories(rpa_lib PRIVATE
 # switches. Propagate the same definitions to consumers to keep their view of
 # the LibRPA data model ABI-compatible with the library.
 target_compile_definitions(rpa_lib PUBLIC LIBRPA_USE_MPI)
+if(LIBRPA_USE_DDLA)
+  target_compile_definitions(rpa_lib PUBLIC LIBRPA_USE_DDLA)
+endif()
 if(LIBRPA_USE_LIBRI)
   target_compile_definitions(rpa_lib PUBLIC LIBRPA_USE_LIBRI)
 endif()
-if(LIBRPA_USE_EXTERNAL_ELPA OR LIBRPA_USE_BUNDLED_ELPA)
+if(LIBRPA_USE_ELPA)
   target_compile_definitions(rpa_lib PUBLIC LIBRPA_USE_ELPA)
 endif()
 if(LIBRPA_VERBOSE_OUTPUT)
@@ -103,6 +124,7 @@ list(APPEND lib_sources
         core/symmetry_context.cpp
         core/symmetry_spin_kernel.cpp
         core/atomic_basis.cpp
+        core/conventional_chi0.cpp
         core/chi0.cpp
         core/correlated_subspace.cpp
         core/crpa.cpp
@@ -113,6 +135,8 @@ list(APPEND lib_sources
         core/crpa_workflow.cpp
         core/crpa_window_input.cpp
         core/orbital_weights.cpp
+        api/export_chi0.cpp
+        api/export_chi0_symmetry.cpp
         core/coulmat.cpp
         core/dielecmodel.cpp
         core/epsilon.cpp
@@ -156,7 +180,7 @@ list(APPEND lib_sources
         io/npz_writer.cpp
         io/output_matrix.cpp
 
-        interface/gx_minimax_wrp.f90
+        interface/greenx/gx_minimax_wrp.f90
 
         math/complexmatrix.cpp
         math/fitting.cpp
@@ -186,37 +210,35 @@ list(APPEND lib_sources
         utils/utils_mem.cpp
 )
 
-if(NOT LIBRPA_USE_EXTERNAL_ELPA AND NOT LIBRPA_USE_BUNDLED_ELPA)
+if(NOT LIBRPA_USE_ELPA)
   list(APPEND lib_sources utils/elpa_stub.cpp)
 endif()
 
 if(LIBRPA_USE_LIBRI)
-  target_include_directories(rpa_lib
-    PUBLIC
-      $<BUILD_INTERFACE:${Cereal_INCLUDE_DIR}>
-      $<BUILD_INTERFACE:${LibComm_INCLUDE_DIR}>
-      $<BUILD_INTERFACE:${LibRI_INCLUDE_DIR}>
-    )
-  target_include_directories(rpa_lib PRIVATE
-    ${Cereal_INCLUDE_DIR}
-    ${LibComm_INCLUDE_DIR}
-    ${LibRI_INCLUDE_DIR}
-  )
+  target_link_libraries(rpa_lib PUBLIC
+    $<BUILD_INTERFACE:cereal::cereal>
+    $<BUILD_INTERFACE:LibComm::LibComm>
+    $<BUILD_INTERFACE:LibRI::LibRI>)
 endif()
 
 if(LIBRPA_USE_CUDA OR LIBRPA_USE_HIP)
   list(APPEND lib_sources 
-    gpu/device_connector.cpp
+    interface/ddla/device_connector.cpp
   )
 endif()
 
-if(LIBRPA_USE_EXTERNAL_ELPA OR LIBRPA_USE_BUNDLED_ELPA)
-  list(APPEND lib_sources
-    elpa/elpa_connector.cpp)
-endif()
+list(APPEND lib_sources math/la_connector.cpp)
 
 # source must be PRIVATE to avoid recompilation when linking driver to this library
 target_sources(rpa_lib PRIVATE ${lib_sources})
+# base_blacs.h uses the runtime API in inline functions, so consumers need
+# the runtime's include directories and link requirements as well.
+if(LIBRPA_USE_CUDA)
+  target_link_libraries(rpa_lib PUBLIC ${CUDA_LIBRARIES})
+elseif(LIBRPA_USE_HIP)
+  target_link_libraries(rpa_lib PUBLIC ${HIP_LIBRARIES})
+endif()
+
 target_link_libraries(rpa_lib PRIVATE ${math_libs} ${parallel_libs})
 
 install(TARGETS rpa_lib

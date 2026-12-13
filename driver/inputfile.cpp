@@ -1,6 +1,7 @@
 #include "inputfile.h"
 
 #include <librpa_enums.h>
+#include <mpi.h>
 
 #include <algorithm>
 #include <cctype>
@@ -10,12 +11,14 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
 
 #include "../src/io/fs.h"
+#include "../src/api/options.h"
 #include "../src/utils/constants.h"
 #include "../src/utils/dev_options.h"
 #include "driver.h"
@@ -158,6 +161,19 @@ static void parse_qsgw_double(const InputParser &parser,
     }
 }
 
+static std::optional<bool> parse_boolean_token(std::string token, bool correct_typos = false)
+{
+    std::transform(token.begin(), token.end(), token.begin(),
+                   [](const unsigned char ch) {
+                       return static_cast<char>(std::tolower(ch));
+                   });
+    if (token == "true" || token == "t" || token == ".t." || (correct_typos && token == "ture"))
+        return true;
+    if (token == "false" || token == "f" || token == ".f." || (correct_typos && token == "flase"))
+        return false;
+    return std::nullopt;
+}
+
 static void parse_qsgw_bool(const InputParser &parser,
                             const std::string &name,
                             bool &value)
@@ -165,16 +181,57 @@ static void parse_qsgw_bool(const InputParser &parser,
     std::string token;
     if (!get_last_assigned_value(parser, name, token))
         return;
-    std::transform(token.begin(), token.end(), token.begin(),
-                   [](const unsigned char ch) {
-                       return static_cast<char>(std::tolower(ch));
-                   });
-    if (token == "true" || token == "t" || token == ".t.")
-        value = true;
-    else if (token == "false" || token == "f" || token == ".f.")
-        value = false;
-    else
+    const auto parsed = parse_boolean_token(token);
+    if (!parsed.has_value())
         throw std::runtime_error(name + " must be true or false");
+    value = *parsed;
+}
+
+static void parse_use_gpu(const InputParser &parser, LibrpaSwitch &value)
+{
+    constexpr const char *legacy_key = "use_gpu_replace_scalapack";
+    std::string token;
+    const bool has_canonical_key = get_last_assigned_value(parser, "use_gpu", token);
+    if (!has_canonical_key && !get_last_assigned_value(parser, legacy_key, token))
+        return;
+
+    if (const auto parsed = parse_boolean_token(token))
+    {
+        value = driver::get_switch(*parsed);
+        return;
+    }
+
+    if (const auto corrected = parse_boolean_token(token, true))
+    {
+        // Retain the detected CPU default when recovering an affirmative typo.
+        value = driver::get_switch(*corrected && value == LIBRPA_SWITCH_ON);
+    }
+    else if (has_canonical_key)
+    {
+        std::string legacy_token;
+        if (get_last_assigned_value(parser, legacy_key, legacy_token))
+        {
+            if (const auto legacy = parse_boolean_token(legacy_token))
+                value = driver::get_switch(*legacy);
+        }
+    }
+
+    int initialized = 0;
+    int finalized = 0;
+    int rank = 0;
+    MPI_Initialized(&initialized);
+    if (initialized)
+    {
+        MPI_Finalized(&finalized);
+        if (!finalized) MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    }
+    if (rank == 0)
+    {
+        const char *key = has_canonical_key ? "use_gpu" : legacy_key;
+        std::cerr << "Warning: Invalid value '" << token << "' for " << key
+                  << ". Using use_gpu = " << (value == LIBRPA_SWITCH_ON ? "true" : "false")
+                  << ".\n";
+    }
 }
 
 static void parse_crpa_parameters(const InputParser &parser, driver::DriverParams &params)
@@ -206,20 +263,20 @@ static void parse_crpa_parameters(const InputParser &parser, driver::DriverParam
     parse_qsgw_double(parser, "crpa_pdos_max_ev", params.crpa_pdos_max_ev);
     parse_qsgw_double(parser, "crpa_pdos_step_ev", params.crpa_pdos_step_ev);
     parse_qsgw_double(parser, "crpa_pdos_sigma_ev", params.crpa_pdos_sigma_ev);
-    for (auto item :
-         {std::pair<const char *, std::string *>{"crpa_overlap_file", &params.crpa_overlap_file},
-          {"crpa_species_labels", &params.crpa_species_labels},
-          {"crpa_correlated_species", &params.crpa_correlated_species},
-          {"crpa_ligand_species", &params.crpa_ligand_species},
-          {"crpa_parent_orbitals", &params.crpa_parent_orbitals},
-          {"crpa_output_orbitals", &params.crpa_output_orbitals},
-          {"crpa_response_mode", &params.crpa_response_mode},
-          {"crpa_output_format", &params.crpa_output_format}})
+    for (auto item : std::initializer_list<std::pair<const char *, std::string *>>{
+             {"crpa_overlap_file", &params.crpa_overlap_file},
+             {"crpa_species_labels", &params.crpa_species_labels},
+             {"crpa_correlated_species", &params.crpa_correlated_species},
+             {"crpa_ligand_species", &params.crpa_ligand_species},
+             {"crpa_parent_orbitals", &params.crpa_parent_orbitals},
+             {"crpa_output_orbitals", &params.crpa_output_orbitals},
+             {"crpa_response_mode", &params.crpa_response_mode},
+             {"crpa_output_format", &params.crpa_output_format}})
         get_last_assigned_value(parser, item.first, *item.second);
-    for (auto item : {std::pair<const char *, std::vector<double> *>{
-                          "crpa_response_windows_ha", &params.crpa_response_windows_ha},
-                      {"crpa_orbital_windows_ha", &params.crpa_orbital_windows_ha},
-                      {"crpa_real_frequencies_ev", &params.crpa_real_frequencies_ev}})
+    for (auto item : std::initializer_list<std::pair<const char *, std::vector<double> *>>{
+             {"crpa_response_windows_ha", &params.crpa_response_windows_ha},
+             {"crpa_orbital_windows_ha", &params.crpa_orbital_windows_ha},
+             {"crpa_real_frequencies_ev", &params.crpa_real_frequencies_ev}})
     {
         std::string text;
         if (!get_last_assigned_value(parser, item.first, text)) continue;
@@ -233,9 +290,9 @@ static void parse_crpa_parameters(const InputParser &parser, driver::DriverParam
         if (!stream.eof())
             throw std::runtime_error(std::string(item.first) + " contains an invalid number");
     }
-    for (auto item : {std::pair<const char *, std::vector<int> *>{"crpa_response_bands",
-                                                                  &params.crpa_response_bands},
-                      {"crpa_orbital_bands", &params.crpa_orbital_bands}})
+    for (auto item : std::initializer_list<std::pair<const char *, std::vector<int> *>>{
+             {"crpa_response_bands", &params.crpa_response_bands},
+             {"crpa_orbital_bands", &params.crpa_orbital_bands}})
     {
         std::string text;
         if (!get_last_assigned_value(parser, item.first, text)) continue;
@@ -292,20 +349,18 @@ static void validate_input_parameters()
     }
     if (task == "g0w0" || task == "g0w0_band" || task == "crpa")
     {
-        if (params.g0w0_headwing_velocity != "file" && params.g0w0_headwing_velocity != "native")
-            throw std::runtime_error("g0w0_headwing_velocity must be file or native");
-        if (params.g0w0_headwing_velocity == "native")
+        if (params.option_velocity != "pyatb" && params.option_velocity != "native")
+            throw std::runtime_error("option_velocity must be pyatb or native");
+        if (params.option_velocity == "native")
         {
+            // Every analytic head/wing option differentiates the same real-space
+            // operators, so all three accept the native source.
             if (driver::opts.replace_w_head != LIBRPA_SWITCH_ON ||
-                (driver::opts.option_dielect_func != 3 && driver::opts.option_dielect_func != 4))
+                (driver::opts.option_dielect_func != 3 && driver::opts.option_dielect_func != 4 &&
+                 driver::opts.option_dielect_func != 53))
                 throw std::runtime_error(
-                    "G0W0 native velocity requires replace_w_head and option_dielect_func = 3 or "
-                    "4");
-            if (driver::opts.option_dielect_func == 3 &&
-                driver::opts.use_scalapack_gw_wc != LIBRPA_SWITCH_ON)
-                throw std::runtime_error(
-                    "G0W0 native velocity with option_dielect_func = 3 requires "
-                    "use_scalapack_gw_wc = true to consume analytic wings");
+                    "option_velocity = native requires replace_w_head and "
+                    "option_dielect_func = 3, 4, or 53");
             if (params.g0w0_fn_hr.empty() || params.g0w0_fn_sr.empty() || params.g0w0_fn_rr.empty())
                 throw std::runtime_error(
                     "G0W0 native velocity requires g0w0_fn_hr, g0w0_fn_sr, and g0w0_fn_rr");
@@ -314,19 +369,10 @@ static void validate_input_parameters()
                 throw std::runtime_error("g0w0_hr_unit must be Ha, Ry, or eV");
             if (params.g0w0_rr_unit != "Bohr" && params.g0w0_rr_unit != "Angstrom")
                 throw std::runtime_error("g0w0_rr_unit must be Bohr or Angstrom");
-            if (driver::opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
-                throw std::runtime_error(
-                    "G0W0 native velocity requires undistributed AO/band wavefunction blocks; "
-                    "set use_kpara_scf_eigvec = false");
-            const bool use_symmetry = driver::opts.use_symmetry_rpa == LIBRPA_SWITCH_ON ||
-                                      driver::opts.use_symmetry_gw == LIBRPA_SWITCH_ON ||
-                                      driver::opts.use_symmetry_exx == LIBRPA_SWITCH_ON;
-            if (use_symmetry && !params.use_spinor_wfc)
-                throw std::runtime_error(
-                    "Scalar G0W0 native velocity requires a full-BZ input without symmetry "
-                    "reduction");
-            if (params.use_pyatb)
-                throw std::runtime_error("G0W0 native velocity requires use_pyatb = false");
+            // Native velocity fetches each AO x band block from the rank that owns it
+            // and broadcasts that copy, so a k-point-parallel distribution is fine.
+            // A symmetry-reduced SCF grid is expanded to the full mesh before the
+            // differentiation; build_native_velocity validates the k-star coverage.
         }
     }
     if (params.crpa_enabled && task != "qsgw" && task != "g0w0" && task != "g0w0_band")
@@ -434,9 +480,6 @@ static void validate_input_parameters()
             !std::isfinite(params.qsgw_convergence_tolerance_ev))
             throw std::runtime_error(
                 "qsgw_convergence_tolerance_ev must be finite and positive");
-        if (params.use_pyatb)
-            throw std::runtime_error(
-                "QSGW independent PyATB head updates are unsupported; use the same-grid velocity input");
         if (driver::opts.replace_w_head == LIBRPA_SWITCH_ON &&
             driver::opts.option_dielect_func != 3 && driver::opts.option_dielect_func != 4)
             throw std::runtime_error(
@@ -470,6 +513,20 @@ void parse_inputfile_to_params(const std::string &fn)
     std::string stmp;
     bool btmp;
 
+    // Retired keys must not be silently ignored: an input that still sets them
+    // would run with a different velocity source than its author intended.
+    {
+        std::string retired_value;
+        if (get_last_assigned_value(parser, "g0w0_headwing_velocity", retired_value))
+            throw std::runtime_error(
+                "g0w0_headwing_velocity is no longer supported; use option_velocity = "
+                "pyatb or native");
+        if (get_last_assigned_value(parser, "use_pyatb", retired_value))
+            throw std::runtime_error(
+                "use_pyatb is no longer supported; use option_velocity = pyatb for the "
+                "external velocity matrix or option_velocity = native for H(R)/S(R)/r(R)");
+    }
+
     // TODO: invalid parameters checker
 
     // driver parameters
@@ -487,7 +544,6 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_int(driver_params, i_state_low);
     _parse_int(driver_params, i_state_high);
     _parse_bool(driver_params, output_hamgnn);
-    _parse_bool(driver_params, use_pyatb);
     _parse_bool(driver_params, output_gw_spec_func);
     _parse_bool(driver_params, use_spinor_wfc);
     parser.parse_bool("use_soc", driver_params.use_spinor_wfc, flag);  // backward-compatible
@@ -553,7 +609,7 @@ void parse_inputfile_to_params(const std::string &fn)
     }
     if (task_normalized == "g0w0" || task_normalized == "g0w0_band" || task_normalized == "crpa")
     {
-        parse_qsgw_string(parser, "g0w0_headwing_velocity", driver_params.g0w0_headwing_velocity);
+        parse_qsgw_string(parser, "option_velocity", driver_params.option_velocity);
         parse_qsgw_string(parser, "g0w0_fn_hr", driver_params.g0w0_fn_hr);
         parse_qsgw_string(parser, "g0w0_fn_hr_spin1", driver_params.g0w0_fn_hr_spin1);
         parse_qsgw_string(parser, "g0w0_fn_sr", driver_params.g0w0_fn_sr);
@@ -637,6 +693,7 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_bool(dev_opts, use_chi0_q_uhap_split);
     _parse_bool(dev_opts, use_delayed_ft_shrink);
     _parse_bool(dev_opts, use_real_dense_gw_wc);
+    _parse_bool(dev_opts, use_mixed_type_ddla);
 
     // general runtime parameters
     parser.parse_string("output_dir", stmp, flag);
@@ -697,6 +754,7 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_switch(opts, use_shrink_chi);
 
     // RPA specific
+    _parse_string_post(opts, chi0_method, get_method);
     parser.parse_double("gf_R_threshold", opts.gf_threshold, flag); // backward compatible
     _parse_double(opts, gf_threshold);
     _parse_int(opts, libri_chi0_collect_s0_chunk);
@@ -719,7 +777,6 @@ void parse_inputfile_to_params(const std::string &fn)
         throw std::runtime_error("libri_chi0_collect_max_bytes must be non-negative");
     _parse_double(opts, libri_chi0_threshold_C);
     _parse_double(opts, libri_chi0_threshold_G);
-    _parse_switch(opts, use_scalapack_ecrpa);
 
     // EXX specific
     _parse_double(opts, libri_exx_threshold_C);
@@ -727,6 +784,15 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_double(opts, libri_exx_threshold_V);
 
     // GW specific
+    _parse_string_post(opts, anacon_method, get_anacon_method);
+    _parse_double(opts, anacon_aaa_tolerance);
+    if (!std::isfinite(opts.anacon_aaa_tolerance) || opts.anacon_aaa_tolerance <= 0.0)
+        throw std::runtime_error("AAA tolerance must be finite and positive");
+    _parse_double(opts, anacon_ridge_lambda);
+    _parse_double(opts, anacon_ridge_den_weight);
+    if (!std::isfinite(opts.anacon_ridge_lambda) || opts.anacon_ridge_lambda < 0.0 ||
+        !std::isfinite(opts.anacon_ridge_den_weight) || opts.anacon_ridge_den_weight < 0.0)
+        throw std::runtime_error("Ridge penalties must be finite and nonnegative");
     _parse_int(opts, n_params_anacon);
     _parse_int(opts, n_params_anacon_resample);
     if (opts.n_params_anacon == 0)
@@ -738,16 +804,51 @@ void parse_inputfile_to_params(const std::string &fn)
     if (opts.anacon_nfreq == 0)
         throw std::runtime_error("anacon_nfreq must not be zero");
     _parse_double(opts, sqrt_coulomb_threshold);
-    _parse_switch(opts, use_scalapack_gw_wc);
     _parse_switch(opts, read_sigc_mat_rf);
     if (flag != 0)  // backward-compatible
     {
         parser.parse_bool("read_sigc", btmp, flag);
         if (flag == 0) opts.read_sigc_mat_rf = get_switch(btmp);
     }
-    _parse_switch(opts, use_cholesky_gw_wc);
-    _parse_switch(opts, use_gpu_replace_scalapack);
-    _parse_switch(opts, use_elpa_sqrt_coulomb);
+    parse_use_gpu(parser, opts.use_gpu);
+    if (get_last_assigned_value(parser, "linear_algorithm", stmp))
+    {
+        if (stmp != "scalapack" && stmp != "ddla")
+            throw std::runtime_error("Invalid linear_algorithm: '" + stmp +
+                                     "'; expected scalapack or ddla");
+        if (stmp.size() >= sizeof(opts.linear_algorithm))
+            throw std::runtime_error("linear_algorithm is too long");
+        std::strcpy(opts.linear_algorithm, stmp.c_str());
+    }
+    if (get_last_assigned_value(parser, "eigensolver_method", stmp))
+    {
+        if (stmp != "scalapack" && stmp != "ddla" && stmp != "elpa")
+            throw std::runtime_error("Invalid eigensolver_method: '" + stmp +
+                                     "'; expected scalapack, ddla or elpa");
+        if (stmp.size() >= sizeof(opts.eigensolver_method))
+            throw std::runtime_error("eigensolver_method is too long");
+        std::strcpy(opts.eigensolver_method, stmp.c_str());
+    }
+    static_cast<LibrpaOptions&>(opts) = librpa_int::resolve_linear_algebra_options(opts);
+    if (dev_opts.use_mixed_type_ddla)
+    {
+#ifndef LIBRPA_USE_DDLA
+        throw std::runtime_error("use_mixed_type_ddla requires a LIBRPA_USE_DDLA build");
+#else
+        if (std::string(opts.linear_algorithm) != "ddla")
+            throw std::runtime_error("use_mixed_type_ddla requires linear_algorithm = ddla");
+#endif
+    }
+    for (const char* keyword : {"use_scalapack_ecrpa", "use_scalapack_gw_wc"})
+    {
+        parser.parse_string(keyword, stmp, flag);
+        if (flag == 0)
+            throw std::runtime_error(std::string(keyword) +
+                " was removed; remove this keyword. Matrix routing is selected automatically.");
+    }
+    parser.parse_bool("use_elpa_sqrt_coulomb", btmp, flag);
+    if (flag == 0)
+        throw std::runtime_error("use_elpa_sqrt_coulomb was removed; use eigensolver_method = scalapack, ddla, or elpa");
     _parse_switch(opts, use_hedin_shift);
     _parse_int(opts, istate_ref_hedin_shift);
     _parse_double(opts, libri_g0w0_threshold_C);
@@ -755,6 +856,20 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_double(opts, libri_g0w0_threshold_Wc);
     _parse_switch(opts, replace_w_head);
     _parse_int(opts, option_dielect_func);
+    // Option 6 used to be a preset that selected native velocity and then resolved
+    // to numerical option 3. The selector is now option_velocity, so the preset is
+    // gone; reject it instead of falling through to an uncorrected W.
+    if (opts.option_dielect_func == 6)
+        throw std::runtime_error(
+            "option_dielect_func = 6 is no longer supported; use option_dielect_func = 3 "
+            "(or 4, or 53) with option_velocity = native for G0W0/cRPA, or with "
+            "qsgw_headwing_velocity = current_hr for QSGW");
+    if (opts.option_dielect_func != 0 && opts.option_dielect_func != 1 &&
+        opts.option_dielect_func != 2 && opts.option_dielect_func != 3 &&
+        opts.option_dielect_func != 4 && opts.option_dielect_func != 5 &&
+        opts.option_dielect_func != 53)
+        throw std::runtime_error(
+            "option_dielect_func must be 0, 1, 2, 3, 4, 5, or 53");
 
     _parse_switch(opts, use_2d_dielectric);
     _parse_switch(opts, output_gw_sigc_ks_kf);
@@ -795,6 +910,8 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_switch(opts, output_gw_sigc_mat_kf);
     _parse_switch(opts, output_gw_sigc_mat_rt);
     _parse_switch(opts, output_gw_sigc_mat_rf);
+    _parse_switch(opts, output_chi0_rf);
+    _parse_switch(opts, output_chi0_static);
     _parse_switch(opts, output_wc_rf);
     _parse_switch(opts, output_wc_rf_atom_pair);
     _parse_int(opts, ifreq_output_wc_start);
@@ -829,38 +946,6 @@ void parse_inputfile_to_params(const std::string &fn)
     // Spectral function
     _parse_double(opts, sf_gf_omega_shift);
     _parse_double(opts, sf_sigc_omega_shift);
-
-    // Option 6 selects native G0W0/cRPA velocity or per-update QSGW current-HR
-    // velocity. Each uses the existing numerical option-3 head/wing method.
-    requested_option_dielect_func = opts.option_dielect_func;
-    if (opts.option_dielect_func == 6)
-    {
-        const bool is_g0w0 = task_normalized == "g0w0" || task_normalized == "g0w0_band";
-        const bool is_qsgw = task_normalized == "qsgw";
-        const bool is_crpa = task_normalized == "crpa";
-        if (!is_g0w0 && !is_qsgw && !is_crpa)
-            throw std::runtime_error(
-                "option_dielect_func = 6 is only supported for g0w0, g0w0_band, qsgw, or crpa");
-        if (opts.replace_w_head != LIBRPA_SWITCH_ON)
-            throw std::runtime_error("option_dielect_func = 6 requires replace_w_head = true");
-        if (opts.use_scalapack_gw_wc != LIBRPA_SWITCH_ON)
-            throw std::runtime_error(
-                "option_dielect_func = 6 requires use_scalapack_gw_wc = true to consume analytic "
-                "wings");
-        const std::string velocity_key =
-            is_qsgw ? "qsgw_headwing_velocity" : "g0w0_headwing_velocity";
-        const std::string native_mode = is_qsgw ? "current_hr" : "native";
-        std::string &velocity_mode =
-            is_qsgw ? driver_params.qsgw_headwing_velocity : driver_params.g0w0_headwing_velocity;
-        std::string assigned_velocity;
-        if (get_last_assigned_value(parser, velocity_key, assigned_velocity) &&
-            velocity_mode != native_mode)
-            throw std::runtime_error("option_dielect_func = 6 selects " + velocity_key + " = " +
-                                     native_mode + " and conflicts with " + velocity_key + " = " +
-                                     velocity_mode);
-        velocity_mode = native_mode;
-        opts.option_dielect_func = 3;
-    }
 
     validate_input_parameters();
 }

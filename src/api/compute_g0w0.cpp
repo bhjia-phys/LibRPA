@@ -2,8 +2,9 @@
 #include "librpa_compute.h"
 
 // Standard C++ headers
+#include <type_traits>
 #include <algorithm>
-#include <iomanip>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <ostream>
@@ -15,6 +16,7 @@
 #include "compute_helper.h"
 #include "gw_response_helper.h"
 #include "dataset_helper.h"
+#include "options.h"
 #include "instance_manager.h"
 
 // Internal headers
@@ -161,12 +163,10 @@ int gw_anacon_resample_n_params(const LibrpaOptions &opts)
                : opts.n_params_anacon_resample;
 }
 
-librpa_int::AnalyContPade make_gw_anacon_pade(
-    const int n_params_anacon,
-    const int n_params_anacon_resample,
+std::unique_ptr<librpa_int::AnalyCont> make_gw_anacon(
+    const LibrpaOptions &opts, const int n_params_anacon, const int n_params_anacon_resample,
     const std::vector<librpa_int::cplxdb> &source_imagfreqs,
-    const std::vector<librpa_int::cplxdb> &source_data,
-    const GwAnaconGrid &anacon_grid)
+    const std::vector<librpa_int::cplxdb> &source_data, const GwAnaconGrid &anacon_grid)
 {
     if (n_params_anacon == 0)
     {
@@ -174,22 +174,27 @@ librpa_int::AnalyContPade make_gw_anacon_pade(
     }
     if (!anacon_grid.resample)
     {
-        return librpa_int::AnalyContPade(n_params_anacon, source_imagfreqs, source_data);
+        return librpa_int::make_analycont(opts.anacon_method, n_params_anacon, source_imagfreqs,
+                                          source_data, opts.anacon_ridge_lambda,
+                                          opts.anacon_ridge_den_weight, opts.anacon_aaa_tolerance);
     }
     if (n_params_anacon_resample == 0)
     {
         throw LIBRPA_RUNTIME_ERROR("n_params_anacon_resample must not be zero");
     }
 
-    librpa_int::AnalyContPade source_pade(
-        n_params_anacon_resample, source_imagfreqs, source_data);
+    const auto source_pade = librpa_int::make_analycont(
+        opts.anacon_method, n_params_anacon_resample, source_imagfreqs, source_data,
+        opts.anacon_ridge_lambda, opts.anacon_ridge_den_weight, opts.anacon_aaa_tolerance);
     std::vector<librpa_int::cplxdb> data;
     data.reserve(anacon_grid.imagfreqs.size());
     for (const auto &freq: anacon_grid.imagfreqs)
     {
-        data.emplace_back(source_pade.get(freq));
+        data.emplace_back(source_pade->get(freq));
     }
-    return librpa_int::AnalyContPade(n_params_anacon, anacon_grid.imagfreqs, data);
+    return librpa_int::make_analycont(opts.anacon_method, n_params_anacon, anacon_grid.imagfreqs,
+                                      data, opts.anacon_ridge_lambda, opts.anacon_ridge_den_weight,
+                                      opts.anacon_aaa_tolerance);
 }
 
 std::vector<librpa_int::cplxdb> extract_sigc_state(
@@ -262,12 +267,21 @@ std::vector<double> compute_hedin_shifts(
                 const int ref_idx = start_k + i_ref;
                 const auto sigc_ref_state = extract_sigc_state(
                     sigc_diag, isp, ik_collect, i_ref, nk_collect, nfreq, n_states_calc);
-                const auto pade = make_gw_anacon_pade(
-                    opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                    imagfreqs, sigc_ref_state, anacon_grid);
-                const auto sigc_ref = pade.get(librpa_int::cplxdb{
-                    mf.get_eigenvals()[isp](ik, state_ref) - mf.get_efermi(), 0.0});
-                return sigc_ref.real() + vexx[ref_idx] - vxc[ref_idx];
+                try
+                {
+                    const auto pade =
+                        make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
+                                       imagfreqs, sigc_ref_state, anacon_grid);
+                    const auto sigc_ref = pade->get(librpa_int::cplxdb{
+                        mf.get_eigenvals()[isp](ik, state_ref) - mf.get_efermi(), 0.0});
+                    return sigc_ref.real() + vexx[ref_idx] - vxc[ref_idx];
+                }
+                catch (const librpa_int::AnalyContError &error)
+                {
+                    librpa_int::report_analycont_failure(api_name, isp, ik, state_ref,
+                                                         imagfreqs, sigc_ref_state, error);
+                    return std::numeric_limits<double>::quiet_NaN();
+                }
             };
 
             if (i_state_ref_abs >= 0)
@@ -323,15 +337,13 @@ void validate_spectral_function_inputs(const int n_omegas, const double *omegas,
 }
 
 void evaluate_spectral_function_diagonal(
-    const librpa_int::MeanField &mf, const int n_params_anacon,
-    const int n_params_anacon_resample,
-    const std::vector<librpa_int::cplxdb> &sigc_diag,
+    const LibrpaOptions &opts, const librpa_int::MeanField &mf, const int n_params_anacon,
+    const int n_params_anacon_resample, const std::vector<librpa_int::cplxdb> &sigc_diag,
     const std::vector<int> &iks_collect, const std::vector<double> &freq_nodes,
-    const std::vector<librpa_int::cplxdb> &imagfreqs,
-    const GwAnaconGrid &anacon_grid, const int n_spins, const int n_kpts_this,
-    const int *iks_this, const int i_state_low, const int n_states_calc,
-    const int n_omegas, const double *omegas, const double *vxc, const double *vexx,
-    const double sigc_omega_imag_shift, const double gf_omega_imag_shift,
+    const std::vector<librpa_int::cplxdb> &imagfreqs, const GwAnaconGrid &anacon_grid,
+    const int n_spins, const int n_kpts_this, const int *iks_this, const int i_state_low,
+    const int n_states_calc, const int n_omegas, const double *omegas, const double *vxc,
+    const double *vexx, const double sigc_omega_imag_shift, const double gf_omega_imag_shift,
     double *spectral_function, double *sigc)
 {
     const auto ik_pos = make_ik_pos_map(iks_collect);
@@ -356,26 +368,52 @@ void evaluate_spectral_function_diagonal(
                 const double exx_state = vexx[start_k + i];
                 const auto sigc_state = extract_sigc_state(
                     sigc_diag, isp, ik_collect, i, nk_collect, nfreq, n_states_calc);
-                const auto pade = make_gw_anacon_pade(
-                    n_params_anacon, n_params_anacon_resample,
-                    imagfreqs, sigc_state, anacon_grid);
+                const double nan = std::numeric_limits<double>::quiet_NaN();
                 for (int iomega = 0; iomega != n_omegas; ++iomega)
                 {
-                    const auto omega_gf = real_omegas[iomega]
-                                          + librpa_int::cplxdb(0.0, gf_omega_imag_shift);
-                    const auto omega_sigc = real_omegas[iomega]
-                                            + librpa_int::cplxdb(0.0, sigc_omega_imag_shift);
-                    const auto sigc_omega = pade.get(omega_sigc - efermi);
-                    const auto gf_inv = omega_gf - eks_state + vxc_state - exx_state
-                                        - sigc_omega;
                     const int idx = spectral_function_index(
                         isp, ik_this, i, iomega, n_kpts_this, n_states_calc, n_omegas);
-                    if (sigc != nullptr)
+                    spectral_function[idx] = nan;
+                    if (sigc) sigc[2 * idx] = sigc[2 * idx + 1] = nan;
+                }
+                try
+                {
+                    const auto pade = make_gw_anacon(opts, n_params_anacon, n_params_anacon_resample,
+                                                     imagfreqs, sigc_state, anacon_grid);
+                    for (int iomega = 0; iomega != n_omegas; ++iomega)
                     {
-                        sigc[2 * idx] = sigc_omega.real();
-                        sigc[2 * idx + 1] = sigc_omega.imag();
+                        try
+                        {
+                            const auto omega_gf = real_omegas[iomega]
+                                                   + librpa_int::cplxdb(0.0, gf_omega_imag_shift);
+                            const auto omega_sigc = real_omegas[iomega]
+                                                     + librpa_int::cplxdb(0.0, sigc_omega_imag_shift);
+                            const auto sigc_omega = pade->get(omega_sigc - efermi);
+                            const auto gf_inv = omega_gf - eks_state + vxc_state - exx_state
+                                                - sigc_omega;
+                            const int idx = spectral_function_index(
+                                isp, ik_this, i, iomega, n_kpts_this, n_states_calc, n_omegas);
+                            if (sigc)
+                            {
+                                sigc[2 * idx] = sigc_omega.real();
+                                sigc[2 * idx + 1] = sigc_omega.imag();
+                            }
+                            spectral_function[idx] = -((1.0 / librpa_int::PI) / gf_inv).imag();
+                        }
+                        catch (const librpa_int::AnalyContError &error)
+                        {
+                            ofs_myid << "Spectral evaluation frequency = " << omegas[iomega]
+                                     << std::endl;
+                            librpa_int::report_analycont_failure(
+                                "G0W0 spectral function", isp, ik, i_state,
+                                imagfreqs, sigc_state, error);
+                        }
                     }
-                    spectral_function[idx] = -((1.0 / librpa_int::PI) / gf_inv).imag();
+                }
+                catch (const librpa_int::AnalyContError &error)
+                {
+                    librpa_int::report_analycont_failure("G0W0 spectral function", isp, ik,
+                                                         i_state, imagfreqs, sigc_state, error);
                 }
             }
         }
@@ -407,7 +445,7 @@ void ensure_band_sigc_ks_blacs(librpa_int::Dataset &ds, const LibrpaOptions &opt
     ds.p_g0w0->build_sigc_matrix_KS_band_blacs(ds.mf_band.get_eigenvectors(),
                                                ds.kfrac_band_list,
                                                bvk_remap, ds.blacs_h,
-                                               opts.use_gpu_replace_scalapack,
+                                               opts.use_gpu,
                                                &iks_output);
     ds.is_band_calc_done = true;
 }
@@ -423,11 +461,10 @@ void write_sigc_matrices_KS_binary(librpa_int::Dataset &ds, const std::string &o
 std::map<double, librpa_int::atom_mapping<std::map<librpa_int::Vector3_Order<double>,
                                                    librpa_int::Matz>>::pair_t_old>
 collect_w_blacs_to_atom_pairs(
-    const std::map<double, std::map<librpa_int::Vector3_Order<double>, librpa_int::Matz>>
-        &Wc_freq_q,
-    const librpa_int::AtomicBasis &basis_aux,
-    const librpa_int::ArrayDesc &desc_abf,
-    const librpa_int::MpiCommHandler &comm_h)
+    librpa_int::WcFreqQResult &wc,
+    const librpa_int::AtomicBasis &basis_aux, const librpa_int::ArrayDesc &desc_abf,
+    const librpa_int::MpiCommHandler &comm_h, const librpa_int::PeriodicBoundaryData &pbc,
+    const librpa_int::SymmetryContext &symmetry, const librpa_int::SymmetryQPointView *restore_view)
 {
     using namespace librpa_int;
 
@@ -462,16 +499,19 @@ collect_w_blacs_to_atom_pairs(
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
         Wc_freq_q_atom_pair;
-    for (const auto &[freq, q_Wc] : Wc_freq_q)
-    {
-        for (const auto &[q, Wc_blacs] : q_Wc)
+    const auto collect = [&](double freq, auto &q_Wc, auto scalar) {
+        using T = decltype(scalar);
+        for (auto tile = q_Wc.begin(); tile != q_Wc.end();)
         {
+            const auto q = tile->first;
             const std::array<double, 3> qa{q.x, q.y, q.z};
-            std::map<int, std::map<int, Matz>> Wc_blocks;
+            std::map<int, std::map<int, matrix_m<T>>> Wc_blocks;
             map_block_to_IJ_storage_new(Wc_blocks, basis_aux, local_rows_by_atom,
-                                        local_cols_by_atom, Wc_blacs, desc_abf, MAJOR::ROW);
+                                        local_cols_by_atom, tile->second, desc_abf, MAJOR::ROW);
+            // The atom-pair blocks own their entries after the local copy.
+            tile = q_Wc.erase(tile);
 
-            std::map<int, std::map<std::pair<int, std::array<double, 3>>, RI::Tensor<cplxdb>>>
+            std::map<int, std::map<std::pair<int, std::array<double, 3>>, RI::Tensor<T>>>
                 Wc_tensors;
             for (const auto &[iatom, jatom_Wc] : Wc_blocks)
             {
@@ -480,7 +520,7 @@ collect_w_blacs_to_atom_pairs(
                 {
                     const auto nj = basis_aux.get_atom_nb(jatom);
                     Wc_tensors[iatom][{jatom, qa}] =
-                        RI::Tensor<cplxdb>({ni, nj}, Wc_block.sptr());
+                        RI::Tensor<T>({ni, nj}, Wc_block.sptr());
                 }
             }
 
@@ -490,28 +530,44 @@ collect_w_blacs_to_atom_pairs(
             {
                 const auto ni = basis_aux.get_atom_nb(iatom);
                 const auto nj = basis_aux.get_atom_nb(jatom);
-                Wc_freq_q_atom_pair[freq][iatom][jatom][q] =
-                    Matz(ni, nj, Wc_collected.at(iatom).at({jatom, qa}).data, MAJOR::ROW);
+                const auto &data = Wc_collected.at(iatom).at({jatom, qa}).data;
+                auto &output = Wc_freq_q_atom_pair[freq][iatom][jatom][q];
+                if constexpr (std::is_same_v<T, double>)
+                {
+                    // The existing ABF unfolding consumes complex atom-pair blocks.
+                    output = Matz(ni, nj, MAJOR::ROW);
+                    for (std::size_t i = 0; i < output.size(); ++i)
+                        output.ptr()[i] = (*data)[i];
+                }
+                else
+                    output = Matz(ni, nj, data, MAJOR::ROW);
             }
         }
+    };
+
+    for (auto &[freq, qs] : wc.complex_q)
+    {
+        if (restore_view)
+        {
+            global::profiler.start("g0w0_restore_compressed_full_q", "Restore compressed Wc to full q grid");
+            qs = restore_symmetry_dense_wq_map(qs, pbc, *restore_view, symmetry, basis_aux, desc_abf);
+            global::profiler.stop("g0w0_restore_compressed_full_q");
+        }
+        collect(freq, qs, cplxdb{});
     }
+    for (auto &[freq, qs] : wc.real_q)
+        collect(freq, qs, 0.0);
+    wc.complex_q.clear();
+    wc.real_q.clear();
 
     return Wc_freq_q_atom_pair;
 }
 
-int solve_qpe_with_option(const int option_qpe_solver,
-                          const librpa_int::AnalyContPade &pade,
-                          const double e_mf,
-                          const double e_fermi,
-                          const double vxc,
-                          const double sigma_x,
-                          double &e_qp,
-                          librpa_int::cplxdb &sigc,
-                          const double diff_init,
-                          const double thres,
-                          const int n_iter_max,
-                          const double damp_fac,
-                          const bool use_adaptive_damp,
+int solve_qpe_with_option(const int option_qpe_solver, const librpa_int::AnalyCont &pade,
+                          const double e_mf, const double e_fermi, const double vxc,
+                          const double sigma_x, double &e_qp, librpa_int::cplxdb &sigc,
+                          const double diff_init, const double thres, const int n_iter_max,
+                          const double damp_fac, const bool use_adaptive_damp,
                           const bool use_legacy_nonadaptive_update)
 {
     switch (option_qpe_solver)
@@ -638,58 +694,30 @@ std::vector<librpa_int::cplxdb> collect_sigc_diag_to_callers(
     return values_sum;
 }
 
-constexpr int analycont_source_dump_precision = 11;
-
-void dump_analycont_source_data(std::ostream &os, const librpa_int::AnalyCont &ac,
-                                const char *api_name, const int isp, const int ik,
-                                const int i_state)
-{
-    const auto &xs = ac.get_source_xs();
-    const auto &data = ac.get_source_data();
-    const auto flags = os.flags();
-    const auto precision = os.precision();
-
-    os << "Source data used by analytic continuation in " << api_name
-       << " for spin " << isp + 1 << " kpoint " << ik + 1
-       << " state " << i_state + 1 << std::endl;
-    os << "n_analycont_source_data = " << data.size() << std::endl;
-    os << "i x_re x_im y_re y_im" << std::endl;
-    os << std::scientific << std::setprecision(analycont_source_dump_precision);
-    const int n = std::min(static_cast<int>(xs.size()), static_cast<int>(data.size()));
-    for (int i = 0; i != n; ++i)
-    {
-        os << i + 1 << " " << xs[i].real() << " " << xs[i].imag() << " "
-           << data[i].real() << " " << data[i].imag() << std::endl;
-    }
-    os.flags(flags);
-    os.precision(precision);
-}
-
 } // namespace
 
 void librpa_build_g0w0_sigma(LibrpaHandler* h, const LibrpaOptions *p_opts)
 {
     auto dataset = librpa_int::api::get_dataset_instance(h);
-    librpa_int::api::build_gw_sigma_for_task(*dataset, *p_opts);
+    // Single-shot G0W0: the response is built once, so it may be exported.
+    const bool export_bare_chi0 = true;
+    librpa_int::api::build_gw_sigma_for_task(*dataset, *p_opts, {}, export_bare_chi0);
 }
 
 void librpa_int::api::build_gw_sigma_for_task(
-    Dataset& dataset, const LibrpaOptions& opts, const qsgw::ResponseObserver& on_response)
+    Dataset& dataset, const LibrpaOptions& input_opts, const qsgw::ResponseObserver& on_response,
+    bool export_bare_chi0)
 {
     using namespace librpa_int;
     using librpa_int::global::lib_printf;
 
+    const auto opts = resolve_linear_algebra_options(input_opts);
     auto* pds = &dataset;
-    if (opts.option_dielect_func == 6)
-        throw LIBRPA_RUNTIME_ERROR(
-            "option_dielect_func = 6 is a standalone G0W0 driver preset; "
-            "API callers must supply velocity and use option_dielect_func = 3");
     const bool debug = global::should_output(LIBRPA_VERBOSE_DEBUG);
     if (opts.replace_w_head == LIBRPA_SWITCH_ON && opts.option_dielect_func == 53 &&
-        (opts.use_2d_dielectric == LIBRPA_SWITCH_ON ||
-         opts.use_scalapack_gw_wc != LIBRPA_SWITCH_ON))
+        opts.use_2d_dielectric == LIBRPA_SWITCH_ON)
         throw LIBRPA_RUNTIME_ERROR(
-            "option_dielect_func=53 requires use_2d_dielectric=false and use_scalapack_gw_wc=true");
+            "option_dielect_func=53 requires use_2d_dielectric=false");
     const bool need_wing = opts.option_dielect_func == 3 || opts.option_dielect_func == 53;
     // Fail fast, before any expensive chi0/W work: exchange from a
     // symmetry-reduced SCF k-grid with the EXX symmetry restore off is
@@ -702,6 +730,12 @@ void librpa_int::api::build_gw_sigma_for_task(
 
     // Prepare time-frequency grids
     initialize_ds_tfgrids(*pds, opts);
+    // The self-energy needs W(tau). Reject here, before the response is built.
+    if (!pds->tfg.has_time_grids())
+        throw LIBRPA_RUNTIME_ERROR(
+            "GW self-energy requires a grid with time nodes, such as tfgrids_type = minimax");
+    if (opts.chi0_method == LIBRPA_METHOD_CONVENTIONAL)
+        throw LIBRPA_RUNTIME_ERROR("GW does not support chi0_method = conventional");
     if (opts.replace_w_head == LIBRPA_SWITCH_ON
         && (opts.option_dielect_func == 0 || opts.option_dielect_func == 5)
         && !pds->epsmacs_imagfreq.empty()
@@ -722,12 +756,12 @@ void librpa_int::api::build_gw_sigma_for_task(
         const int n_atoms = pds->atoms.size();
         routing = decide_auto_routing(n_atoms, opts.nfreq * pds->pbc.get_n_cells_bvk());
     }
-    if (on_response && routing != LIBRPA_ROUTING_LIBRI)
+    if (on_response && !uses_libri_layout(routing))
         throw LIBRPA_INVALID_ARGUMENT("shared GW/cRPA requires LIBRI response routing");
 
     if (opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
     {
-        if (routing == LIBRPA_ROUTING_LIBRI)
+        if (uses_libri_layout(routing))
             pds->redistribute_eigvecs_kpara_2d();
         else
             pds->redistribute_eigvecs_kpara();
@@ -751,7 +785,8 @@ void librpa_int::api::build_gw_sigma_for_task(
         profiler.stop("ft_vq_cut");
 
         profiler.start("g0w0_exx_real_work");
-        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR, coul_mat_is_replicated);
+        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR, coul_mat_is_replicated,
+                          opts.use_gpu == LIBRPA_SWITCH_ON);
         // pds->p_exx->build_KS_kgrid_blacs(pds->blacs_h);
         profiler.stop("g0w0_exx_real_work");
         profiler.stop("g0w0_exx");
@@ -773,6 +808,16 @@ void librpa_int::api::build_gw_sigma_for_task(
         initialize_ds_chi0(*pds, opts);
     auto &chi0 = *(pds->p_chi0);
 
+    const bool chi0_export_requested = opts.output_chi0_rf == LIBRPA_SWITCH_ON ||
+                                       opts.output_chi0_static == LIBRPA_SWITCH_ON;
+    if (chi0_export_requested && !export_bare_chi0)
+        global::lib_printf_root(
+            "Warning: output_chi0_rf/output_chi0_static are ignored by this GW build "
+            "(QSGW, or G0W0 with crpa_enabled); bare chi0 is exported only by task = rpa "
+            "and by task = g0w0 without crpa_enabled\n");
+    // Validate the static export grid before the expensive build.
+    if (export_bare_chi0) prepare_ds_chi0_export(*pds, opts);
+
     if (opts.read_sigc_mat_rf == LIBRPA_SWITCH_ON)
     {
         ensure_exx();
@@ -793,31 +838,37 @@ void librpa_int::api::build_gw_sigma_for_task(
         use_shrink_abfs && !shrink_chi_from_full_abfs ? pds->basis_aux_shrink : pds->basis_aux;
     std::map<Vector3_Order<double>, ComplexMatrix> empty_sinvS;
     auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
-    chi0.build(routing, cs_data_chi0, pds->atpairs_local, basis_aux_chi0, sinvS_chi0,
-               pds->blacs_h);
+    chi0.build(routing, LIBRPA_METHOD_SPACE_TIME, cs_data_chi0, pds->atpairs_local,
+               basis_aux_chi0, sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON,
+               !on_response);
     profiler.stop("chi0_build");
+    if (export_bare_chi0) export_ds_chi0(*pds, opts, routing, LIBRPA_METHOD_SPACE_TIME);
     pds->comm_h.barrier();
     if (on_response) on_response(chi0.get_chi0_q());
 
     if (debug)
     { // debug, check chi0
-        for (const auto &chi0q: chi0.get_chi0_q())
-        {
-            const int ifreq = chi0.tfg.get_freq_index(chi0q.first);
-            for (const auto &[q, IJchi0]: chi0q.second)
-            {
-                const int iq = pds->pbc.get_k_index_full(q);
-                for (const auto &[I, J_chi0]: IJchi0)
+        const auto dump_blocks = [&](double freq, const auto &q, const auto &blocks) {
+            const int ifreq = chi0.tfg.get_freq_index(freq);
+            const int iq = pds->pbc.get_k_index_full(q);
+            for (const auto &[I, rights] : blocks)
+                for (const auto &[J, block] : rights)
                 {
-                    for (const auto &[J, chi0]: J_chi0)
-                    {
-                        std::stringstream ss;
-                        ss << "chi0fq_ifreq_" << ifreq << "_iq_" << iq << "_I_" << I << "_J_" << J << "_id_" << pds->comm_h.myid << ".mtx";
-                        print_complex_matrix_mm(chi0, librpa_int::path_as_directory(opts.output_dir) + ss.str(), 1e-15);
-                    }
+                    std::stringstream ss;
+                    ss << "chi0fq_ifreq_" << ifreq << "_iq_" << iq << "_I_" << I << "_J_" << J
+                       << "_id_" << pds->comm_h.myid << ".mtx";
+                    const auto path = librpa_int::path_as_directory(opts.output_dir) + ss.str();
+                    if constexpr (std::is_same_v<std::decay_t<decltype(block)>, Matd>)
+                        print_matrix_mm_file(block, path, "", 1e-15, false, true);
+                    else
+                        print_complex_matrix_mm(block, path, 1e-15);
                 }
-            }
-        }
+        };
+        for (const auto &[freq, qs] : chi0.get_chi0_q())
+            for (const auto &[q, blocks] : qs)
+                dump_blocks(freq, q, blocks);
+        for (const auto &[freq, blocks] : chi0.get_real_gamma_chi0())
+            dump_blocks(freq, chi0.active_qpoints().front(), blocks);
     }
     pds->comm_h.barrier();
 
@@ -825,7 +876,7 @@ void librpa_int::api::build_gw_sigma_for_task(
 
     profiler.start("g0w0_wc", "Build screened interaction");
 
-    std::vector<double> epsmac_LF_imagfreq_re;
+    std::vector<double> epsmac_LF_imagfreq;
     if (opts.replace_w_head == LIBRPA_SWITCH_ON && pds->epsmacs_imagfreq.size() > 0)
     {
         if (need_wing || opts.option_dielect_func == 4)
@@ -845,11 +896,11 @@ void librpa_int::api::build_gw_sigma_for_task(
                         throw LIBRPA_RUNTIME_ERROR(
                             "analytic head/wing and body frequency nodes differ");
             }
-            epsmac_LF_imagfreq_re = pds->epsmacs_imagfreq;
+            epsmac_LF_imagfreq = pds->epsmacs_imagfreq;
         }
         else
         {
-            epsmac_LF_imagfreq_re = interpolate_dielec_func(opts.option_dielect_func,
+            epsmac_LF_imagfreq = interpolate_dielec_func(opts.option_dielect_func,
                                                             pds->omegas_imagfreq,
                                                             pds->epsmacs_imagfreq,
                                                             chi0.tfg.get_freq_nodes());
@@ -860,43 +911,33 @@ void librpa_int::api::build_gw_sigma_for_task(
             {
                 lib_printf("Dielectric function parsed as head correction:\n");
                 for (int i = 0; i < opts.nfreq; i++)
-                    lib_printf("%d %f %f\n", i+1, chi0.tfg.get_freq_nodes()[i], epsmac_LF_imagfreq_re[i]);
+                    lib_printf("%d %f %f\n", i+1, chi0.tfg.get_freq_nodes()[i], epsmac_LF_imagfreq[i]);
             }
             pds->comm_h.barrier();
         }
     }
-    std::vector<std::complex<double>> epsmac_LF_imagfreq(epsmac_LF_imagfreq_re.cbegin(), epsmac_LF_imagfreq_re.cend());
 
     const bool strict_2d_complete_wc = strict_2d_complete_wc_requested(
         opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
         opts.use_2d_dielectric == LIBRPA_SWITCH_ON);
     validate_strict_2d_complete_wc_runtime(strict_2d_complete_wc, !epsmac_LF_imagfreq.empty(),
-                                           opts.use_scalapack_gw_wc == LIBRPA_SWITCH_ON,
                                            pds->p_headwing != nullptr &&
                                                pds->p_headwing->strict_2d_coulomb_head_configured());
     validate_strict_2d_gw_coulomb_choices(strict_2d_complete_wc,
                                           opts.use_fullcoul_eps == LIBRPA_SWITCH_ON,
                                           opts.use_fullcoul_wc == LIBRPA_SWITCH_ON);
 
-    std::map<double, std::map<Vector3_Order<double>, librpa_int::matrix_m<std::complex<double>>>>
-        Wc_freq_q;
     const auto &wc_desc_abf = use_shrink_abfs ? pds->desc_abf_shrink : pds->desc_abf;
     const auto &coul_eps = opts.use_fullcoul_eps ? pds->vq : pds->vq_cut;
     auto &coul_wc = opts.use_fullcoul_wc ? pds->vq : pds->vq_cut;
-    if (opts.use_scalapack_gw_wc == LIBRPA_SWITCH_ON)
-    {
-        bool replace_w_head = opts.replace_w_head == LIBRPA_SWITCH_ON;
-        Wc_freq_q = compute_Wc_freq_q_blacs(
-            chi0, coul_eps, coul_wc, opts.sqrt_coulomb_threshold, replace_w_head,
-            opts.option_dielect_func, epsmac_LF_imagfreq, pds->p_headwing.get(), pds->blacs_h,
-            wc_desc_abf, debug, opts.output_dir, opts.use_cholesky_gw_wc,
-            opts.use_gpu_replace_scalapack, opts.use_elpa_sqrt_coulomb);
-    }
-    else
-    {
-        Wc_freq_q = compute_Wc_freq_q(chi0, coul_eps, coul_wc, opts.sqrt_coulomb_threshold,
-                                      epsmac_LF_imagfreq, debug, opts.output_dir, opts.option_dielect_func);
-    }
+    std::map<double, std::map<Vector3_Order<int>, Matd>> Wc_gamma_freq_R;
+    auto Wc = compute_Wc_freq_q(
+        chi0, coul_eps, coul_wc, opts.sqrt_coulomb_threshold,
+        opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
+        epsmac_LF_imagfreq, pds->p_headwing.get(), pds->blacs_h, wc_desc_abf,
+        debug, opts.output_dir, opts.use_gpu, opts.eigensolver_method,
+        opts.linear_algorithm);
+    auto &Wc_freq_q = Wc.complex_q;
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
         Wc_freq_q_atom_pair;
@@ -907,33 +948,45 @@ void librpa_int::api::build_gw_sigma_for_task(
         // its full-grid fallback does not restore these missing star members.
         // Expand while W remains in the compressed basis, using the existing
         // dense-path rotations; otherwise CT fills the missing q blocks by zero.
-        if (pds->pbc.klist.size() == static_cast<std::size_t>(pds->pbc.get_n_cells_bvk()) &&
+        const bool restore_full_grid =
+            pds->pbc.klist.size() == static_cast<std::size_t>(pds->pbc.get_n_cells_bvk()) &&
             chi0.qpoint_view().restore_mode == SymmetryQPointRestoreMode::FULL_CRYSTAL &&
-            chi0.active_qpoints().size() < pds->pbc.klist.size())
-        {
-            profiler.start("g0w0_restore_compressed_full_q",
-                           "Restore compressed Wc to full q grid");
-            lib_printf("Restoring compressed Wc from %zu representatives to %zu full q points\n",
-                       chi0.active_qpoints().size(), pds->pbc.klist.size());
-            for (auto &freq_q : Wc_freq_q)
-                freq_q.second = restore_symmetry_dense_wq_map(
-                    freq_q.second, pds->pbc, chi0.qpoint_view(), pds->symmetry_context,
-                    pds->basis_aux_shrink, wc_desc_abf);
-            profiler.stop("g0w0_restore_compressed_full_q");
-        }
+            chi0.active_qpoints().size() < pds->pbc.klist.size();
+        if (restore_full_grid)
+            printf_comm_root(pds->comm_h,
+                             "Restoring compressed Wc from %zu representatives to %zu full q points\n",
+                             chi0.active_qpoints().size(), pds->pbc.klist.size());
         profiler.start("collect_Wc_blacs_to_atom_pairs",
                        "Collect compressed Wc from BLACS to atom pairs");
-        Wc_freq_q_atom_pair =
-            collect_w_blacs_to_atom_pairs(Wc_freq_q, pds->basis_aux_shrink,
-                                          pds->desc_abf_shrink, pds->comm_h);
+        Wc_freq_q_atom_pair = collect_w_blacs_to_atom_pairs(
+            Wc, pds->basis_aux_shrink, wc_desc_abf, pds->comm_h, pds->pbc,
+            pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr);
         profiler.stop("collect_Wc_blacs_to_atom_pairs");
-
-        Wc_freq_q.clear();
     }
+    else if (Wc.complex_q.empty())
+    {
+        const Vector3_Order<int> origin{0, 0, 0};
+        for (auto &[frequency, tiles] : Wc.real_q)
+            Wc_gamma_freq_R[frequency].emplace(origin, std::move(tiles.begin()->second));
+        Wc.real_q.clear();
+    }
+    const bool have_real_Wc = !Wc_gamma_freq_R.empty();
     profiler.stop("g0w0_wc");
 
     if (global::should_output(LIBRPA_VERBOSE_DEBUG))
     { // debug, check Wc
+        if (have_real_Wc)
+        {
+            const auto iq = pds->pbc.get_k_index_full(chi0.active_qpoints().front());
+            for (const auto &[freq, R_Wc] : Wc_gamma_freq_R)
+            {
+                const auto ifreq = chi0.tfg.get_freq_index(freq);
+                const auto name = "Wcfq_ifreq_" + std::to_string(ifreq)
+                                  + "_iq_" + std::to_string(iq) + ".csc";
+                const auto fn = librpa_int::path_as_directory(opts.output_dir) + name;
+                write_matrix_elsi_csc_parallel(fn, R_Wc.begin()->second, wc_desc_abf, 1e-15, true);
+            }
+        }
         for (const auto &[freq, q_Wc]: Wc_freq_q)
         {
             const int ifreq = chi0.tfg.get_freq_index(freq);
@@ -957,11 +1010,13 @@ void librpa_int::api::build_gw_sigma_for_task(
         use_shrink_abfs ? &pds->sinvS : nullptr,
         use_shrink_abfs ? &pds->basis_aux_shrink : nullptr,
         use_shrink_abfs ? &pds->basis_aux : nullptr,
-        use_shrink_abfs ? &pds->blacs_h : nullptr,
+        &pds->blacs_h,
         use_shrink_abfs
             ? &(pds->eigvecs_kpara_2d_ready() ? pds->desc_wfc_kb
                                               : pds->desc_wfc_kb_full)
-            : nullptr);
+            : nullptr,
+        have_real_Wc ? &Wc_gamma_freq_R : nullptr,
+        opts.use_gpu == LIBRPA_SWITCH_ON);
     profiler.stop("g0w0_sigc_IJ");
     release_free_mem();
 
@@ -1001,7 +1056,7 @@ void librpa_get_g0w0_qpe_kgrid(LibrpaHandler *h, const LibrpaOptions *p_opts, co
     }
 
     profiler.start("g0w0_sigc_rotate_KS", "Correlation self-energy in K-S space");
-    pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h, opts.use_gpu_replace_scalapack);
+    pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h, opts.use_gpu);
     pds->is_band_calc_done = false;
     profiler.stop("g0w0_sigc_rotate_KS");
     if (opts.output_gw_sigc_ks_mat_kf == LIBRPA_SWITCH_ON)
@@ -1067,33 +1122,44 @@ void librpa_get_g0w0_qpe_kgrid(LibrpaHandler *h, const LibrpaOptions *p_opts, co
                 sigc_re[start_k+i] = std::numeric_limits<double>::quiet_NaN();
                 sigc_im[start_k+i] = std::numeric_limits<double>::quiet_NaN();
                 eqp[start_k+i] = std::numeric_limits<double>::quiet_NaN();
-                const auto pade = make_gw_anacon_pade(
-                    opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                    imagfreqs, sigc_state, anacon_grid);
-                int flag_qpe_solver = solve_qpe_with_option(
-                    option_qpe_solver, pade, eks_state, efermi + hedin_shifts[start_k+i],
-                    vxc_state, exx_state, e_qp, sigc, diff_init, thres_qpe,
-                    n_iter_max, damp_fac, use_adaptive_damp,
-                    use_legacy_nonadaptive_update);
-                if (flag_qpe_solver != 0)
+                if (!std::isfinite(hedin_shifts[start_k + i]))
                 {
-                    ofs_myid << "Warning! QPE solver failed for spin " << isp + 1
-                                     << " kpoint " << ik + 1 << " state " << i_state + 1
-                                     << std::endl;
-                    dump_analycont_source_data(ofs_myid, pade,
-                                               "librpa_get_g0w0_sigc_kgrid", isp, ik, i_state);
-                    if (override_qpe_solver_nan)
+                    continue;
+                }
+                try
+                {
+                    const auto pade =
+                        make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
+                                       imagfreqs, sigc_state, anacon_grid);
+                    int flag_qpe_solver = solve_qpe_with_option(
+                        option_qpe_solver, *pade, eks_state, efermi + hedin_shifts[start_k + i],
+                        vxc_state, exx_state, e_qp, sigc, diff_init, thres_qpe, n_iter_max, damp_fac,
+                        use_adaptive_damp, use_legacy_nonadaptive_update);
+                    if (flag_qpe_solver != 0)
                     {
-                        ofs_myid << "Using final unconverged QPE result because "
-                                    "override_qpe_solver_nan is on"
-                                 << std::endl;
+                        ofs_myid << "Warning! QPE solver failed for spin " << isp + 1
+                                         << " kpoint " << ik + 1 << " state " << i_state + 1
+                                         << std::endl;
+                        dump_analycont_source_data(ofs_myid, *pade, "librpa_get_g0w0_sigc_kgrid", isp,
+                                                   ik, i_state);
+                        if (override_qpe_solver_nan)
+                        {
+                            ofs_myid << "Using final unconverged QPE result because "
+                                        "override_qpe_solver_nan is on"
+                                     << std::endl;
+                        }
+                    }
+                    if (flag_qpe_solver == 0 || override_qpe_solver_nan)
+                    {
+                        sigc_re[start_k+i] = sigc.real();
+                        sigc_im[start_k+i] = sigc.imag();
+                        eqp[start_k+i] = e_qp;
                     }
                 }
-                if (flag_qpe_solver == 0 || override_qpe_solver_nan)
+                catch (const librpa_int::AnalyContError &error)
                 {
-                    sigc_re[start_k+i] = sigc.real();
-                    sigc_im[start_k+i] = sigc.imag();
-                    eqp[start_k+i] = e_qp;
+                    librpa_int::report_analycont_failure("librpa_get_g0w0_qpe_kgrid", isp, ik, i_state,
+                                                         imagfreqs, sigc_state, error);
                 }
             }
         }
@@ -1148,7 +1214,7 @@ void librpa_get_g0w0_spectral_function_kgrid(
 
     profiler.start("g0w0_sigc_rotate_KS", "Correlation self-energy in K-S space");
     pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h,
-                                                  opts.use_gpu_replace_scalapack);
+                                                  opts.use_gpu);
     pds->is_band_calc_done = false;
     profiler.stop("g0w0_sigc_rotate_KS");
     if (opts.output_gw_sigc_ks_mat_kf == LIBRPA_SWITCH_ON)
@@ -1167,11 +1233,10 @@ void librpa_get_g0w0_spectral_function_kgrid(
 
     profiler.start("g0w0_spectral_function", "Compute spectral function");
     evaluate_spectral_function_diagonal(
-        pds->mf, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-        sigc_diag, iks_collect, freq_nodes, imagfreqs, anacon_grid,
-        n_spins, n_kpts_this, iks_this, i_state_low, n_states_calc, n_omegas,
-        omegas, vxc, vexx, opts.sf_sigc_omega_shift, opts.sf_gf_omega_shift,
-        spectral_function, sigc);
+        opts, pds->mf, opts.n_params_anacon, gw_anacon_resample_n_params(opts), sigc_diag,
+        iks_collect, freq_nodes, imagfreqs, anacon_grid, n_spins, n_kpts_this, iks_this,
+        i_state_low, n_states_calc, n_omegas, omegas, vxc, vexx, opts.sf_sigc_omega_shift,
+        opts.sf_gf_omega_shift, spectral_function, sigc);
     profiler.stop("g0w0_spectral_function");
 
     profiler.stop("api_get_g0w0_spectral_function_kgrid");
@@ -1284,33 +1349,44 @@ void librpa_get_g0w0_qpe_band_k(LibrpaHandler *h, const LibrpaOptions *p_opts, c
                 sigc_band_re[start_k+i] = std::numeric_limits<double>::quiet_NaN();
                 sigc_band_im[start_k+i] = std::numeric_limits<double>::quiet_NaN();
                 eqp_band[start_k+i] = std::numeric_limits<double>::quiet_NaN();
-                const auto pade = make_gw_anacon_pade(
-                    opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                    imagfreqs, sigc_state, anacon_grid);
-                int flag_qpe_solver = solve_qpe_with_option(
-                    option_qpe_solver, pade, eks_state, efermi + hedin_shifts[start_k+i],
-                    vxc_state, exx_state, e_qp, sigc, diff_init, thres_qpe,
-                    n_iter_max, damp_fac, use_adaptive_damp,
-                    use_legacy_nonadaptive_update);
-                if (flag_qpe_solver != 0)
+                if (!std::isfinite(hedin_shifts[start_k + i]))
                 {
-                    ofs_myid << "Warning! QPE solver failed for spin " << isp + 1
-                                     << " kpoint " << ik + 1 << " state " << i_state + 1
-                                     << std::endl;
-                    dump_analycont_source_data(ofs_myid, pade,
-                                               "librpa_get_g0w0_sigc_band_k", isp, ik, i_state);
-                    if (override_qpe_solver_nan)
+                    continue;
+                }
+                try
+                {
+                    const auto pade =
+                        make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
+                                       imagfreqs, sigc_state, anacon_grid);
+                    int flag_qpe_solver = solve_qpe_with_option(
+                        option_qpe_solver, *pade, eks_state, efermi + hedin_shifts[start_k + i],
+                        vxc_state, exx_state, e_qp, sigc, diff_init, thres_qpe, n_iter_max, damp_fac,
+                        use_adaptive_damp, use_legacy_nonadaptive_update);
+                    if (flag_qpe_solver != 0)
                     {
-                        ofs_myid
-                            << "Using final unconverged QPE result because override_qpe_solver_nan is on"
-                            << std::endl;
+                        ofs_myid << "Warning! QPE solver failed for spin " << isp + 1
+                                         << " kpoint " << ik + 1 << " state " << i_state + 1
+                                         << std::endl;
+                        dump_analycont_source_data(ofs_myid, *pade, "librpa_get_g0w0_sigc_band_k", isp,
+                                                   ik, i_state);
+                        if (override_qpe_solver_nan)
+                        {
+                            ofs_myid
+                                << "Using final unconverged QPE result because override_qpe_solver_nan is on"
+                                << std::endl;
+                        }
+                    }
+                    if (flag_qpe_solver == 0 || override_qpe_solver_nan)
+                    {
+                        sigc_band_re[start_k+i] = sigc.real();
+                        sigc_band_im[start_k+i] = sigc.imag();
+                        eqp_band[start_k+i] = e_qp;
                     }
                 }
-                if (flag_qpe_solver == 0 || override_qpe_solver_nan)
+                catch (const librpa_int::AnalyContError &error)
                 {
-                    sigc_band_re[start_k+i] = sigc.real();
-                    sigc_band_im[start_k+i] = sigc.imag();
-                    eqp_band[start_k+i] = e_qp;
+                    librpa_int::report_analycont_failure("librpa_get_g0w0_qpe_band_k", isp, ik, i_state,
+                                                         imagfreqs, sigc_state, error);
                 }
             }
         }
@@ -1394,10 +1470,9 @@ void librpa_get_g0w0_spectral_function_band_k(
 
     profiler.start("g0w0_spectral_function", "Compute spectral function");
     evaluate_spectral_function_diagonal(
-        pds->mf_band, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-        sigc_diag, iks_collect, freq_nodes, imagfreqs, anacon_grid,
-        n_spins, n_kpts_band_this, iks_band_this, i_state_low, n_states_calc,
-        n_omegas, omegas, vxc_band, vexx_band, opts.sf_sigc_omega_shift,
+        opts, pds->mf_band, opts.n_params_anacon, gw_anacon_resample_n_params(opts), sigc_diag,
+        iks_collect, freq_nodes, imagfreqs, anacon_grid, n_spins, n_kpts_band_this, iks_band_this,
+        i_state_low, n_states_calc, n_omegas, omegas, vxc_band, vexx_band, opts.sf_sigc_omega_shift,
         opts.sf_gf_omega_shift, spectral_function_band, sigc_band);
     profiler.stop("g0w0_spectral_function");
 

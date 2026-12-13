@@ -1,0 +1,7 @@
+# Driver parameters
+task = rpa
+input_dir = ../dataset
+# API runtime
+nfreq = 16
+chi0_method = conventional
+parallel_routing = atompair

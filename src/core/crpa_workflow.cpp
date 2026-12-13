@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <type_traits>
 
 #include "../io/global_io.h"
 #include "../math/utils_matrix_m_mpi.h"
 #include "../utils/error.h"
+#include "../utils/dev_options.h"
 #include "../utils/profiler.h"
 #include "epsilon.h"
 #include "pair_density_vertex.h"
@@ -142,22 +144,14 @@ ComplexMatrix retained_coulomb(const CrpaContext &context, const Vector3_Order<d
     return total;
 }
 
-atpair_k_cplx_mat_t copy_coulomb(const atpair_k_cplx_mat_t &input)
-{
-    atpair_k_cplx_mat_t result;
-    for (const auto &[i, js] : input)
-        for (const auto &[j, qs] : js)
-            for (const auto &[q, block] : qs)
-                result[i][j][q] = std::make_shared<ComplexMatrix>(*block);
-    return result;
-}
-
 }  // namespace
 
-ComplexMatrix contract_crpa_blacs(const ComplexMatrix &left_vertex,
-                                  const ComplexMatrix &right_vertex, const Matz &kernel,
-                                  const ArrayDesc &descriptor, int n_left, int n_right,
-                                  const MpiCommHandler &comm)
+template <typename T>
+static ComplexMatrix contract_crpa_blacs_impl(const ComplexMatrix &left_vertex,
+                                             const ComplexMatrix &right_vertex,
+                                             const matrix_m<T> &kernel,
+                                             const ArrayDesc &descriptor, int n_left,
+                                             int n_right, const MpiCommHandler &comm)
 {
     require_collectively(
         descriptor.initialized() && n_left > 0 && n_right > 0 &&
@@ -169,28 +163,63 @@ ComplexMatrix contract_crpa_blacs(const ComplexMatrix &left_vertex,
     bool valid = finite(left_vertex) && finite(right_vertex);
     for (int row = 0; row != kernel.nr(); ++row)
         for (int col = 0; col != kernel.nc(); ++col)
-            valid = valid && std::isfinite(kernel(row, col).real()) &&
-                    std::isfinite(kernel(row, col).imag());
+            valid = valid && std::isfinite(get_real(kernel(row, col))) &&
+                    std::isfinite(get_imag(kernel(row, col)));
     require_collectively(valid, comm, "cRPA: non-finite distributed contraction input");
     if (kernel.nr() && kernel.nc())
     {
-        ComplexMatrix left(left_vertex.nr, kernel.nr());
         ComplexMatrix right(right_vertex.nr, kernel.nc());
-        ComplexMatrix block(kernel.nr(), kernel.nc());
-        for (int row = 0; row != kernel.nr(); ++row)
-        {
-            for (int pair = 0; pair != left.nr; ++pair)
-                left(pair, row) = left_vertex(pair, descriptor.indx_l2g_r(row));
-            for (int col = 0; col != kernel.nc(); ++col) block(row, col) = kernel(row, col);
-        }
         for (int col = 0; col != kernel.nc(); ++col)
             for (int pair = 0; pair != right.nr; ++pair)
                 right(pair, col) = right_vertex(pair, descriptor.indx_l2g_c(col));
-        local = contract_rectangular_ordered_pair_vertex(left, block, right, n_left, n_right);
+        if constexpr (std::is_same_v<T, double>)
+        {
+            // Use the same conjugate-ba left vertex as the complex contraction.
+            // Re and Im of the vertex multiply the real kernel independently.
+            Matd left_real(left_vertex.nr, kernel.nr(), kernel.major());
+            Matd left_imag(left_vertex.nr, kernel.nr(), kernel.major());
+            for (int row = 0; row != kernel.nr(); ++row)
+            {
+                const int global_row = descriptor.indx_l2g_r(row);
+                for (int a = 0; a != n_left; ++a)
+                    for (int b = 0; b != n_left; ++b)
+                    {
+                        const auto value = left_vertex(b * n_left + a, global_row);
+                        left_real(a * n_left + b, row) = value.real();
+                        left_imag(a * n_left + b, row) = -value.imag();
+                    }
+            }
+            auto product_real = left_real * kernel;
+            auto product_imag = left_imag * kernel;
+            ComplexMatrix product(left_vertex.nr, kernel.nc());
+            for (int row = 0; row != product.nr; ++row)
+                for (int col = 0; col != product.nc; ++col)
+                    product(row, col) = {product_real(row, col), product_imag(row, col)};
+            local = product * transpose(right, false);
+        }
+        else
+        {
+            ComplexMatrix left(left_vertex.nr, kernel.nr());
+            ComplexMatrix block(kernel.nr(), kernel.nc());
+            for (int row = 0; row != kernel.nr(); ++row)
+            {
+                for (int pair = 0; pair != left.nr; ++pair)
+                    left(pair, row) = left_vertex(pair, descriptor.indx_l2g_r(row));
+                for (int col = 0; col != kernel.nc(); ++col) block(row, col) = kernel(row, col);
+            }
+            local = contract_rectangular_ordered_pair_vertex(left, block, right, n_left, n_right);
+        }
     }
     ComplexMatrix result(local.nr, local.nc);
     comm.allreduce(local.c, result.c, result.size, MPI_SUM);
     return result;
+}
+
+ComplexMatrix contract_crpa_blacs(const ComplexMatrix &left, const ComplexMatrix &right,
+                                  const Matz &kernel, const ArrayDesc &descriptor,
+                                  int n_left, int n_right, const MpiCommHandler &comm)
+{
+    return contract_crpa_blacs_impl(left, right, kernel, descriptor, n_left, n_right, comm);
 }
 
 CrpaPreparedModel prepare_crpa_model(const AtomicBasis &basis, const BasisConvention &convention,
@@ -276,6 +305,35 @@ CrpaLocalProjection prepare_crpa_local_projection(CrpaContext &context,
     {
         CrpaTimer vertex_timer("crpa_vertices",
                                "Build and transform physical-spin pair-density vertices");
+        const BlacsCtxtHandler *mixed_cpu_grid = nullptr;
+#ifdef LIBRPA_USE_DDLA
+        // Borrow the operation's existing CPU resource when possible. GPU-only
+        // contexts need at most one host resource for all physical spins/sites.
+        std::unique_ptr<BlacsCtxtHandler> vertex_cpu_grid;
+        if (global::dev_opts.use_mixed_type_ddla)
+        {
+            bool cpu_resource_ready = true;
+            try
+            {
+                if (context.blacs.ddla_cpu_handle != nullptr)
+                    mixed_cpu_grid = &context.blacs;
+                else
+                {
+                    vertex_cpu_grid = std::make_unique<BlacsCtxtHandler>(MPI_COMM_SELF);
+                    vertex_cpu_grid->init();
+                    vertex_cpu_grid->set_grid(1, 1);
+                    vertex_cpu_grid->init_ddla_handle(ddla::DdlaBackend::CPU);
+                    mixed_cpu_grid = vertex_cpu_grid.get();
+                }
+            }
+            catch (...)
+            {
+                cpu_resource_ready = false;
+            }
+            require_collectively(cpu_resource_ready, comm,
+                                 "cRPA: pair-vertex CPU resource initialization failed");
+        }
+#endif
         for (auto *frame : frames)
         {
             require_collectively(frame->get_sites().size() == result.sites.size(), comm,
@@ -286,7 +344,8 @@ CrpaLocalProjection prepare_crpa_local_projection(CrpaContext &context,
                         frame->get_sites()[site].atom_index == result.sites[site].atom_index,
                     comm, "cRPA: spin frames refer to different sites or orbital counts");
             PairDensityVertex parent(*frame, context.coefficients, chi.atbasis_wfc,
-                                     context.parent_auxiliary_basis, chi.pbc, qs, comm);
+                                     context.parent_auxiliary_basis, chi.pbc, qs, comm,
+                                     mixed_cpu_grid);
             vertices.emplace_back();
             for (const auto &site : parent.sites())
             {
@@ -356,11 +415,16 @@ CrpaLocalProjection prepare_crpa_local_projection(CrpaContext &context,
 Chi0QMap build_crpa_total_response(CrpaContext &context)
 {
     auto &chi = context.chi0;
+    // Pd needs time nodes. Reject here, before P0 is built.
+    require_collectively(chi.tfg.has_time_grids(), chi.comm_h,
+                         "cRPA requires a grid with time nodes, such as tfgrids_type = minimax");
     CrpaChi0State response_state(chi);
     global::lib_printf_root("cRPA: building P0 on original KS poles\n");
     chi.clear_band_selection();
-    chi.build(LIBRPA_ROUTING_LIBRI, context.coefficients, context.local_atom_pairs,
-              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs);
+    chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_SPACE_TIME, context.coefficients,
+              context.local_atom_pairs,
+              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs,
+              context.use_gpu);
     return chi.take_chi0_q();
 }
 
@@ -372,8 +436,10 @@ Chi0QMap build_crpa_excluded_response(CrpaContext &context, const Chi0::BandSele
                          "cRPA requires an explicit band-selection table");
     global::lib_printf_root("cRPA: building Pd with selected occupied and empty branches\n");
     chi.set_band_selection(selection);
-    chi.build(LIBRPA_ROUTING_LIBRI, context.coefficients, context.local_atom_pairs,
-              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs);
+    chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_SPACE_TIME, context.coefficients,
+              context.local_atom_pairs,
+              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs,
+              context.use_gpu);
     return chi.take_chi0_q();
 }
 
@@ -402,15 +468,16 @@ CrpaScreenedResponse screen_crpa_response(CrpaContext &context, Chi0QMap respons
     // The native Wc implementation owns the inverse dielectric calculation.
     // Raw v is supplied only once to its spectral filter. The local bare term
     // uses the identical threshold and never restores discarded directions.
-    auto coulomb_wc = copy_coulomb(context.coulomb);
-    std::vector<std::complex<double>> epsmac;
+    std::vector<double> epsmac;
     if (optical)
         for (double value : optical->get_head_vec()) epsmac.emplace_back(value);
-    auto wc = compute_Wc_freq_q_blacs(chi, context.coulomb, coulomb_wc,
+    auto wc = compute_Wc_freq_q(chi, context.coulomb, context.coulomb,
                                       context.sqrt_coulomb_threshold, optical != nullptr,
-                                      optical ? 3 : 0, epsmac, optical, context.blacs, desc, false);
+                                      optical ? 3 : 0, epsmac, optical, context.blacs, desc, false,
+                                      ".", context.use_gpu,
+                                      context.eigensolver_method, context.linear_algorithm);
     if (chi.qpoint_view().restore_mode == SymmetryQPointRestoreMode::FULL_CRYSTAL)
-        for (auto &[frequency, kernels] : wc)
+        for (auto &[frequency, kernels] : wc.complex_q)
         {
             const auto restored = restore_symmetry_dense_wq_map(kernels, chi.pbc, chi.qpoint_view(),
                                                                 chi.symmetry_context, basis, desc);
@@ -456,10 +523,16 @@ std::vector<std::vector<ComplexMatrix>> contract_crpa_interaction(
         {
             ComplexMatrix value(tensor.bare);
             for (const auto &q : chi.pbc.klist)
-                value += q_weight * contract_crpa_blacs(
-                                        vertices[tensor.spin_left][tensor.site_index].at(q),
-                                        vertices[tensor.spin_right][tensor.site_index].at(q),
-                                        screened_response.at(frequency).at(q), desc, n, n, comm);
+            {
+                const auto &left = vertices[tensor.spin_left][tensor.site_index].at(q);
+                const auto &right = vertices[tensor.spin_right][tensor.site_index].at(q);
+                if (screened_response.real_q.empty())
+                    value += q_weight * contract_crpa_blacs_impl(
+                        left, right, screened_response.complex_q.at(frequency).at(q), desc, n, n, comm);
+                else
+                    value += q_weight * contract_crpa_blacs_impl(
+                        left, right, screened_response.real_q.at(frequency).begin()->second, desc, n, n, comm);
+            }
             require_collectively(finite(value), comm, "cRPA: non-finite screened interaction");
             values.back().push_back(std::move(value));
         }

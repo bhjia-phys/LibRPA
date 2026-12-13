@@ -71,6 +71,14 @@ module librpa_f03
    !> @brief Automatic selection value. LibRPA will choose appropriate setting.
    integer, parameter :: LIBRPA_AUTO = -51
 
+   !> @name Analytic continuation methods
+   !> @brief Pade is the default.
+   !> @{
+   integer, parameter, public :: LIBRPA_ANACON_PADE = 0
+   integer, parameter, public :: LIBRPA_ANACON_AAA = 1
+   integer, parameter, public :: LIBRPA_ANACON_RIDGE = 2
+   !> @}
+
    !> @name Parallel routing strategies
    !> @brief Specifies how computation is distributed across MPI processes.
    !> @{
@@ -79,6 +87,7 @@ module librpa_f03
    integer, parameter, public :: LIBRPA_ROUTING_RTAU = 0              !< Real-space tau decomposition
    integer, parameter, public :: LIBRPA_ROUTING_ATOMPAIR = 1          !< Atom-pair parallelization
    integer, parameter, public :: LIBRPA_ROUTING_LIBRI = 2             !< Use LibRI for RI basis
+   integer, parameter, public :: LIBRPA_ROUTING_LIBGDLA = 3           !< Use LibGDLA contractions
    !> @}
 
    !> @name Time-frequency grid types
@@ -91,6 +100,15 @@ module librpa_f03
    integer, parameter, public :: LIBRPA_TFGRID_MINIMAX = 3              !< Minimax grid
    integer, parameter, public :: LIBRPA_TFGRID_EVENSPACED = 4           !< Evenly spaced
    integer, parameter, public :: LIBRPA_TFGRID_EVENSPACED_TF = 5        !< Evenly spaced in time-frequency
+   !> @}
+
+   !> @name Methods on the time-frequency grid
+   !> @brief Method to compute a quantity, for example chi0_method.
+   !> @{
+   integer, parameter, public :: LIBRPA_METHOD_UNSET = LIBRPA_UNSET     !< Unset
+   integer, parameter, public :: LIBRPA_METHOD_AUTO = LIBRPA_AUTO       !< Select from the grid type
+   integer, parameter, public :: LIBRPA_METHOD_SPACE_TIME = 0           !< Real space and imaginary time
+   integer, parameter, public :: LIBRPA_METHOD_CONVENTIONAL = 1         !< Reciprocal space and imaginary frequency
    !> @}
 
    !> @name Angular basis ordering conventions
@@ -137,7 +155,7 @@ module librpa_f03
       integer :: parallel_routing
       !> Real-space Coulomb matrix screening threshold.
       real(dp) :: vq_threshold
-      !> Experimental: use k-point-parallel distribution of SCF eigenvectors.
+      !> Experimental: distribute SCF eigenvectors and W over the SCF k-point groups.
       logical :: use_kpara_scf_eigvec
       !> Time-frequency integration grid type; use LIBRPA_TFGRID_* constants.
       integer :: tfgrids_type
@@ -183,20 +201,28 @@ module librpa_f03
       integer :: n_bands_exclude_sigc
       !> BvK remapping option for band interpolation: 0 single nearest image, 1 Wigner-Seitz.
       integer :: option_bvk_remap
+      !> Method to compute chi0; use LIBRPA_METHOD_* constants.
+      integer :: chi0_method
       !> Real-space Green's function screening threshold for response function.
       real(dp) :: gf_threshold
       !> Number of first-index atoms per LibRI chi0 collection chunk.
       integer :: libri_chi0_collect_s0_chunk
       !> Maximum estimated local chi0 tensor bytes per LibRI collection chunk.
-      !> Use ScaLAPACK to calculate \f$E_\text{c}^{\text{RPA}}\f$.
-      logical :: use_scalapack_ecrpa
       !> Experimental: use a compressed auxiliary basis.
       logical :: use_shrink_abfs
       !> Experimental: build response matrices in the compressed auxiliary basis.
       logical :: use_shrink_chi
-      !> Number of parameters for analytic continuation.
+      !> Analytic continuation method: LIBRPA_ANACON_*; default Pade.
+      integer :: anacon_method
+      !> Relative AAA source residual tolerance, default 1e-13.
+      real(dp) :: anacon_aaa_tolerance
+      !> Ridge coefficient penalty, default 1e-12.
+      real(dp) :: anacon_ridge_lambda
+      !> Relative ridge penalty for denominator coefficients, default 10.
+      real(dp) :: anacon_ridge_den_weight
+      !> Pade selected-node count, AAA support cap, or ridge coefficient count.
       integer :: n_params_anacon
-      !> Parameters for the source-grid Pade used to resample GW analytic continuation.
+      !> Parameters for the source-grid fit used to resample GW analytic continuation.
       integer :: n_params_anacon_resample
       !> Optional GW analytic-continuation frequency grid type; unset uses original grid.
       integer :: anacon_tfgrids_type
@@ -226,14 +252,12 @@ module librpa_f03
       real(dp) :: sf_gf_omega_shift
       !> Broadening/shift used for correlation self-energy in spectral-function output, in Hartree.
       real(dp) :: sf_sigc_omega_shift
-      !> Use ScaLAPACK for computing \f$W^c\f$ from \f$\chi^0\f$.
-      logical :: use_scalapack_gw_wc
-      !> Experimental: use Cholesky factorization for computing \f$W^c\f$ from \f$\chi^0\f$.
-      logical :: use_cholesky_gw_wc
-      !> Experimental: use GPU to replace scalapack for calculation
-      logical :: use_gpu_replace_scalapack
-      !> Experimental: use elpa for sqrt coulomb matrix
-      logical :: use_elpa_sqrt_coulomb
+      !> Experimental: GPU screened-Coulomb, EXX, self-energy and mean-field operations.
+      logical :: use_gpu
+      !> Distributed screened-Coulomb matrix operations: scalapack or ddla.
+      character(len=LIBRPA_MAX_STRLEN) :: linear_algorithm
+      !> Distributed Coulomb eigensolver: scalapack, ddla or elpa.
+      character(len=LIBRPA_MAX_STRLEN) :: eigensolver_method
       !> Experimental: replace dielectric matrix head by the macroscopic dielectric function.
       logical :: replace_w_head
       !> Experimental: dielectric-function handling on the imaginary axis.
@@ -293,6 +317,10 @@ module librpa_f03
       integer :: ifreq_output_wc_start
       !> Half-open \f$W^c\f$ frequency output end index; negative means all remaining frequencies.
       integer :: ifreq_output_wc_end
+      !> Export bare \f$\chi^0(R,i\omega_{\min})\f$ in the original auxiliary basis, before screening.
+      logical :: output_chi0_rf
+      !> Export bare static \f$\chi^0(R,i\omega=0)\f$ from a separate imaginary-time response build.
+      logical :: output_chi0_static
 
       contains
          procedure :: init => librpa_init_options
@@ -1140,8 +1168,10 @@ contains
       real(dp), contiguous, dimension(:), intent(in) :: omegas
       real(dp), dimension(i_state_high - i_state_low + 1, n_kpts_band_this, n_spins), intent(in) :: vxc_band
       real(dp), dimension(i_state_high - i_state_low + 1, n_kpts_band_this, n_spins), intent(in) :: vexx_band
-      real(dp), dimension(size(omegas), i_state_high - i_state_low + 1, n_kpts_band_this, n_spins), intent(inout) :: spectral_function_band
-      complex(dp), dimension(size(omegas), i_state_high - i_state_low + 1, n_kpts_band_this, n_spins), intent(inout), optional :: sigc_band
+      real(dp), dimension(size(omegas), i_state_high - i_state_low + 1, n_kpts_band_this, n_spins), &
+            intent(inout) :: spectral_function_band
+      complex(dp), dimension(size(omegas), i_state_high - i_state_low + 1, n_kpts_band_this, n_spins), &
+            intent(inout), optional :: sigc_band
       call error_on_call("librpa_get_g0w0_spectral_function_band_k")
    end subroutine librpa_get_g0w0_spectral_function_band_k
 

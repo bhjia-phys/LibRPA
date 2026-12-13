@@ -31,20 +31,17 @@
 #include "meanfield_mpi.h"
 #include "geometry.h"
 #include "librpa_enums.h"
-#include "../gpu/la_connector.h"
+#include "../math/la_connector.h"
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-#include <ddla/ddla_connector.h>
-using namespace ddla;
+#include <ddla/ddla.h>
 #endif
 // #include "params.h"
 #include "pbc.h"
 #include "utils_atomic_basis_blacs.h"
 #ifdef LIBRPA_USE_LIBRI
-#ifndef __GPU_RI
-#include <RI/parallel/Parallel_LRI_Equally_Weighted.h>
-#endif
+#include "../utils/libri_contraction_device.h"
 #include <RI/physics/Exx.h>
-#include <RI/physics/symmetry/Symmetry_Filter.h>
+#include "../utils/libri_output_filter.h"
 #include <RI/ri/Cell_Nearest.h>
 #else
 #include "../utils/libri_stub.h"
@@ -158,87 +155,6 @@ static bool exx_coulomb_uses_symmetry_irreducible_sector_layout(
     }
     return true;
 }
-
-#ifdef LIBRPA_USE_LIBRI
-template <typename TA, typename TC, typename Tdata>
-class OutputOnlyFilter_Atom_Symmetry : public RI::Filter_Atom<TA, std::pair<TA, TC>>
-{
-  public:
-    using TAC = std::pair<TA, TC>;
-
-    OutputOnlyFilter_Atom_Symmetry(
-        const TC& period,
-        const std::map<std::pair<TA, TA>, std::set<TC>>& irreducible_sector)
-        : symmetry(period, irreducible_sector)
-    {
-    }
-
-    bool filter_for32(const RI::Label::ab_ab& label,
-                      const TA& A1,
-                      const TAC& A2,
-                      const TAC& A3) const override
-    {
-        switch (label)
-        {
-            case RI::Label::ab_ab::a1b0_a2b1:
-            case RI::Label::ab_ab::a1b1_a2b0:
-            case RI::Label::ab_ab::a0b0_a2b1:
-            case RI::Label::ab_ab::a0b1_a2b0:
-            case RI::Label::ab_ab::a1b1_a2b2:
-            case RI::Label::ab_ab::a0b1_a2b2:
-            case RI::Label::ab_ab::a1b0_a2b2:
-            case RI::Label::ab_ab::a0b0_a2b2:
-                return !this->symmetry.in_irreducible_sector(A1, A3);
-            // The GPU loops pass the two output indices as A2 and A3 for
-            // these labels, unlike the corresponding CPU callback overloads.
-            case RI::Label::ab_ab::a0b0_a1b1:
-            case RI::Label::ab_ab::a0b1_a1b0:
-            case RI::Label::ab_ab::a0b0_a1b2:
-            case RI::Label::ab_ab::a0b1_a1b2:
-            case RI::Label::ab_ab::a0b2_a1b0:
-            case RI::Label::ab_ab::a0b2_a1b1:
-                return !this->symmetry.in_irreducible_sector(A2, A3);
-            default:
-                return false;
-        }
-    }
-
-    bool filter_for32(const RI::Label::ab_ab& label,
-                      const TAC& A1,
-                      const TA&,
-                      const TAC& A3) const override
-    {
-        switch (label)
-        {
-            case RI::Label::ab_ab::a0b0_a1b2:
-            case RI::Label::ab_ab::a0b1_a1b2:
-            case RI::Label::ab_ab::a0b2_a1b0:
-            case RI::Label::ab_ab::a0b2_a1b1:
-                return !this->symmetry.in_irreducible_sector(A3, A1);
-            default:
-                return false;
-        }
-    }
-
-    bool filter_for32(const RI::Label::ab_ab& label,
-                      const TAC& A1,
-                      const TAC&,
-                      const TAC& A3) const override
-    {
-        switch (label)
-        {
-            case RI::Label::ab_ab::a0b0_a1b1:
-            case RI::Label::ab_ab::a0b1_a1b0:
-                return !this->symmetry.in_irreducible_sector(A1, A3);
-            default:
-                return false;
-        }
-    }
-
-  private:
-    RI::Symmetry_Filter<TA, TC, Tdata> symmetry;
-};
-#endif
 
 static void write_exx_nao_k_matrix(const Matz &mat, const ArrayDesc &desc,
                                    const std::string &output_dir, const std::string &source,
@@ -599,66 +515,69 @@ static void build_dmat_libri_kblacs_para(
 void Exx::write_rspace_matrices_binary() const
 {
 #ifdef LIBRPA_USE_LIBRI
-    using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
-    const int n_atoms = as_int(atbasis_wfc.n_atoms);
+    using RI::Communicate_Tensors_Map_Judge::comm_map2;
+    std::set<int> all_atoms;
+    std::vector<int> atoms;
+    for (std::size_t I = 0; I != atbasis_wfc.n_atoms; ++I)
+    {
+        all_atoms.insert(as_int(I));
+        atoms.push_back(as_int(I));
+    }
+    std::set<std::pair<int, std::array<int, 3>>> local_JRs;
+    for (const auto &[J, R] :
+         dispatch_vector_prod(atoms, pbc.Rlist, comm_h.myid, comm_h.nprocs, true, false))
+        local_JRs.insert({J, {R.x, R.y, R.z}});
+
+    // One identifier for all files of this output; the header lets readers reject
+    // files left over from another run in the same directory.
+    RspaceFileInfo file_info;
+    file_info.kind = RspaceKind::ExxR;
+    file_info.nprocs = comm_h.nprocs;
+    file_info.myid = comm_h.myid;
+    file_info.run_id = make_rspace_run_id(comm_h.comm);
+
     for (int isp = 0; isp != mf.get_n_spins(); ++isp)
         for (int bra = 0; bra != mf.get_n_spinor(); ++bra)
             for (int ket = 0; ket != mf.get_n_spinor(); ++ket)
             {
-                auto write_channel = [&](const auto &blocks)
+                auto write_channel = [&](const auto &blocks, auto scalar)
                 {
-                    for (int I = 0; I != n_atoms; ++I)
-                    {
-                        std::map<int, std::map<std::pair<int, std::array<int, 3>>,
-                                               RI::Tensor<cplxdb>>> local;
-                        const auto channel = find_nested_int_map_3(blocks, isp, bra, ket);
-                        if (channel != nullptr && channel->count(I))
-                            for (const auto &[J, R_blocks] : channel->at(I))
+                    using T = decltype(scalar);
+                    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<T>>>
+                        local;
+                    const auto channel = find_nested_int_map_3(blocks, isp, bra, ket);
+                    if (channel != nullptr)
+                        for (const auto &[I, J_blocks] : *channel)
+                            for (const auto &[J, R_blocks] : J_blocks)
                                 for (const auto &[R, mat] : R_blocks)
-                                {
-                                    auto block = make_exx_ijk_complex_block(mat);
-                                    local[I][{as_int(J), {R.x, R.y, R.z}}] =
-                                        RI::Tensor<cplxdb>({as_size(block.nr()), as_size(block.nc())},
-                                                          block.sptr());
-                                }
-                        std::set<int> rows, columns;
-                        if (comm_h.is_root())
+                                    local[as_int(I)][{as_int(J), {R.x, R.y, R.z}}] = RI::Tensor<T>(
+                                        {as_size(mat.nr()), as_size(mat.nc())}, mat.sptr());
+
+                    // As for Sigma_c, each summed (I,J,R) block belongs to exactly one rank.
+                    const auto gathered = comm_map2(comm_h.comm, local, all_atoms, local_JRs);
+                    ap_p_map<std::map<Vector3_Order<int>, matrix_m<T>>> output_blocks;
+                    for (const auto &[I, JR_blocks] : gathered)
+                        for (const auto &[JR, tensor] : JR_blocks)
                         {
-                            rows.insert(I);
-                            for (int J = 0; J != n_atoms; ++J)
-                                columns.insert(J);
+                            const auto &R = JR.second;
+                            const matrix_m<T> block(as_int(atbasis_wfc.get_atom_nb(I)),
+                                                    as_int(atbasis_wfc.get_atom_nb(JR.first)),
+                                                    tensor.data, MAJOR::ROW);
+                            output_blocks[{I, JR.first}][{R[0], R[1], R[2]}] = block * (-1.0);
                         }
-                        // Sum distributed contributions before writing rank-independent files.
-                        const auto gathered = comm_map2_first(comm_h.comm, local, rows, columns);
-                        int write_ok = 1;
-                        for (const auto &[atom, JR_blocks] : gathered)
-                            for (const auto &[JR, tensor] : JR_blocks)
-                            {
-                                const auto &R = JR.second;
-                                std::ostringstream fn;
-                                fn << path_as_directory(output_dir) << "ExxR_ispin_" << isp
-                                   << "_spinor_" << bra << "_" << ket << "_I_" << atom
-                                   << "_J_" << JR.first << "_R_" << R[0] << "_" << R[1]
-                                   << "_" << R[2] << ".bin";
-                                const Matz block(as_int(atbasis_wfc.get_atom_nb(atom)),
-                                                 as_int(atbasis_wfc.get_atom_nb(JR.first)),
-                                                 tensor.data, MAJOR::ROW);
-                                const ap_p_map<std::map<Vector3_Order<int>, Matz>> output_blocks{
-                                    {{as_atom(atom), as_atom(JR.first)},
-                                     {{{R[0], R[1], R[2]}, block * (-1.0)}}}};
-                                if (!librpa_int::write_rspace_matrices_binary(
-                                        output_blocks, atbasis_wfc, pbc, fn.str()))
-                                    write_ok = 0;
-                            }
-                        MPI_Allreduce(MPI_IN_PLACE, &write_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
-                        if (!write_ok)
-                            throw LIBRPA_RUNTIME_ERROR("failed to write real-space EXX matrix output");
-                    }
+                    const auto fn = rspace_matrix_filename(output_dir, "ExxR", isp, bra, ket,
+                                                           comm_h.myid);
+                    int write_ok = librpa_int::write_rspace_matrices_binary<T>(
+                        output_blocks, atbasis_wfc, fn, file_info);
+                    MPI_Allreduce(MPI_IN_PLACE, &write_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
+                    if (!write_ok)
+                        throw LIBRPA_RUNTIME_ERROR(
+                            "failed to write real-space EXX matrix output: " + fn);
                 };
                 if (mf.get_n_spinor() > 1)
-                    write_channel(exx_IJR_cplx);
+                    write_channel(exx_IJR_cplx, cplxdb{});
                 else
-                    write_channel(exx_IJR);
+                    write_channel(exx_IJR, double{});
             }
 #endif
 }
@@ -666,13 +585,14 @@ void Exx::write_rspace_matrices_binary() const
 void Exx::build(const LibrpaParallelRouting routing,
                 const AtomicBasis &atbasis_abf, const Cs_LRI &Cs,
                 const atpair_R_mat_t &coul_mat,
-                const bool coul_mat_is_replicated)
+                const bool coul_mat_is_replicated,
+                [[maybe_unused]] bool use_gpu)
 {
     using std::endl;
     using global::profiler;
     using global::ofs_myid;
 
-    assert(routing == LIBRPA_ROUTING_LIBRI);
+    assert(uses_libri_layout(routing));
 
     if (this->is_rspace_built_)
     {
@@ -698,37 +618,26 @@ void Exx::build(const LibrpaParallelRouting routing,
     // Use either one
     RI::Exx<int, int, 3, double> exx_libri;
     RI::Exx<int, int, 3, cplxdb> exx_libri_cplx;
-#ifdef __GPU_RI
-    exx_libri.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-    exx_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
-    exx_libri.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-    exx_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-#endif
 
     std::map<int,std::array<double,3>> atoms_pos;
     for (int i = 0; i < n_atoms; i++)
         atoms_pos.insert(std::pair<int, std::array<double, 3>>{i, {0, 0, 0}});
     const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
 
+    bool libri_gpu;
     if (use_complex_exx_r)
     {
-#ifndef __GPU_RI
-        exx_libri_cplx.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw);
-#endif
+        libri_gpu = configure_libri_contraction_device(exx_libri_cplx.lri, atom_nw, use_gpu);
         exx_libri_cplx.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
                                     this->pbc.period_array);
     }
     else
     {
-#ifndef __GPU_RI
-        exx_libri.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw);
-#endif
+        libri_gpu = configure_libri_contraction_device(exx_libri.lri, atom_nw, use_gpu);
         exx_libri.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
                                this->pbc.period_array);
     }
+    printf_comm_root(comm_h, "LibRI EXX backend=%s\n", libri_gpu ? "GPU" : "CPU");
 
     const auto &symmetry_ctx = this->symmetry_context;
     const auto wfc_layouts = atbasis_wfc.build_species_basis_layouts(symmetry_ctx.atom_to_type);
@@ -763,20 +672,20 @@ void Exx::build(const LibrpaParallelRouting routing,
         && !symmetry_ctx.spin_operations.empty();
     if (use_symmetry_exx)
     {
-        global::lib_printf(
-            "Reducing EXX real-space contractions with irreducible sectors\n");
+        printf_comm_root(
+            comm_h, "Reducing EXX real-space contractions with irreducible sectors\n");
         exx_libri.set_symmetry(false, {});
         exx_libri_cplx.set_symmetry(false, {});
         if (use_complex_exx_r)
         {
             exx_libri_cplx.lri.filter_atom =
-                std::make_shared<OutputOnlyFilter_Atom_Symmetry<int, std::array<int, 3>, cplxdb>>(
+                std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
                     exx_libri_cplx.lri.period, libri_irreducible_sector);
         }
         else
         {
             exx_libri.lri.filter_atom =
-                std::make_shared<OutputOnlyFilter_Atom_Symmetry<int, std::array<int, 3>, double>>(
+                std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, double>>(
                     exx_libri.lri.period, libri_irreducible_sector);
         }
     }
@@ -837,7 +746,8 @@ void Exx::build(const LibrpaParallelRouting routing,
             coul_mat, symmetry_ctx, Rlist.size());
     if (use_input_exx_coulomb_restore)
     {
-        global::lib_printf(
+        printf_comm_root(
+            comm_h,
             "Restoring EXX auxiliary Coulomb blocks from the irreducible sector to the full real-space sector before LibRI contraction\n");
         for (const auto& I_JRV : coul_mat)
         {
@@ -1015,7 +925,7 @@ void Exx::build(const LibrpaParallelRouting routing,
     release_free_mem();
     global::profiler.stop("build_real_space_exx_2_2");
     global::profiler.stop("build_real_space_exx_2");
-    global::lib_printf("Task %4d: V setup for EXX\n", comm_h.myid);
+    printf_comm_coll(comm_h, "Task %4d: V setup for EXX\n", comm_h.myid);
     // cout << V_libri << endl;
 
     // initialize density matrix
@@ -1091,7 +1001,7 @@ void Exx::build(const LibrpaParallelRouting routing,
                 // exx_libri.set_Ds({}, libri_threshold_D);
                 global::profiler.stop("build_real_space_exx_libri_set_Ds");
                 global::profiler.stop("build_real_space_exx_3");
-                global::lib_printf("Task %4d: DM setup for EXX\n", comm_h.myid);
+                printf_comm_coll(comm_h, "Task %4d: DM setup for EXX\n", comm_h.myid);
 
                 global::profiler.start("build_real_space_exx_4", "Call libRI Hexx calculation");
                 if (use_complex_exx_r)
@@ -1101,8 +1011,8 @@ void Exx::build(const LibrpaParallelRouting routing,
                 global::profiler.stop("build_real_space_exx_4");
                 release_free_mem();
 
-                global::lib_printf(
-                    "Task %4d: cal_Hs elapsed time: %f\n", comm_h.myid,
+                printf_comm_coll(
+                    comm_h, "Task %4d: cal_Hs elapsed time: %f\n", comm_h.myid,
                     global::profiler.get_wall_time_last("build_real_space_exx_4"));
                 // print_keys(global::ofs_myid, exx_libri.Hs);
                 // ofs_myid << "exx_libri.Hs:\n" << exx_libri.Hs << endl;
@@ -1138,7 +1048,8 @@ void Exx::build(const LibrpaParallelRouting routing,
                                      << get_num_keys(Hs) << std::endl;
                     if (use_symmetry_exx)
                     {
-                        global::lib_printf(
+                        printf_comm_root(
+                            comm_h,
                             "Restoring the symmetry-filtered LibRI EXX blocks to the full AO real-space sector\n");
                     }
                     for (const auto &I_JR_exx : Hs)
@@ -1219,7 +1130,8 @@ void Exx::build(const LibrpaParallelRouting routing,
         }
         if (defer_spinor_exx_restore)
         {
-            global::lib_printf(
+            printf_comm_root(
+                comm_h,
                 "Restoring the four spinor EXX channels jointly from the irreducible sector\n");
             std::array<symmetry_rspace_block_map_t, 4> blocks_ir;
             for (std::size_t channel = 0; channel != 4; ++channel)
@@ -1433,20 +1345,21 @@ void Exx::build_KS_blacs(const std::map<int, std::map<int, std::map<int, Complex
         auto &rotation_blacs_h_nc = const_cast<BlacsCtxtHandler &>(rotation_blacs_h);
         if (rotation_blacs_h_nc.ddla_handle == nullptr)
             rotation_blacs_h_nc.init_ddla_handle();
-        desc_wfc_device.set_ddla_desc(rotation_blacs_h.ddla_handle);
-        desc_nao_nao_opt.set_ddla_desc(rotation_blacs_h.ddla_handle);
-        desc_nband_nao_opt.set_ddla_desc(rotation_blacs_h.ddla_handle);
-        desc_nband_nband_opt.set_ddla_desc(rotation_blacs_h.ddla_handle);
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(rotation_blacs_h.ddla_handle));
+        desc_wfc_device.set_ddla_handle(rotation_blacs_h.ddla_handle);
+        desc_nao_nao_opt.set_ddla_handle(rotation_blacs_h.ddla_handle);
+        desc_nband_nao_opt.set_ddla_handle(rotation_blacs_h.ddla_handle);
+        desc_nband_nband_opt.set_ddla_handle(rotation_blacs_h.ddla_handle);
 
         size_wfc = static_cast<size_t>(desc_wfc_device.m_loc()) * desc_wfc_device.n_loc();
         size_hexx_nao = static_cast<size_t>(desc_nao_nao_opt.m_loc()) * desc_nao_nao_opt.n_loc();
         size_temp = static_cast<size_t>(desc_nband_nao_opt.m_loc()) * desc_nband_nao_opt.n_loc();
         size_hexx_nband = static_cast<size_t>(desc_nband_nband_opt.m_loc()) * desc_nband_nband_opt.n_loc();
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_wfc_bra, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_wfc_ket, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_hexx_nao, std::max<size_t>(size_hexx_nao, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_temp, std::max<size_t>(size_temp, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceMallocAsync((void**)&d_hexx_nband, std::max<size_t>(size_hexx_nband, 1) * sizeof(std::complex<double>), rotation_blacs_h.ddla_handle->stream));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_wfc_bra, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_wfc_ket, std::max<size_t>(size_wfc, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_hexx_nao, std::max<size_t>(size_hexx_nao, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_temp, std::max<size_t>(size_temp, 1) * sizeof(std::complex<double>)));
+        ddla::DDLA_CHECK(ddla::ddlaMalloc(rotation_blacs_h.ddla_handle, (void**)&d_hexx_nband, std::max<size_t>(size_hexx_nband, 1) * sizeof(std::complex<double>)));
     }
 #endif
 
@@ -1570,8 +1483,8 @@ void Exx::build_KS_blacs(const std::map<int, std::map<int, std::map<int, Complex
         is_rspace_redist_for_KS_ = true;
         is_rspace_redist_blacs_ = true;
         global::profiler.stop("exx_build_KS_blacs_redist");
-        global::lib_printf("Task %4d: tensor communicate elapsed time: %f\n", comm_h.myid,
-                           global::profiler.get_wall_time_last("exx_build_KS_blacs_redist"));
+        printf_comm_coll(comm_h, "Task %4d: tensor communicate elapsed time: %f\n", comm_h.myid,
+                         global::profiler.get_wall_time_last("exx_build_KS_blacs_redist"));
     }
     else if (!use_klocal_rotation)
     {
@@ -1832,16 +1745,14 @@ void Exx::build_KS_blacs(const std::map<int, std::map<int, std::map<int, Complex
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
                         if (use_gpu_replace_scalapack)
                         {
+                            ddla::DDLA_CHECK(ddla::ddlaSetDevice(rotation_blacs_h.ddla_handle));
                             if (size_wfc > 0)
                             {
-                                DEVICE_CHECK(deviceMemcpyAsync(d_wfc_bra, wfc_bra_ptr, size_wfc * sizeof(std::complex<double>),
-                                                               deviceMemcpyHostToDevice, rotation_blacs_h.ddla_handle->stream));
-                                DEVICE_CHECK(deviceMemcpyAsync(d_wfc_ket, wfc_ket_ptr, size_wfc * sizeof(std::complex<double>),
-                                                               deviceMemcpyHostToDevice, rotation_blacs_h.ddla_handle->stream));
+                                ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, d_wfc_bra, wfc_bra_ptr, size_wfc * sizeof(std::complex<double>)));
+                                ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, d_wfc_ket, wfc_ket_ptr, size_wfc * sizeof(std::complex<double>)));
                             }
                             if (size_hexx_nao > 0)
-                                DEVICE_CHECK(deviceMemcpyAsync(d_hexx_nao, Hexx_nao_nao_opt.ptr(), size_hexx_nao * sizeof(std::complex<double>),
-                                                               deviceMemcpyHostToDevice, rotation_blacs_h.ddla_handle->stream));
+                                ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, d_hexx_nao, Hexx_nao_nao_opt.ptr(), size_hexx_nao * sizeof(std::complex<double>)));
                             LaConnector::pgemm(
                                 'C', 'N', n_bands, n_aos, n_aos, std::complex<double>{1.0, 0.0},
                                 d_wfc_bra, 1, 1, desc_wfc_device,
@@ -1855,10 +1766,8 @@ void Exx::build_KS_blacs(const std::map<int, std::map<int, std::map<int, Complex
                                 std::complex<double>{0.0, 0.0},
                                 d_hexx_nband, 1, 1, desc_nband_nband_opt);
                             if (size_hexx_nband > 0)
-                                DEVICE_CHECK(deviceMemcpyAsync(Hexx_nband_nband_opt.ptr(), d_hexx_nband,
-                                                               size_hexx_nband * sizeof(std::complex<double>),
-                                                               deviceMemcpyDeviceToHost, rotation_blacs_h.ddla_handle->stream));
-                            DEVICE_CHECK(deviceStreamSynchronize(rotation_blacs_h.ddla_handle->stream));
+                                ddla::DDLA_CHECK(ddla::ddlaMemcpy(rotation_blacs_h.ddla_handle, Hexx_nband_nband_opt.ptr(), d_hexx_nband, size_hexx_nband * sizeof(std::complex<double>)));
+                            ddla::DDLA_CHECK(ddla::ddlaSynchronize(rotation_blacs_h.ddla_handle));
                         }
                         else
 #endif
@@ -2068,11 +1977,11 @@ void Exx::build_KS_blacs(const std::map<int, std::map<int, std::map<int, Complex
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
     if (use_gpu_replace_scalapack && use_klocal_rotation)
     {
-        DEVICE_CHECK(deviceFreeAsync(d_wfc_bra, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_wfc_ket, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_hexx_nao, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_temp, rotation_blacs_h.ddla_handle->stream));
-        DEVICE_CHECK(deviceFreeAsync(d_hexx_nband, rotation_blacs_h.ddla_handle->stream));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_wfc_bra));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_wfc_ket));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_hexx_nao));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_temp));
+        ddla::DDLA_CHECK(ddla::ddlaFree(rotation_blacs_h.ddla_handle, d_hexx_nband));
     }
 #endif
     global::ofs_myid << "Done Exx::build_KS_blacs" << std::endl;

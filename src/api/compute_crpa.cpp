@@ -17,6 +17,7 @@
 #include "instance_manager.h"
 #include "librpa_compute.h"
 #include "orbital_helper.h"
+#include "options.h"
 #include "qsgw_helper.h"
 
 struct LibrpaCrpaResult
@@ -241,10 +242,11 @@ LibrpaCrpaResult* librpa_prepare_crpa_model(const LibrpaHandler* h, const Librpa
 {
     using namespace librpa_int;
     if (!options) throw LIBRPA_INVALID_ARGUMENT("missing cRPA model options");
+    const auto normalized = resolve_linear_algebra_options(*options);
     auto ds = api::get_dataset_instance(h);
     const auto numerical_input = api::unpack_crpa_input(*ds, input);
     return api::own_crpa_result(
-        prepare_crpa_task(*api::make_crpa_task_context(ds), *options, numerical_input));
+        prepare_crpa_task(*api::make_crpa_task_context(ds), normalized, numerical_input));
 }
 
 LibrpaCrpaResult* librpa_compute_crpa_u_window(const LibrpaHandler* h, const LibrpaOptions* options,
@@ -252,10 +254,11 @@ LibrpaCrpaResult* librpa_compute_crpa_u_window(const LibrpaHandler* h, const Lib
 {
     using namespace librpa_int;
     if (!options) throw LIBRPA_INVALID_ARGUMENT("missing cRPA options");
+    const auto normalized = resolve_linear_algebra_options(*options);
     auto ds = api::get_dataset_instance(h);
     const auto numerical_input = api::unpack_crpa_input(*ds, input);
     return api::own_crpa_result(
-        compute_crpa_u_task(*api::make_crpa_task_context(ds), *options, numerical_input));
+        compute_crpa_u_task(*api::make_crpa_task_context(ds), normalized, numerical_input));
 }
 
 LibrpaCrpaResult* librpa_compute_crpa_window(const LibrpaHandler* h, const LibrpaOptions* options,
@@ -263,29 +266,31 @@ LibrpaCrpaResult* librpa_compute_crpa_window(const LibrpaHandler* h, const Librp
 {
     using namespace librpa_int;
     if (!options) throw LIBRPA_INVALID_ARGUMENT("missing cRPA options");
+    const auto normalized = resolve_linear_algebra_options(*options);
     auto ds = api::get_dataset_instance(h);
     const auto numerical_input = api::unpack_crpa_input(*ds, input);
     return api::own_crpa_result(
-        compute_crpa_task(*api::make_crpa_task_context(ds), *options, numerical_input));
+        compute_crpa_task(*api::make_crpa_task_context(ds), normalized, numerical_input));
 }
 
 LibrpaCrpaResult* librpa_build_g0w0_sigma_crpa(LibrpaHandler* h, const LibrpaOptions* options,
                                                const LibrpaCrpaInput* input)
 {
     if (!options || !input) throw LIBRPA_INVALID_ARGUMENT("missing shared GW/cRPA input");
+    const auto normalized = librpa_int::resolve_linear_algebra_options(*options);
     const auto dataset = librpa_int::api::get_dataset_instance(h);
     const auto context = librpa_int::api::make_crpa_task_context(dataset);
     auto model = librpa_int::prepare_crpa_task_model(
-        *context, *options, librpa_int::api::unpack_crpa_input(*dataset, input),
+        *context, normalized, librpa_int::api::unpack_crpa_input(*dataset, input),
         librpa_int::CrpaTaskMode::SharedGw);
     std::unique_ptr<LibrpaCrpaResult, decltype(&librpa_delete_crpa_result)> result(
         nullptr, librpa_delete_crpa_result);
     librpa_int::api::build_gw_sigma_for_task(
-        *dataset, *options,
+        *dataset, normalized,
         [&](const librpa_int::Chi0QMap& response)
         {
             result.reset(librpa_int::api::own_crpa_result(
-                librpa_int::evaluate_crpa_task_from_response(*context, *options, model, response)));
+                librpa_int::evaluate_crpa_task_from_response(*context, normalized, model, response)));
         });
     return result.release();
 }
@@ -469,14 +474,29 @@ LibrpaCrpaContinuedResult* librpa_continue_crpa(const LibrpaCrpaResult* result, 
                                                 const double* queries_ha_ri, int n_parameters,
                                                 double tolerance_ha)
 {
-    if (!result || n_queries <= 0 || !queries_ha_ri)
-        throw LIBRPA_INVALID_ARGUMENT("missing cRPA continuation queries");
+    LibrpaOptions options;
+    librpa_init_options(&options);
+    options.n_params_anacon = n_parameters;
+    return librpa_continue_crpa_with_options(result, n_queries, queries_ha_ri, &options,
+                                             tolerance_ha);
+}
+
+LibrpaCrpaContinuedResult* librpa_continue_crpa_with_options(const LibrpaCrpaResult* result,
+                                                             int n_queries,
+                                                             const double* queries_ha_ri,
+                                                             const LibrpaOptions* options,
+                                                             double tolerance_ha)
+{
+    if (!result || !options || n_queries <= 0 || !queries_ha_ri)
+        throw LIBRPA_INVALID_ARGUMENT("missing cRPA continuation options or queries");
     std::vector<std::complex<double>> queries;
     for (int i = 0; i < n_queries; ++i)
         queries.emplace_back(queries_ha_ri[2 * i], queries_ha_ri[2 * i + 1]);
     auto output = std::make_unique<LibrpaCrpaContinuedResult>();
-    output->tensors = librpa_int::continue_crpa_interactions(result->data().values, queries,
-                                                             n_parameters, tolerance_ha);
+    output->tensors = librpa_int::continue_crpa_interactions(
+        result->data().values, queries, options->n_params_anacon, tolerance_ha,
+        options->anacon_method, options->anacon_ridge_lambda, options->anacon_ridge_den_weight,
+        options->anacon_aaa_tolerance);
     return output.release();
 }
 

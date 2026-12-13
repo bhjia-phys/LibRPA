@@ -311,6 +311,10 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
     settings.mode = CorrelationPotentialMode::ModeB;
+    settings.anacon_method = options.anacon_method;
+    settings.anacon_ridge_lambda = options.anacon_ridge_lambda;
+    settings.anacon_ridge_den_weight = options.anacon_ridge_den_weight;
+    settings.anacon_aaa_tolerance = options.anacon_aaa_tolerance;
     settings.n_params_anacon = options.n_params_anacon;
     settings.n_params_anacon_resample = options.n_params_anacon_resample < 0
                                             ? options.n_params_anacon
@@ -594,12 +598,6 @@ void Task::prepare()
     {
         throw LIBRPA_RUNTIME_ERROR("QSGW analytic head/wing requires option_dielect_func = 3 or 4");
     }
-    if (update_head && opts.option_dielect_func == 3 && !enabled(opts.use_scalapack_gw_wc))
-    {
-        throw LIBRPA_RUNTIME_ERROR(
-            "QSGW option_dielect_func = 3 requires use_scalapack_gw_wc = true "
-            "to consume analytic wings");
-    }
     if (enabled(opts.use_kpara_scf_eigvec))
     {
         throw LIBRPA_RUNTIME_ERROR(
@@ -719,10 +717,10 @@ void Task::prepare()
                 }
             });
     }
-    if (opts.parallel_routing != LIBRPA_ROUTING_LIBRI &&
+    if (!uses_libri_layout(opts.parallel_routing) &&
         opts.parallel_routing != LIBRPA_ROUTING_AUTO)
     {
-        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri or auto");
+        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri, libgdla, or auto");
     }
     prepared_ = true;
 }
@@ -1318,9 +1316,9 @@ void Task::run()
                 dataset->p_g0w0->output_sigc_ks_mat_kf);
             ScopedReferenceEigenvectors fixed_basis_projection(dataset->mf, reference);
             dataset->p_exx->build_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
             dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
         }
         const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
         const SigmaMatrixMap sigma =
@@ -1343,10 +1341,10 @@ void Task::run()
                     dataset->p_g0w0->output_sigc_ks_mat_kf);
                 dataset->p_exx->build_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
                 dataset->p_g0w0->build_sigc_matrix_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
             }
             sigma_band =
                 collect_sigma_root(*dataset->p_g0w0, *band_reference, frequencies, dataset->comm_h);

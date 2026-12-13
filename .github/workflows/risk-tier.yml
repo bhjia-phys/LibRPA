@@ -1,0 +1,23 @@
+name: Risk tier
+
+# Check the minimum risk tier and the PR description.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tier:
+    runs-on: ubuntu-latest
+    steps:
+      # The checkout is the merge commit, and its first parent is the base branch
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Give the minimum risk tier
+        # Give the description through the environment, not in the script text
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python utilities/check_risk_tier.py --base HEAD^1 --body-env PR_BODY --github

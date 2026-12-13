@@ -1,9 +1,12 @@
 #pragma once
+
+#include <algorithm>
+#include <cstddef>
 #include <complex>
 #include <string>
 #include <vector>
 
-#include "../interface/mpi.h"
+#include "../interface/mpi/mpi.h"
 #include "librpa_enums.h"
 
 namespace librpa_int
@@ -109,6 +112,18 @@ public:
         MPI_Bcast(buf, count, mpi_datatype<T>::value, root, this->comm);
     }
 
+    //! Broadcast a buffer that may exceed the MPI int count limit in slices.
+    template <typename T>
+    void bcast_large(T *buf, std::size_t count, int root) const
+    {
+        constexpr std::size_t chunk = static_cast<std::size_t>(1) << 28;
+        for (std::size_t offset = 0; offset < count; offset += chunk)
+        {
+            const int slice = static_cast<int>(std::min(chunk, count - offset));
+            MPI_Bcast(buf + offset, slice, mpi_datatype<T>::value, root, this->comm);
+        }
+    }
+
     // void allreduce_matrix(matrix &mat_send, matrix &mat_recv) const;
     // void allreduce_ComplexMatrix(ComplexMatrix &cmat_send, ComplexMatrix & cmat_recv) const;
     // void reduce_matrix(matrix &mat_send, matrix & cmat_recv, int root) const;
@@ -125,6 +140,12 @@ public:
 
 //! Return the actual routing inside LibRPA when auto is selected
 LibrpaParallelRouting decide_auto_routing(const int n_atoms, const int Rt_num);
+
+//! Both tensor backends use the same coefficient layout and upstream routing.
+inline constexpr bool uses_libri_layout(LibrpaParallelRouting routing)
+{
+    return routing == LIBRPA_ROUTING_LIBRI || routing == LIBRPA_ROUTING_LIBGDLA;
+}
 
 //! Wrapper of MPI_Comm_rank
 int get_mpi_rank(const MPI_Comm &comm);

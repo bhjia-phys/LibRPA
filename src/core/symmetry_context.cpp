@@ -1453,6 +1453,41 @@ const SymmetryKStar& find_symmetry_kstar_for_ibz_kpoint(const SymmetryContext& c
     return find_symmetry_kstar_for_kpoint(ctx.kstars, k_ibz);
 }
 
+KPointInputForm classify_kpoint_input_form(const SymmetryContext& ctx,
+                                           const PeriodicBoundaryData& pbc)
+{
+    const auto n_kpoints = pbc.kfrac_list.size();
+    const auto n_cells = static_cast<std::size_t>(pbc.get_n_cells_bvk());
+    // Exact matching.  The full-grid test comes first: a coarse sampling can make
+    // both counts equal, and such a list already holds every member q-point, so
+    // reading it as reduced would demand symmetry that the data does not need.
+    if (n_kpoints == n_cells)
+    {
+        return KPointInputForm::FullGrid;
+    }
+    if (ctx.kstars.empty())
+    {
+        // No symmetry context was built, which happens when the calculation runs
+        // without symmetry.  The stars are then unavailable, so the reduced form
+        // cannot be confirmed against them; a list shorter than the full grid is
+        // still reported as reduced so that the caller can name the real problem,
+        // namely that the missing q-points can only be recovered with symmetry.
+        if (n_kpoints < n_cells)
+        {
+            return KPointInputForm::Reduced;
+        }
+        throw LIBRPA_RUNTIME_ERROR(
+            "K-point input holds more k-points than the Born-von Karman cell");
+    }
+    if (n_kpoints == ctx.kstars.size())
+    {
+        return KPointInputForm::Reduced;
+    }
+    throw LIBRPA_RUNTIME_ERROR(
+        "K-point input matches neither one k-point per k-star nor the full "
+        "Born-von Karman cell; cannot decide whether symmetry must restore the grid");
+}
+
 void SymmetryContext::generate_kstar_grid_mapping(const PeriodicBoundaryData& pbc)
 {
     const auto& klist_internal = pbc.klist;
@@ -1757,6 +1792,36 @@ static std::vector<const SymmetryKAtomRotation*> build_symmetry_rotations_by_fro
     return rotations_by_from;
 }
 
+static void insert_symmetry_source_pairs(const SymmetryKStarMember& member,
+    const std::set<atpair_t>& targets, std::set<atpair_t>& sources)
+{
+    const auto rotations = build_symmetry_rotations_by_from(member);
+    for (const auto& [i, j] : targets)
+    {
+        if (i >= rotations.size() || j >= rotations.size() || !rotations[i] || !rotations[j])
+            throw LIBRPA_RUNTIME_ERROR("Incomplete atom permutation in symmetry source pairs");
+        sources.insert(canonicalize_symmetry_upper_atom_pair(rotations[i]->atom_to,
+                                                             rotations[j]->atom_to));
+    }
+}
+
+static bool contributes_to_ibz_average(const SymmetryKStarMember& member,
+                                       const Vector3_Order<double>& k_ibz)
+{
+    return !member.time_reversal && same_fractional_kpoint(member.k_bz, k_ibz, kSymmetryCoordTol);
+}
+
+std::set<atpair_t> symmetry_ibz_source_pairs(const SymmetryKStar& star,
+    const Vector3_Order<double>& k_ibz, const std::set<atpair_t>& targets)
+{
+    std::set<atpair_t> sources;
+    for (const auto& member : star.members)
+        if (contributes_to_ibz_average(member, k_ibz))
+            insert_symmetry_source_pairs(member, targets, sources);
+    // With no little-group contribution the symmetrizer passes its input through.
+    return sources.empty() ? targets : sources;
+}
+
 std::set<std::pair<atom_t, atom_t>> build_symmetry_upper_atom_pair_closure(
     const SymmetryKStar& star,
     const std::set<std::pair<atom_t, atom_t>>& target_atom_pairs)
@@ -1775,30 +1840,9 @@ std::set<std::pair<atom_t, atom_t>> build_symmetry_upper_atom_pair_closure(
         const auto snapshot_pairs = closure_pairs;
         for (const auto& member : star.members)
         {
-            const auto rotations_by_from = build_symmetry_rotations_by_from(member);
-            for (const auto& atom_pair : snapshot_pairs)
-            {
-                if (static_cast<std::size_t>(atom_pair.first) >= rotations_by_from.size()
-                    || static_cast<std::size_t>(atom_pair.second) >= rotations_by_from.size())
-                {
-                    throw LIBRPA_RUNTIME_ERROR(
-                        "Atom-pair closure requested an atom outside the loaded star");
-                }
-                const auto* rot_i = rotations_by_from[static_cast<std::size_t>(atom_pair.first)];
-                const auto* rot_j = rotations_by_from[static_cast<std::size_t>(atom_pair.second)];
-                if (rot_i == nullptr || rot_j == nullptr)
-                {
-                    throw LIBRPA_RUNTIME_ERROR(
-                        "Atom-pair closure found an incomplete atom permutation");
-                }
-                const auto source_pair = canonicalize_symmetry_upper_atom_pair(
-                    static_cast<atom_t>(rot_i->atom_to),
-                    static_cast<atom_t>(rot_j->atom_to));
-                if (closure_pairs.insert(source_pair).second)
-                {
-                    changed = true;
-                }
-            }
+            const auto prior_size = closure_pairs.size();
+            insert_symmetry_source_pairs(member, snapshot_pairs, closure_pairs);
+            changed |= closure_pairs.size() != prior_size;
         }
     }
     return closure_pairs;
@@ -2117,14 +2161,7 @@ static symmetry_atom_block_matrix_map_t symmetrize_symmetry_ibz_kspace_operator_
     int n_members_used = 0;
     for (const auto& member : star.members)
     {
-        if (member.time_reversal)
-        {
-            continue;
-        }
-        if (!same_fractional_kpoint(member.k_bz, k_ibz, kSymmetryCoordTol))
-        {
-            continue;
-        }
+        if (!contributes_to_ibz_average(member, k_ibz)) continue;
 
         // Little-group members can return an equivalent IBZ representative that differs from the
         // active LibRPA label by a reciprocal-lattice vector G. Re-apply the target gauge so the
