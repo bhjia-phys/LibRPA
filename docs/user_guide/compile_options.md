@@ -87,7 +87,8 @@ It also includes selected standard CMake options for reference, but does not cov
 ### `LIBRPA_USE_FFTW`
 
 Enable batched CPU transforms of the LibRI independent-particle response
-from R to q and the screened interaction Wc from q to R. Configure with
+from R to q and of both the screened interaction Wc and the bare EXX
+Coulomb matrix from q to R. Configure with
 `-DLIBRPA_USE_FFTW=ON` and, for a nonstandard installation, set
 `-DFFTW3_ROOT=/path/to/fftw`. The build needs `fftw3.h` and the double-precision
 `fftw3` library. OpenMP parallelizes independent matrix elements, so no
@@ -95,8 +96,11 @@ FFTW thread library is required.
 
 The FFT path needs a complete unshifted mesh in the local transform.
 It retains the positive phase and spin weights for the response and the
-negative phase and inverse grid size for Wc. Dense Wc uses the existing
-full-grid packing after symmetry restoration. Gamma-only, incomplete and
+negative phase and inverse grid size for Wc and EXX. Dense Wc uses the
+existing full-grid packing after symmetry restoration. EXX uses the same
+transform for full and truncated Coulomb matrices with either contraction
+backend. It packs time-reversal partners locally and retains the direct
+q-star sum when space-group rotations are needed. Gamma-only, incomplete and
 off-grid transforms retain the existing algorithms. The FFT scratch arrays
 are limited to 64 MiB per active transform. If a single worker cannot fit,
 the original transform is used. The order of summation can change roundoff.
@@ -114,8 +118,8 @@ head and RPA calculations without an analytic wing remain available without LibR
 (librpa-use-libgdla)=
 ### `LIBRPA_USE_LIBGDLA`
 
-Builds optional LibGDLA backends for real Γ-point and periodic χ₀ and CWCG
-contractions in G₀W₀. Install LibGDLA at commit `46b0504` or later, which
+Builds optional LibGDLA backends for real Γ-point and periodic χ₀, EXX and
+correlation self-energy contractions. Install LibGDLA at commit `46b0504` or later, which
 provides `PeriodicPolarizability` with its transpose symmetry and the periodic
 atom-pair `GW` interface. Build both projects against the same
 LibRI headers and BLAS provider.
@@ -127,15 +131,15 @@ cmake -B build -DLIBRPA_USE_LIBGDLA=ON \
       -DCMAKE_PREFIX_PATH="/path/to/libgdla;/path/to/libddla"
 ```
 
-In `librpa.in`, set `parallel_routing = libgdla` to select LibGDLA for both
+In `librpa.in`, set `parallel_routing = libgdla` to select LibGDLA for all
 supported contractions. Set `parallel_routing = libri` to select LibRI in
 the same executable. The C and Fortran options provide the corresponding
 `LIBRPA_ROUTING_LIBGDLA` and `LIBRPA_ROUTING_LIBRI` values.
 
 For Γ-point calculations, LibGDLA uses atom pairs for χ₀ and dense blocks
-for CPU CWCG. The available LibGDLA build determines support for
+for CPU CWCG and EXX. The available LibGDLA build determines support for
 asynchronous panels and paired-sign GPU CWCG. On a multi-k BvK grid,
-both contractions use periodic atom-pair blocks keyed by the atoms and
+all three contractions use periodic atom-pair blocks keyed by the atoms and
 their relative cell. In CUDA and HIP builds, `use_gpu` selects the device.
 Periodic χ₀ uses the transpose symmetry of LibGDLA: the real G(R) satisfies
 G_IJ(R) = G_JI(−R)ᵀ, so the solver contracts one block of each χ₀ mirror pair
@@ -143,7 +147,19 @@ and transposes it into the other. Set `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` on
 all ranks to contract every block.
 The log identifies the selected Γ-point or periodic solver for each stage.
 Spinor or complex tensors and symmetry-reduced real-space sectors use
-LibRI. Screened interaction and exact exchange use their existing backends.
+LibRI. For standalone EXX and the exchange step in GW, LibGDLA contracts
+the bare Coulomb matrix and the density matrix of each spin using
+`raw_exchange`. LibRPA retains the exchange sign and KS rotation. The
+`libri_exx_threshold_C`, `libri_exx_threshold_V` and `libri_exx_threshold_D`
+settings apply to both backends. The screened interaction keeps its existing
+backend.
+
+With LibGDLA versions that provide `prefer_compact_gpu()`, periodic GPU EXX
+prefers the compact layout when device kernels are available. This choice
+is local to EXX. An explicit `LIBGDLA_PERIODIC_GW_COMPACT=0` or `1` on all
+ranks overrides it for both EXX and the correlation self-energy. Older
+packages use their own default. Check `LibGDLA periodic EXX layout` in the
+log and rebuild LibRPA after updating LibGDLA headers.
 
 The periodic response memory optimizations come from the LibGDLA installation.
 The tested revision of [LibGDLA #23](https://github.com/userchba/LibGDLA/pull/23)

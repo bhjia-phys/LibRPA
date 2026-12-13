@@ -152,7 +152,8 @@ void librpa_build_exx(LibrpaHandler* h, const LibrpaOptions *p_opts)
     const auto &basis_aux_exx = use_shrink_abfs ? pds->basis_aux_shrink : pds->basis_aux;
     const auto &cs_data_exx = use_shrink_abfs ? pds->cs_data_shrink : pds->cs_data;
     const auto &coul = opts.use_fullcoul_exx ? pds->vq : pds->vq_cut;
-    profiler.start("ft_vq_cut", "Fourier transform truncated Coulomb");
+    profiler.start("ft_vq_cut", opts.use_fullcoul_exx ? "Fourier transform full Coulomb"
+                                                  : "Fourier transform truncated Coulomb");
     bool coul_mat_is_replicated = false;
     const auto VR = librpa_int::FT_Vq(
         pds->comm_h, basis_aux_exx, pds->symmetry_context, coul, pds->pbc, true,

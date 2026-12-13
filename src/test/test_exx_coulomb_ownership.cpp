@@ -32,7 +32,8 @@ static const typename Map::mapped_type::mapped_type::mapped_type* find_channel(
 }
 
 static double exchange(const bool qstar, const bool clear_sector, const bool inversion = false,
-                       const int n_spinor = 1)
+                       const int n_spinor = 1,
+                       const LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
 {
     const auto& comm = global::mpi_comm_global_h;
     PeriodicBoundaryData pbc;
@@ -112,7 +113,7 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
     if (comm.is_root()) std::filesystem::create_directories(exx.output_dir);
     comm.barrier();
     exx.output_exx_mat_r = true;
-    exx.build(LIBRPA_ROUTING_LIBRI, basis, cs, vr, replicated);
+    exx.build(routing, basis, cs, vr, replicated);
 
     // Decode the file of one (bra, ket) channel, compare it with the in-memory blocks, and
     // return the sum over ranks of the R = 0 element, with the sign of the file.
@@ -219,6 +220,51 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
     return result;
 }
 
+#ifdef LIBRPA_USE_LIBGDLA
+// Reuse C and V, but replace the first density before the second spin.
+static void check_gamma_spins()
+{
+    const auto &comm = global::mpi_comm_global_h;
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1, 0, 0, 0, 1, 0, 0, 0, 1});
+    pbc.set_kgrids_kvec(1, 1, 1, {0, 0, 0});
+    AtomicBasis basis(std::vector<std::size_t>{1});
+    SymmetryContext ctx;
+    MeanField mf(2, 1, 1, 1);
+    for (int spin = 0; spin < 2; ++spin)
+    {
+        mf.get_weight()[spin](0, 0) = spin == 0 ? 1.0 : 0.25;
+        mf.get_eigenvals()[spin](0, 0) = -1.0;
+        auto &wfc = mf.get_eigenvectors()[spin][0][0];
+        wfc.create(1, 1);
+        wfc(0, 0) = 1.0;
+    }
+    Cs_LRI cs;
+    atpair_R_mat_t vr;
+    if (comm.is_root())
+    {
+        RI::Tensor<double> c({1, 1, 1});
+        c(0, 0, 0) = 0.5;
+        cs.data_libri[0][{0, {0, 0, 0}}] = c;
+        auto v = std::make_shared<matrix>(1, 1);
+        (*v)(0, 0) = 2.0;
+        vr[0][0][{0, 0, 0}] = v;
+    }
+    KPointBlacsParallelContext kctx({1, comm.nprocs}, comm.comm, 1);
+    auto desc = kctx.create_array_desc(1, 1, 1, 1);
+    Exx exx(mf, basis, pbc, ctx, kctx, kctx, desc, desc, false, false);
+    exx.build(LIBRPA_ROUTING_LIBGDLA, basis, cs, vr);
+    double h[2]{};
+    for (const auto &[spin, channels] : exx.exx_IJR)
+        for (const auto &[i, row] : channels.at(0).at(0))
+            for (const auto &[j, blocks] : row)
+                h[spin] += blocks.at({0, 0, 0})(0, 0);
+    MPI_Allreduce(MPI_IN_PLACE, h, 2, MPI_DOUBLE, MPI_SUM, comm.comm);
+    if (!(std::abs(h[0] - 2.0) < 1.e-12 && std::abs(h[1] - 0.5) < 1.e-12))
+        throw std::runtime_error("Incorrect raw exchange for Gamma spin channels");
+}
+#endif
+
 int main(int argc, char** argv)
 {
     MPI_Init(&argc, &argv);
@@ -239,6 +285,19 @@ int main(int argc, char** argv)
         failure = std::abs(spinor) < 1e-8 ||
                   std::abs(direct) < 1e-8 || std::abs(identity - direct) > 1e-11 ||
                   std::abs(full_sector - direct) > 1e-11 || std::abs(reduced - direct) > 1e-11;
+#ifdef LIBRPA_USE_LIBGDLA
+        check_gamma_spins();
+        // Identity q-stars produce replicated V(R), even though the exchange
+        // contraction itself needs no real-space symmetry reduction.
+        const double gdla = exchange(false, false, false, 1, LIBRPA_ROUTING_LIBGDLA);
+        const double replicated = exchange(true, false, false, 1, LIBRPA_ROUTING_LIBGDLA);
+        const double fallback = exchange(true, false, true, 1, LIBRPA_ROUTING_LIBGDLA);
+        const double spinor_fallback = exchange(false, false, false, 2, LIBRPA_ROUTING_LIBGDLA);
+        failure |= !(std::abs(gdla - direct) <= 1e-11 &&
+                     std::abs(replicated - direct) <= 1e-11 &&
+                     std::abs(fallback - reduced) <= 1e-11 &&
+                     std::abs(spinor_fallback - spinor) <= 1e-11);
+#endif
     }
     global::finalize_global_io();
     global::finalize_global_mpi();

@@ -43,6 +43,15 @@ public:
     using RealPlanes = std::array<double *, 2>;
     bool r_to_q_packed(const Cells &rs, const std::vector<double *> &src,
                        const std::vector<RealPlanes> &planes, std::size_t elements, double scale);
+    // Coulomb blocks can be sparse in q. Read a missing block as zero and
+    // conjugate time-reversal partners while packing the worker's tile.
+    struct QSource
+    {
+        const Z *data;
+        bool conjugate;
+    };
+    bool q_to_r_real(const Cells &rs, const std::vector<QSource> &src,
+                     const std::vector<double *> &dst, std::size_t elements);
     bool q_to_r(const Cells &rs, const std::vector<const Z *> &src, const std::vector<Z *> &dst,
                 std::size_t elements);
 };
