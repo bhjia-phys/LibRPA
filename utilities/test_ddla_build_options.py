@@ -17,6 +17,9 @@ class DDLABuildOptionsTest(unittest.TestCase):
                 source = root / "ddla"
                 (source / "include/ddla").mkdir(parents=True)
                 (source / "include/ddla/ddla.h").write_text("// fixture\n")
+                # Managed macOS builds derive the install name from this header.
+                (source / "src").mkdir()
+                (source / "src/version.h").write_text("#define LIBDDLA_MAJOR_VERSION 1\n")
                 (root / "CMakeLists.txt").write_text(f'''
 cmake_minimum_required(VERSION 3.18)
 project(DDLAFixture CXX)
