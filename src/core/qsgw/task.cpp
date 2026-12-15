@@ -1,5 +1,4 @@
 #include "task.h"
-#include "../gw_reproducibility.h"
 
 #include <algorithm>
 #include <array>
@@ -13,7 +12,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
-
 
 #include "../../io/fs.h"
 #include "../../io/global_io.h"
@@ -729,7 +727,6 @@ void Task::prepare()
 
 void Task::run()
 {
-    [[maybe_unused]] const gw_repro::Scope ordered_copy_merge{};
     if (ran_) throw LIBRPA_RUNTIME_ERROR("A QSGW task can run only once");
     prepare();
     if (!input_set_) throw LIBRPA_RUNTIME_ERROR("QSGW numerical input is missing");
@@ -737,11 +734,6 @@ void Task::run()
     using namespace librpa_int::global;
     const auto& dataset = dataset_;
     const auto& opts = options_;
-    // In particular the small fixed-basis recovery and the final rotation
-    // can select different LAPACK/BLAS kernels with two MKL threads.
-    const gw_repro::LocalBlas fixed_basis_blas(gw_repro::active() &&
-        opts.use_gpu_replace_scalapack != LIBRPA_SWITCH_ON &&
-        dataset->mf.get_n_aos() <= 128 && dataset->basis_aux.nb_total <= 256);
     const bool compute_band = dataset->mf_band.get_n_kpoints() > 0;
     const bool update_head = enabled(opts.replace_w_head) &&
                              (opts.option_dielect_func == 3 || opts.option_dielect_func == 4);
@@ -916,16 +908,10 @@ void Task::run()
         collective_root_stage(dataset->comm_h, "QSGW QP frame recovery",
                               [&]
                               {
-                                  const auto recover = [&](const MeanField &live, const MeanField &ref,
-                                                           const SpinKMatrixMap &hamiltonian) {
-                                      if (starting_iteration > 0)
-                                          return checkpoint_basis_rotation(live, ref, hamiltonian);
-                                      return reference_basis_rotation(live, ref);
-                                  };
-                                  qp_rotation = recover(dataset->mf, reference, current_hamiltonian);
+                                  qp_rotation = reference_basis_rotation(dataset->mf, reference);
                                   if (compute_band)
-                                      qp_band_rotation = recover(dataset->mf_band, *band_reference,
-                                                                 current_band_hamiltonian);
+                                      qp_band_rotation = reference_basis_rotation(dataset->mf_band,
+                                                                                  *band_reference);
                               });
 
     std::ostringstream trace;
