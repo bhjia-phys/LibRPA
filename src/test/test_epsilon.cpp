@@ -709,6 +709,28 @@ void test_dense_wq_antiunitary_restore(const BlacsCtxtHandler &blacs_h)
         assert_complex_close(full.at(pbc.klist_full.at(1))(0, 0), {2.1, -0.7}, 1e-12);
         assert_complex_close(full.at(pbc.klist_full.at(2))(0, 0), {2.1, 0.7}, 1e-12);
     }
+
+    // Reverse the representative to exercise conjugation of the source
+    // before applying U^dagger, not just conjugation of the target.
+    auto reversed = view;
+    const auto &minus = pbc.klist_full.at(2);
+    for (auto &q : reversed.representatives)
+    {
+        if (reversed.members.at(q).size() == 1) continue;
+        auto members = reversed.members.at(q);
+        const auto weight = reversed.weights.at(q);
+        reversed.members.erase(q);
+        reversed.weights.erase(q);
+        source.erase(q);
+        q = minus;
+        reversed.members[q] = std::move(members);
+        reversed.weights[q] = weight;
+        source[q] = full.at(q).copy();
+    }
+    const auto roundtrip = restore_symmetry_dense_wq_map(source, pbc, reversed, ctx, abf, desc);
+    if (desc.is_src())
+        for (const auto &[q, block] : full)
+            assert_complex_close(roundtrip.at(q)(0, 0), block(0, 0), 1e-12);
 }
 
 void test_dense_wc_real_ct_matches_complex_real_part(const MAJOR major = MAJOR::COL,
