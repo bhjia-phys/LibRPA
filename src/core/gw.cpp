@@ -85,6 +85,45 @@ static void configure_gdla_cpu_panels(Solver &, long)
 {
 }
 
+// Keep older GDLA packages and non-periodic solvers usable.
+template <class Solver, class Blocks>
+static auto set_gdla_signed_g(Solver &solver, const Blocks &plus, const Blocks &minus, double threshold,
+                              const std::array<std::string, 2> &names, int)
+    -> decltype(solver.set_Gs_pair(plus, minus, threshold, names), void())
+{
+    solver.set_Gs_pair(plus, minus, threshold, names);
+}
+
+template <class Solver, class Blocks>
+static void set_gdla_signed_g(Solver &solver, const Blocks &plus, const Blocks &minus, double threshold,
+                              const std::array<std::string, 2> &names, long)
+{
+    solver.set_Gs(plus, threshold, names[0]);
+    solver.set_Gs(minus, threshold, names[1]);
+}
+
+template <class Solver>
+static auto log_gdla_profile(const Solver &solver, int spin, int tau, const char *sign, int)
+    -> decltype(solver.compact_profile(), void())
+{
+    const auto p = solver.compact_profile();
+    if (!p.green) return;
+    auto &out = global::ofs_myid;
+    out << "GW compact spin=" << spin << " tau=" << tau << " sign=" << sign
+        << " green=" << p.green << " padded=" << p.padded << " cache_hit=" << p.reused
+        << " terms=" << p.cached << " streamed=" << p.streamed << " slices=" << p.slices
+        << " plan_s=" << p.plan << " exchange_s=" << p.exchange
+        << " agreement_s=" << p.agreement << " products_s=" << p.products << " packed_cg_s=" << p.packed_cg
+        << " task_s=" << p.local_work - p.products;
+    constexpr const char *names[] = {"left", "right", "close22", "close21", "close12", "pair11", "close11"};
+    for (std::size_t i = 0; i < p.stages.size(); ++i)
+        out << ' ' << names[i] << "_s=" << p.stages[i];
+    out << std::endl;
+}
+
+template <class Solver>
+static void log_gdla_profile(const Solver &, int, int, const char *, long) {}
+
 template <typename Solver, typename Result>
 static auto try_gdla_paired_sigmas(Solver &solver, const std::array<std::string, 2> &signs,
                                   Result &result, int)
@@ -2286,19 +2325,22 @@ void G0W0::build_spacetime(
                         using Blocks = std::decay_t<decltype(positive)>;
                         const std::array<std::string, 2> signs{"positive", "negative"};
                         global::profiler.start("g0w0_set_Gs", LIBRPA_VERBOSE_DEBUG);
-                        for (std::size_t sign = 0; sign < signs.size(); ++sign)
-                            solver.set_Gs(greens.at(taus[sign]), this->libri_threshold_G, signs[sign]);
+                        set_gdla_signed_g(solver, greens.at(taus[0]), greens.at(taus[1]),
+                                          this->libri_threshold_G, signs, 0);
                         global::profiler.stop("g0w0_set_Gs");
 
                         std::array<Blocks, 2> sigma;
                         global::profiler.start("g0w0_build_spacetime_5", "Call LibGDLA cal_Sigmas");
                         // The backend can share C^T W across signs when their screened G layouts match.
                         const bool paired = try_gdla_paired_sigmas(solver, signs, sigma, 0);
-                        if (!paired)
+                        if (paired)
+                            log_gdla_profile(solver, ispin + 1, itau + 1, "both", 0);
+                        else
                         {
                             for (std::size_t sign = 0; sign < signs.size(); ++sign)
                             {
                                 solver.cal_Sigmas({"", "", signs[sign]});
+                                log_gdla_profile(solver, ispin + 1, itau + 1, signs[sign].c_str(), 0);
                                 sigma[sign] = std::move(solver.Sigmas);
                             }
                             align_gdla_signed_blocks(comm_h.comm, natom, use_input_sigc_symmetry, sigma);
