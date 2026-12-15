@@ -228,6 +228,55 @@ void test_vq_to_full_vr_antiunitary_matches_full_bz()
     assert_full_vr_matches_full(actual, expected);
 }
 
+void test_qstar_to_real_reordered_and_translated_cells()
+{
+    // 49 elements cross the 32-element FFT tile. Complex off-diagonal
+    // entries exercise antiunitary restoration before the transform.
+    auto pbc = make_reduced_pbc();
+    auto ctx = make_single_atom_antiunitary_context(pbc);
+    constexpr int n = 7;
+    AtomicBasis basis(std::vector<std::size_t>{n});
+    basis.set_l_shells({std::vector<int>(n, 0)});
+    auto q = std::make_shared<ComplexMatrix>(n, n);
+    auto g = std::make_shared<ComplexMatrix>(n, n);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+        {
+            (*g)(i, j) = 1.0 + i + j;
+            (*q)(i, j) = {0.5 + i + j, 0.25 * (i - j)};
+        }
+    atpair_k_cplx_mat_t vq;
+    vq[0][0][pbc.klist[0]] = std::make_shared<ComplexMatrix>(*g);
+    vq[0][0][pbc.klist[1]] = std::make_shared<ComplexMatrix>(*q);
+    scale_replicated_collective_input(vq);
+
+    auto check = [&]()
+    {
+        bool replicated = false;
+        const auto result = FT_Vq(global::mpi_comm_global_h, basis, ctx, vq, pbc, true, true,
+                                  &replicated);
+        assert(replicated);
+        for (const auto& r : pbc.Rlist)
+        {
+            const auto phase = std::polar(1.0, -TWO_PI * r.x / 3.0);
+            const auto& actual = *result.at(0).at(0).at(r);
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j < n; ++j)
+                {
+                    const auto expected = ((*g)(i, j).real() + 2 * ((*q)(i, j) * phase).real()) / 3.0;
+                    assert(std::abs(actual(i, j) - expected) < 1.e-12);
+                }
+        }
+    };
+    std::reverse(pbc.Rlist.begin(), pbc.Rlist.end());
+    check();
+    // Outside the FFT index range, but physically periodic.
+    pbc.Rlist.front().x += 3 * pbc.period.x;
+    check();
+    pbc.Rlist.pop_back();
+    check();
+}
+
 void test_ordered_vq_with_time_reversal()
 {
     // A non-square block crosses a transform tile. The Gamma block is
@@ -287,6 +336,7 @@ int main(int argc, char* argv[])
     global::init_global_mpi(MPI_COMM_WORLD);
     global::init_global_io(false, "stdout", false);
 
+    test_qstar_to_real_reordered_and_translated_cells();
     test_ordered_vq_with_time_reversal();
     test_vq_to_full_vr_inversion_matches_full_bz();
     test_vq_to_full_vr_antiunitary_matches_full_bz();
