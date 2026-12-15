@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -22,6 +23,7 @@
 #include "dielecmodel.h"
 #include "librpa_enums.h"
 #include "symmetry_context.h"
+#include "sparse_symmetry_rotation.h"
 #include "utils_atomic_basis_blacs.h"
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
 #include "../interface/ddla/device_connector.h"
@@ -1431,17 +1433,88 @@ std::map<Vector3_Order<int>, Matz> get_symmetry_restored_dmat_cplx_Rs_kblacs_par
     return dmat_Rs;
 }
 
-std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kblacs_para(
+// A wavefunction transforms as C M, so its AO product transforms as
+// M^T G conj(M), followed by conjugation for antiunitary operations.
+struct GFStarColumn
+{
+    Vector3_Order<double> k;
+    SparseSymmetryRotation rotation;
+    bool conjugate;
+};
+
+struct GFStarPlan
+{
+    std::vector<int> sources;
+    std::vector<std::size_t> offsets{0};
+    std::vector<GFStarColumn> columns;
+
+    void pack(std::size_t source, const Matz &gf_k, Matz &kmat) const
+    {
+        const auto matrix = matz_to_complex_matrix(gf_k);
+        const int n = matrix.nr;
+        const auto first = offsets[source], last = offsets[source + 1];
+        const auto stride = columns.size();
+        std::vector<cplxdb> scratch(n);
+        for (auto col = first; col < last; ++col)
+        {
+            const auto &op = columns[col];
+            for (int i = 0; i < n; ++i)
+            {
+                op.rotation.multiply_row(i, matrix.c, n, scratch.data());
+                for (int j = 0; j < n; ++j)
+                {
+                    const auto value = op.rotation.multiply_adjoint_column(scratch.data(), j);
+                    kmat.ptr()[col + stride * (i + n * j)] = op.conjugate ? std::conj(value) : value;
+                }
+            }
+        }
+    }
+};
+
+// Full-grid input has per-member occupations (no star multiplicity).
+// Only the rank holding a representative rotates its product. R owners
+// still receive contributions from every member via the usual reduction.
+static GFStarPlan build_full_grid_gf_plan(
+    const SymmetryContext &ctx, const std::vector<SpeciesBasisLayout> &layouts,
+    const std::map<atom_t, size_t> &atom_nw, const std::vector<Vector3_Order<double>> &kfrac,
+    const KPointBlacsParallelContext &ctxt,
+    const symmetry_kstar_representative_indices_t &reps,
+    const symmetry_kstar_member_kfrac_targets_t &targets, int nao)
+{
+    GFStarPlan plan;
+    const auto &local = ctxt.kpoints_local();
+    for (std::size_t s = 0; s < reps.size(); ++s)
+    {
+        const int ik = reps[s];
+        if (std::find(local.begin(), local.end(), ik) == local.end()) continue;
+        plan.sources.push_back(ik);
+        const auto &star = ctx.kstars[s];
+        for (std::size_t j = 0; j < star.members.size(); ++j)
+        {
+            const auto &member = star.members[j];
+            const auto &k = targets[s][j];
+            auto m = build_symmetry_kspace_rotation_matrix(
+                ctx, layouts, member, atom_nw, kfrac[ik], member.time_reversal, &k);
+            if (m.nr != nao || m.nc != nao)
+                throw LIBRPA_RUNTIME_ERROR("Inconsistent AO dimension for k-star Green's function");
+            plan.columns.push_back({k, SparseSymmetryRotation(m, true), member.time_reversal});
+        }
+        plan.offsets.push_back(plan.columns.size());
+    }
+    return plan;
+}
+
+static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
     int ispin, int ispinor_bra, int ispinor_ket, const MeanField &mf,
     const std::vector<Vector3_Order<double>> &kfrac_list, std::vector<double> imagtimes,
     const std::vector<Vector3_Order<int>> &Rs,
     const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
-    const std::vector<bool> &band_mask)
+    const std::vector<bool> &band_mask, const GFStarPlan *plan)
 {
     if (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands()))
         throw LIBRPA_RUNTIME_ERROR("Green's-function band mask has inconsistent size");
 
-    global::profiler.start(__FUNCTION__, LIBRPA_VERBOSE_DEBUG);
+    global::profiler.start("get_gf_cplx_imagtimes_Rs_kblacs_para", LIBRPA_VERBOSE_DEBUG);
 
     if (!kblacs_ctxt.is_initialized())
         throw LIBRPA_RUNTIME_ERROR("KPointBlacsParallelContext is not initialized");
@@ -1475,13 +1548,13 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
     std::map<double, std::map<Vector3_Order<int>, Matz>> gf;
     if (imagtimes.empty())
     {
-        global::profiler.stop(__FUNCTION__);
+        global::profiler.stop("get_gf_cplx_imagtimes_Rs_kblacs_para");
         return gf;
     }
     if (nR_max == 0)
     {
         for (const auto tau: imagtimes) gf.emplace(tau, std::map<Vector3_Order<int>, Matz>{});
-        global::profiler.stop(__FUNCTION__);
+        global::profiler.stop("get_gf_cplx_imagtimes_Rs_kblacs_para");
         return gf;
     }
 
@@ -1491,8 +1564,9 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
         throw LIBRPA_RUNTIME_ERROR("local Green's-function block is too large for MPI collectives");
     const int n_elem = static_cast<int>(gf_size_loc);
 
-    const auto &iks_local = kblacs_ctxt.kpoints_local();
-    const int nk_local = iks_local.size();
+    const auto &iks_local = plan ? plan->sources : kblacs_ctxt.kpoints_local();
+    const int n_sources = static_cast<int>(iks_local.size());
+    const int nk_local = plan ? static_cast<int>(plan->columns.size()) : n_sources;
     int nk_sum = 0;
     global::profiler.start("gf_check_kpoint_distribution", LIBRPA_VERBOSE_DEBUG);
     MPI_Allreduce(&nk_local, &nk_sum, 1, mpi_datatype<int>::value, MPI_SUM,
@@ -1519,7 +1593,7 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
             gf_tau.emplace(R, Matz(desc_dm.m_loc(), desc_dm.n_loc(), MAJOR::COL));
         }
 
-        for (int ik_local = 0; ik_local != nk_local; ++ik_local)
+        for (int ik_local = 0; ik_local != n_sources; ++ik_local)
         {
             const int ik = iks_local[ik_local];
             const auto *wfc_bra = mf.find_wfc(ispin, ispinor_bra, ik);
@@ -1574,10 +1648,13 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
                                    gf_k, desc_dm,
                                    kblacs_ctxt.blacs_h);
             global::profiler.start("gf_pack_kmat", LIBRPA_VERBOSE_DEBUG);
-#pragma omp parallel for schedule(static) if (n_elem > 4096)
-            for (int i = 0; i != n_elem; ++i)
+            if (plan)
+                plan->pack(ik_local, gf_k, kmat);
+            else
             {
-                kmat.ptr()[ik_local + static_cast<size_t>(i) * nk_local] = gf_k.ptr()[i];
+#pragma omp parallel for schedule(static) if (n_elem > 4096)
+                for (int i = 0; i != n_elem; ++i)
+                    kmat.ptr()[ik_local + static_cast<size_t>(i) * nk_local] = gf_k.ptr()[i];
             }
             global::profiler.stop("gf_pack_kmat");
         }
@@ -1597,7 +1674,7 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
             {
                 const int ik_local = static_cast<int>(i / nR_this);
                 const int iR = static_cast<int>(i % nR_this);
-                const auto &kf = kfrac_list[iks_local[ik_local]];
+                const auto &kf = plan ? plan->columns[ik_local].k : kfrac_list[iks_local[ik_local]];
                 const int index = pid * nR_max * 3 + iR * 3;
                 const auto ang = - (kf.x * Rs_all[index] +
                                     kf.y * Rs_all[index + 1] +
@@ -1613,6 +1690,8 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
                                         transmat.ptr(), nR_this, kmat.ptr(), nk_local, C_ZERO,
                                         rmat.ptr(), nR_this);
             }
+            else if (n_elem > 0)
+                rmat = C_ZERO; // No local representative, still participate in the reduction.
             global::profiler.stop("gf_k_to_R_local");
 
             const size_t count = static_cast<size_t>(nR_this) * n_elem;
@@ -1651,8 +1730,19 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
         gf.emplace(tau, std::move(gf_tau));
     }
 
-    global::profiler.stop(__FUNCTION__);
+    global::profiler.stop("get_gf_cplx_imagtimes_Rs_kblacs_para");
     return gf;
+}
+
+std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kblacs_para(
+    int ispin, int ispinor_bra, int ispinor_ket, const MeanField &mf,
+    const std::vector<Vector3_Order<double>> &kfrac_list, std::vector<double> imagtimes,
+    const std::vector<Vector3_Order<int>> &Rs,
+    const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
+    const std::vector<bool> &band_mask)
+{
+    return gf_kblacs_impl(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes),
+                          Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask, nullptr);
 }
 
 std::map<double, std::map<Vector3_Order<int>, Matz>>
@@ -1686,12 +1776,78 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
     if (desc_wfc.ictxt() != desc_dm.ictxt())
         throw LIBRPA_RUNTIME_ERROR("wave-function and Green's-function descriptors must use the same BLACS context");
 
-    check_same_imagtimes(imagtimes, kblacs_ctxt.comm_global_h);
-
     const auto atom_nw = atbasis_wfc.get_atom_nb_map();
     const auto wfc_layouts = atbasis_wfc.has_l_shells()
         ? atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type)
         : std::vector<SpeciesBasisLayout>{};
+    // Full-grid files may break the declared symmetry (including their AO
+    // gauge). Keep this route opt-in and leave masked and spinor paths alone.
+    if (desc_dm.nprocs() == 1 && mf.get_n_spinor() == 1 && mf.get_n_spins() == 1 &&
+        band_mask.empty() && !wfc_layouts.empty() && symmetry_context.available &&
+        symmetry_context.kstars.size() < kfrac_list.size())
+    {
+        const char *opt = std::getenv("LIBRPA_GF_FULL_KSTARS");
+        int mode = opt && std::strcmp(opt, "1") == 0 ? 1 :
+                   opt && std::strcmp(opt, "check") == 0 ? 2 : 0;
+        MPI_Bcast(&mode, 1, MPI_INT, 0, kblacs_ctxt.comm_global_h.comm);
+        if (mode)
+        {
+            const auto reps = build_symmetry_full_grid_kstar_representative_indices(
+                symmetry_context, kfrac_list);
+            const auto targets = build_symmetry_full_grid_kstar_member_kfrac_targets(
+                symmetry_context, kfrac_list);
+            if (!reps.empty() && !targets.empty())
+            {
+                // Rotation metadata is consumed on the owner only. Agree on
+                // failures before peers enter the Fourier collectives.
+                GFStarPlan plan;
+                int ready = 1;
+                try
+                {
+                    plan = build_full_grid_gf_plan(
+                        symmetry_context, wfc_layouts, atom_nw, kfrac_list, kblacs_ctxt,
+                        reps, targets, n_aos);
+                }
+                catch (const std::exception &e)
+                {
+                    global::ofs_myid << "GF full-grid k-star plan unavailable: " << e.what() << std::endl;
+                    ready = 0;
+                }
+                MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, kblacs_ctxt.comm_global_h.comm);
+                if (!ready)
+                    return get_gf_cplx_imagtimes_Rs_kblacs_para(ispin, ispinor_bra, ispinor_ket,
+                        mf, kfrac_list, imagtimes, Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask);
+                auto reduced = gf_kblacs_impl(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list,
+                    imagtimes, Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask, &plan);
+                global::ofs_myid << "GF full-grid k-stars: representatives=" << reps.size()
+                                 << " members=" << n_kpoints << " local_sources=" << plan.sources.size()
+                                 << " local_members=" << plan.columns.size() << std::endl;
+                if (mode == 1) return reduced;
+
+                // Check every requested matrix before using an unverified full-grid gauge.
+                auto direct = get_gf_cplx_imagtimes_Rs_kblacs_para(ispin, ispinor_bra, ispinor_ket,
+                    mf, kfrac_list, imagtimes, Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask);
+                double error = 0.0;
+                for (const auto &[tau, blocks] : direct)
+                    for (const auto &[R, block] : blocks)
+                    {
+                        const auto &other = reduced.at(tau).at(R);
+                        for (std::size_t i = 0; i < block.size(); ++i)
+                        {
+                            const double diff = std::abs(other.ptr()[i] - block.ptr()[i]);
+                            error = std::isfinite(diff) ? std::max(error, diff)
+                                                       : std::numeric_limits<double>::infinity();
+                        }
+                    }
+                MPI_Allreduce(MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX, kblacs_ctxt.comm_global_h.comm);
+                const bool matched = error <= 1e-10;
+                global::ofs_myid << "GF full-grid k-star check max_abs=" << error
+                                 << (matched ? " matched" : " fallback") << std::endl;
+                if (!matched) return direct;
+                return reduced;
+            }
+        }
+    }
     if (!can_restore_symmetry_kstar_meanfield(
             symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw))
     {
@@ -1700,6 +1856,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
             kblacs_ctxt, desc_wfc, desc_dm, band_mask);
     }
 
+    check_same_imagtimes(imagtimes, kblacs_ctxt.comm_global_h);
     std::vector<int> n_Rs_all, Rs_all;
     int nR_max;
     collect_Rs(Rs, n_Rs_all, Rs_all, nR_max, kblacs_ctxt.comm_kpoint_h);

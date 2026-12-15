@@ -1583,7 +1583,7 @@ static void build_gf_Rt_libri_kblacs_para(
         && can_restore_symmetry_kstar_meanfield(
             symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw);
     if (global::should_output(LIBRPA_VERBOSE_DEBUG))
-        global::ofs_myid << "Chi0 kBLACS GF symmetry restore: "
+        global::ofs_myid << "Chi0 kBLACS GF IBZ-input restore: "
                          << (restore_symmetry_kstars ? "on" : "off") << std::endl;
     std::map<double, std::map<Vector3_Order<int>, Matz>> gf_imagtimes_Rs_cplx;
     if (restore_symmetry_kstars && mf.get_n_spinor() == 2)
@@ -1594,11 +1594,11 @@ static void build_gf_Rt_libri_kblacs_para(
                 symmetry_context, pbc, atbasis_wfc),
             ispinor_bra, ispinor_ket);
     }
-    else if (restore_symmetry_kstars)
+    else if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
     {
         gf_imagtimes_Rs_cplx = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
             ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, {tau}, Rs, kblacs_ctxt,
-            desc_wfc, desc_gf, symmetry_context, pbc, atbasis_wfc);
+            desc_wfc, desc_gf, symmetry_context, pbc, atbasis_wfc, band_mask);
     }
     else
     {

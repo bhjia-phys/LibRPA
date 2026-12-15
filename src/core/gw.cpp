@@ -1368,7 +1368,7 @@ static void build_gf_libri_kblacs_para(
         use_symmetry_context
         && can_restore_symmetry_kstar_meanfield(
             symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw);
-    global::ofs_myid << "GW kBLACS GF symmetry restore: "
+    global::ofs_myid << "GW kBLACS GF IBZ-input restore: "
                      << (restore_symmetry_kstars ? "on" : "off") << std::endl;
     std::map<double, std::map<Vector3_Order<int>, Matz>> gf_taus_Rs_cplx;
     if (restore_symmetry_kstars && mf.get_n_spinor() == 2)
@@ -1381,7 +1381,7 @@ static void build_gf_libri_kblacs_para(
                 pbc, atbasis_wfc),
             ispinor_bra, ispinor_ket);
     }
-    else if (restore_symmetry_kstars)
+    else if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
     {
         gf_taus_Rs_cplx = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
             ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt, desc_wfc,

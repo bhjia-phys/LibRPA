@@ -5,6 +5,39 @@ in the C++ `DevOptions` structure (`src/utils/dev_options.h`). They are intended
 for development and prototype comparisons rather than the public C/Fortran
 options interface.
 
+## Crystal symmetry in periodic calculations
+
+Space-group operations first assign each real-space atom-pair image to
+its first generating operation, including lattice returns and periodic
+wrapping. After this assignment only seeds with at least one target enter
+the contraction. This preserves the operation, spin and gauge of every
+restored image. The standalone finite-image builder still returns the
+unfolded representatives.
+
+### Testing full-grid Green's functions with irreducible k points
+
+`LIBRPA_GF_FULL_KSTARS` is a process environment variable. The default
+uses the supplied full grid. For a symmetry-enabled scalar kBLACS run
+with one spin, one process per k-point matrix, AO shell layouts, unmasked
+bands and a complete reduced star mapping, the following modes are available.
+
+- `check` evaluates both paths. It compares every requested complex AO
+  matrix over all ranks and falls back to the direct result for that call
+  if a difference is nonfinite or exceeds `1e-10` in absolute value.
+  Inspect `GF full-grid k-star check` in the rank logs for both signs
+  and all times. This mode includes duplicate work.
+- `1` uses the representative products without a comparison. Use it only
+  after checking the same input, settings and gauge. Symmetry-related
+  eigenvalues, occupations and AO products must agree. A complete grid
+  alone cannot establish this property.
+
+Each representative owner forms one product per time and rotates it into
+all target k gauges before the existing Fourier transform and reduction.
+Full-grid occupations already have per-member weights. The separate path
+for input files containing only irreducible k points retains its original
+star weights. Spinors, masked full-grid calculations and matrices split
+across BLACS ranks keep their existing routes.
+
 ## Real FP64 Gamma screening
 
 For scalar, non-SOC calculations on a single Gamma k point and q point

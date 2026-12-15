@@ -3976,29 +3976,38 @@ static ComplexMatrix collect_wq_star_source(const Matz &local, const ArrayDesc &
     return source;
 }
 
-static Matz rotate_wq_local_tile(const ComplexMatrix &source, const ArrayDesc &desc,
-                                 const SparseSymmetryRotation &rotation, bool time_reversal)
+struct WqRotationTask
 {
-    if (rotation.size() != source.nr || source.nc != source.nr)
-        throw LIBRPA_RUNTIME_ERROR("Dense symmetry rotation matrix dimension mismatch");
-    auto result = init_local_mat<cplxdb>(desc, MAJOR::COL);
-    if (!desc.m_loc() || !desc.n_loc())
-        return result;
-    const bool parallel = desc.m_loc() * desc.n_loc() >= 4096;
+    const SparseSymmetryRotation *rotation;
+    Matz *target;
+    bool time_reversal;
+};
+
+// The source is shared by all members of one star. Allocate output tiles
+// and finish all map insertions before starting one team for the star.
+static void rotate_wq_local_tiles(const ComplexMatrix &source, const ArrayDesc &desc,
+                                  const std::vector<WqRotationTask> &tasks)
+{
+    if (tasks.empty() || !desc.m_loc() || !desc.n_loc()) return;
+    const int nr = desc.m_loc(), nc = desc.n_loc();
+    const std::size_t rows = tasks.size() * nr;
+    const bool parallel = rows * nc >= 4096;
+    std::vector<int> cols(nc);
+    for (int j = 0; j < nc; ++j) cols[j] = desc.indx_l2g_c(j);
     std::vector<cplxdb> scratch(source.nc * (parallel ? omp_get_max_threads() : 1));
     #pragma omp parallel for schedule(static) if(parallel)
-    for (int i = 0; i < desc.m_loc(); ++i)
+    for (std::size_t index = 0; index < rows; ++index)
     {
+        const auto &task = tasks[index / nr];
+        const int i = static_cast<int>(index % nr);
         auto *row = scratch.data() + omp_get_thread_num() * source.nc;
-        rotation.multiply_row(desc.indx_l2g_r(i), source.c, source.nc, row);
-        for (int j = 0; j < desc.n_loc(); ++j)
+        task.rotation->multiply_row(desc.indx_l2g_r(i), source.c, source.nc, row);
+        for (int j = 0; j < nc; ++j)
         {
-            const auto value = rotation.multiply_adjoint_column(row, desc.indx_l2g_c(j));
-            // conj(A W A^dagger) = conj(A) conj(W) A^T.
-            result(i, j) = time_reversal ? std::conj(value) : value;
+            const auto value = task.rotation->multiply_adjoint_column(row, cols[j]);
+            (*task.target)(i, j) = task.time_reversal ? std::conj(value) : value;
         }
     }
-    return result;
 }
 
 using WqRotations = std::map<Vector3_Order<double>, SparseSymmetryRotation>;
@@ -4059,6 +4068,7 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
             Wq_iter->second, ad_Wc, source_transform, source_member.time_reversal);
 
         ComplexMatrix source;
+        std::vector<WqRotationTask> tasks;
         if (local_rotation && members.size() > 1)
             source = collect_wq_star_source(Wq_star_source, ad_Wc);
 
@@ -4099,8 +4109,13 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
                 auto it = rotations.find(q_member_internal);
                 if (it == rotations.end())
                     it = rotations.try_emplace(q_member_internal, build_transform()).first;
-                Wq_full_map[q_member_internal] = rotate_wq_local_tile(
-                    source, ad_Wc, it->second, member.time_reversal);
+                if (it->second.size() != source.nr || source.nc != source.nr)
+                    throw LIBRPA_RUNTIME_ERROR("Dense symmetry rotation matrix dimension mismatch");
+                const auto target = Wq_full_map.try_emplace(
+                    q_member_internal, init_local_mat<cplxdb>(ad_Wc, MAJOR::COL));
+                if (!target.second)
+                    throw LIBRPA_RUNTIME_ERROR("Duplicate dense Wc symmetry target");
+                tasks.push_back({&it->second, &target.first->second, member.time_reversal});
             }
             else
             {
@@ -4109,6 +4124,7 @@ static std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map_impl(
                                              member.time_reversal);
             }
         }
+        rotate_wq_local_tiles(source, ad_Wc, tasks);
     }
     return Wq_full_map;
 }
