@@ -31,6 +31,12 @@ void parse(const std::string &path, const std::string &settings, bool set_cpu_de
     parse_inputfile_to_params(path);
 }
 
+void check_symmetry(LibrpaSwitch exx, LibrpaSwitch gw, LibrpaSwitch rpa)
+{
+    require(driver::opts.use_symmetry_exx == exx && driver::opts.use_symmetry_gw == gw &&
+            driver::opts.use_symmetry_rpa == rpa, "unexpected symmetry switches");
+}
+
 void check_selected(const char *linear, const char *eigen)
 {
     require(std::strcmp(driver::opts.linear_algorithm, linear) == 0,
@@ -49,6 +55,19 @@ int main(int argc, char **argv)
         parse(path, "");
         require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
                 "the legacy GPU switch spelling was not accepted");
+        constexpr auto on = LIBRPA_SWITCH_ON;
+        constexpr auto off = LIBRPA_SWITCH_OFF;
+        check_symmetry(off, off, off);
+        parse(path, "use_symmetry = t # all stages\nuse_symmetry_exx = f\n");
+        check_symmetry(on, on, on);
+        parse(path, "use_symmetry_gw = t\nuse_symmetry_rpa = t\nuse_symmetry = f\n");
+        check_symmetry(off, off, off);
+        parse(path, "use_symmetry = false\nuse_symmetry = TRUE ! last value\n");
+        check_symmetry(on, on, on);
+        parse(path, "use_symmetry_gw = t\n");
+        check_symmetry(off, on, on);
+        parse(path, "use_symmetry_exx = t\nuse_symmetry_gw = t\nuse_symmetry_rpa = f\n");
+        check_symmetry(on, on, off);
         parse(path, "use_gpu_replace_scalapack = true\nuse_gpu = false\n");
         require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
                 "use_gpu must take precedence over the legacy alias");
@@ -96,7 +115,7 @@ int main(int argc, char **argv)
         require(librpa_int::global::dev_opts.use_mixed_type_ddla,
                 "valid mixed DDLA input was not preserved");
 #endif
-        for (const std::string name : {"linear_algorithm", "eigensolver_method"})
+        for (const std::string name : {"linear_algorithm", "eigensolver_method", "use_symmetry"})
             for (const std::string &value : std::vector<std::string>{"unknown", "dd la", "", "DDLA", std::string(300, 'x')})
             {
                 bool rejected = false;

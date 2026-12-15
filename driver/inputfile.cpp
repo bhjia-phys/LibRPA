@@ -740,10 +740,21 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_switch(opts, use_fullcoul_eps);
     _parse_switch(opts, use_fullcoul_exx);
     _parse_switch(opts, use_fullcoul_wc);
-    _parse_switch(opts, use_symmetry_exx);
-    _parse_switch(opts, use_symmetry_gw);
-    parser.parse_bool("use_symmetry_rpa", btmp, flag);
-    opts.use_symmetry_rpa = flag == 0 ? get_switch(btmp) : opts.use_symmetry_gw;
+    // The driver-wide switch takes precedence over legacy per-stage inputs.
+    if (get_last_assigned_value(parser, "use_symmetry", stmp))
+    {
+        const auto enabled = parse_boolean_token(stmp);
+        if (!enabled.has_value())
+            throw std::runtime_error("use_symmetry must be true or false");
+        opts.use_symmetry_exx = opts.use_symmetry_gw = opts.use_symmetry_rpa = get_switch(*enabled);
+    }
+    else
+    {
+        _parse_switch(opts, use_symmetry_exx);
+        _parse_switch(opts, use_symmetry_gw);
+        parser.parse_bool("use_symmetry_rpa", btmp, flag);
+        opts.use_symmetry_rpa = flag == 0 ? get_switch(btmp) : opts.use_symmetry_gw;
+    }
     _parse_switch(opts, output_abacus_gw_gf);
 
     _parse_int(opts, n_bands_chi0);

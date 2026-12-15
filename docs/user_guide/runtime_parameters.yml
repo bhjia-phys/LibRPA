@@ -155,6 +155,12 @@ blocks:
       - api.option_bvk_remap
 
   - heading: Coulomb Matrices
+    text: |
+      The standalone driver accepts `use_symmetry = t` or `use_symmetry = f`
+      to set all three crystal symmetry switches below. An explicit value
+      overrides stage settings regardless of their order. If omitted,
+      `use_symmetry_rpa` inherits `use_symmetry_gw` unless set explicitly.
+      By default all three are off. API callers use the stage fields directly.
     fields:
       - api.use_fullcoul_eps
       - api.use_fullcoul_exx

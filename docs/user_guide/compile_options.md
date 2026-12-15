@@ -143,8 +143,8 @@ sectors use image-resolved atom pairs. In CUDA and HIP builds, `use_gpu`
 selects the device. Check the backend log for each contraction.
 
 - Real periodic χ₀ uses G_IJ(R) = G_JI(−R)ᵀ to compute one block of each
-  requested mirror pair. Set `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` on all
-  ranks to contract both. Spinor χ₀ always computes each requested block
+  requested mirror pair. This identity holds with either value of
+  `use_symmetry`. Spinor χ₀ always computes each requested block
   directly because the mirror of an off-diagonal channel exchanges spin indices.
 - With crystal symmetry, LibRPA passes irreducible real-space output keys
   to LibGDLA and restores the stars. Spin rotations can mix all four

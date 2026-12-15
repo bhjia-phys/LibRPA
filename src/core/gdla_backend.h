@@ -1,15 +1,31 @@
 #pragma once
 
 #include <array>
-#include <cstdlib>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "pbc.h"
 
+#if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
+#include <gdla/contractions/periodic_chi0.hpp>
+#endif
+
 namespace librpa_int
 {
+
+#if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
+class AtomicBasis;
+struct SymmetryContext;
+using GdlaXStars = gdla::contractions::PeriodicPolarizability<double>::XStars;
+
+// The same shell rotations apply to the C-G half-products of chi0 and GW.
+// Return an empty plan on every rank if a local rotation cannot be built.
+GdlaXStars gdla_x_stars(MPI_Comm comm, const SymmetryContext &ctx,
+                        const AtomicBasis &abf, const AtomicBasis &ao,
+                        const std::array<int, 3> &period, const std::vector<bool> &allowed = {});
+#endif
 
 // Earlier packages expose set_symmetry but reject active sectors.
 template <typename Solver, typename = void>
@@ -75,21 +91,6 @@ template <typename Solver>
 GdlaChi0Dispatch gdla_chi0_dispatch(const Solver &, long)
 {
     return {"unavailable", "unavailable"};
-}
-
-// The real G(R) is the real part of a Fourier sum of Hermitian G(k), so
-// G_IJ(R) = G_JI(-R)^T and chi0_AB(R) = chi0_BA(-R)^T. The periodic solver
-// then contracts one block of each chi0 mirror pair and transposes it into the
-// other. LibGDLA reads LIBGDLA_PERIODIC_CHI0_SYMMETRY only when the caller has
-// not chosen, so a value set on all ranks still decides. Call before
-// set_parallel; returns the symmetry for the log.
-template <typename Solver>
-const char *gdla_use_chi0_transpose_symmetry(Solver &solver)
-{
-    if (const char *mode = std::getenv("LIBGDLA_PERIODIC_CHI0_SYMMETRY"))
-        return mode;
-    solver.use_transpose_symmetry();
-    return "transpose";
 }
 
 }  // namespace librpa_int

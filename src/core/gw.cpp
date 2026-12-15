@@ -1823,6 +1823,8 @@ void G0W0::build_spacetime(
         && symmetry_reduces_rspace;
     const bool sigc_band_space_complete =
         rspace_symmetry_has_complete_band_space(mf, -1);
+    const bool use_gf_symmetry = this->use_symmetry_context &&
+        symmetry_allows_gf_reuse(mf, symmetry_ctx, pbc.kfrac_list);
     const bool use_input_sigc_symmetry =
         sigc_rspace_symmetry_available && sigc_band_space_complete;
 #ifdef LIBRPA_USE_LIBGDLA
@@ -1930,7 +1932,22 @@ void G0W0::build_spacetime(
         if (gw_gdla_cplx)
             gw_gdla_cplx->set_symmetry(true, libri_sigc_irreducible_sector);
         else if (gw_gdla)
+        {
             gw_gdla->set_symmetry(true, libri_sigc_irreducible_sector);
+#if __has_include(<gdla/contractions/detail/periodic_gw_stars.hpp>)
+            if (periodic_gdla && use_gf_symmetry && mf.get_n_spins() == 1 && mf.get_n_spinor() == 1 &&
+                atbasis_abf.has_l_shells() && atbasis_wfc.has_l_shells())
+            {
+                const auto allowed = gw_x_symmetry_operations(mf, symmetry_ctx, pbc.kfrac_list);
+                if (!allowed.empty())
+                    global::ofs_myid << "GW C-G spectrum-compatible operations: "
+                                     << std::count(allowed.begin(), allowed.end(), true)
+                                     << "/" << allowed.size() << std::endl;
+                gw_gdla->set_x_stars(gdla_x_stars(
+                    comm_h.comm, symmetry_ctx, atbasis_abf, atbasis_wfc, pbc.period_array, allowed));
+            }
+#endif
+        }
         else
 #endif
         if (use_complex_tensor)
@@ -2215,14 +2232,14 @@ void G0W0::build_spacetime(
                             build_gf_libri_kblacs_para(
                                 mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
                                 ispin, ispinor_bra, ispinor_ket, this->pbc,
-                                this->symmetry_context, this->use_symmetry_context,
+                                this->symmetry_context, use_gf_symmetry,
                                 this->pbc.kfrac_list, taus, Rs_gf, tau_gf_libri_cplx);
                         }
                         else
                         {
                             build_gf_libri_kserial(mf, atbasis_wfc, ispin, ispinor_bra, ispinor_ket, this->pbc,
                                                 this->symmetry_context,
-                                                this->use_symmetry_context,
+                                                use_gf_symmetry,
                                                 this->pbc.kfrac_list,
                                                 taus, IJR_local_gf, tau_gf_libri_cplx);
                         }
@@ -2233,12 +2250,12 @@ void G0W0::build_spacetime(
                             build_gf_libri_kblacs_para(
                                 mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
                                 ispin, ispinor_bra, ispinor_ket, this->pbc,
-                                this->symmetry_context, this->use_symmetry_context,
+                                this->symmetry_context, use_gf_symmetry,
                                 this->pbc.kfrac_list, taus, Rs_gf, tau_gf_libri);
                         else
                             build_gf_libri_kserial(mf, atbasis_wfc, ispin, ispinor_bra, ispinor_ket, this->pbc,
                                                 this->symmetry_context,
-                                                this->use_symmetry_context,
+                                                use_gf_symmetry,
                                                 this->pbc.kfrac_list,
                                                 taus, IJR_local_gf, tau_gf_libri);
                     }
@@ -2286,6 +2303,12 @@ void G0W0::build_spacetime(
                             }
                             align_gdla_signed_blocks(comm_h.comm, natom, use_input_sigc_symmetry, sigma);
                         }
+#if __has_include(<gdla/contractions/detail/periodic_gw_stars.hpp>)
+                        if constexpr (std::is_same_v<std::decay_t<decltype(solver)>, gdla::contractions::GW>)
+                            if (solver.restored_x_blocks())
+                                global::ofs_myid << "LibGDLA GW X stars restored_local_last_call="
+                                                 << solver.restored_x_blocks() << std::endl;
+#endif
                         if (restore_input_sigc_output && !defer_spinor_sigc_restore)
                             for (auto &blocks : sigma)
                                 blocks = restore_symmetry_ao_rspace_tensor_map_gw(

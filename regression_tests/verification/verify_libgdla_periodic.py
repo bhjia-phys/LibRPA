@@ -15,11 +15,14 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 REAL = "g0w0_band_abacus_BN_sym_shrink_libri"
+SPLIT_STARS = "g0w0_aims_Si_sym_libri"
+FULL_SOC = "g0w0_scipy_fourstate_soc_full_native_headwing"
 CASES = (
     REAL,
     "g0w0_band_abacus_BN_soc_libri",
     "g0w0_scipy_fourstate_soc_ibz_native_headwing",
-    "g0w0_scipy_fourstate_soc_full_native_headwing",
+    FULL_SOC,
+    SPLIT_STARS,
 )
 
 
@@ -34,6 +37,11 @@ def prepare(workspace, backend):
         if count != 1:
             raise ValueError("Check parallel_routing in " + str(path))
         data += "\neigensolver_method = scalapack\n"
+        # Exercise the driver switch on both grids. Keep the IBZ spinor
+        # case on its legacy per-stage inputs for compatibility coverage.
+        if name in (REAL, FULL_SOC):
+            data = re.sub(r"(?m)^use_symmetry_(?:exx|gw|rpa)[ \t]*=.*$", "", data)
+            data += "use_symmetry = " + ("t" if name == REAL else "f") + "\n"
         if backend != "CPU":
             data += "use_gpu = t\n"
         path.write_text(data)
@@ -42,7 +50,18 @@ def prepare(workspace, backend):
 def check_dispatch(output, name, backend, paired):
     log = output.read_text()
     required = ["libRPA finished successfully", "LibGDLA periodic chi0 backend=" + backend]
-    if name == REAL:
+    if name in (REAL, FULL_SOC):
+        value = "true" if name == REAL else "false"
+        required += ["use_symmetry_" + stage + " = " + value for stage in ("exx", "gw", "rpa")]
+    if name == FULL_SOC and re.search(r"Reducing .*real-space", log):
+        raise RuntimeError("Unexpected crystal symmetry reduction in " + str(output))
+    if name == SPLIT_STARS:
+        # This producer has inequivalent occupied energies within a star.
+        # Retain output sectors but never reconstruct G or C-G intermediates.
+        for rank in output.parent.glob("librpa_para_*_myid_*.out"):
+            if re.search(r"GF full-grid k-stars:|X stars restored_local_", rank.read_text()):
+                raise RuntimeError("Unexpected star reuse for split occupied states in " + str(rank))
+    if name in (REAL, SPLIT_STARS):
         required += ["LibGDLA periodic EXX backend=" + backend,
                      "LibGDLA periodic CWCG enabled (" + backend,
                      "Reducing chi0 real-space blocks", "Reducing EXX real-space contractions",

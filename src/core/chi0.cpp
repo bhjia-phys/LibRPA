@@ -3,8 +3,6 @@
 #include <omp.h>
 
 #include <algorithm>
-#include <cstring>
-#include <cstdlib>
 #include <limits>
 #include <tuple>
 #include <ctime>
@@ -482,11 +480,11 @@ static std::array<int, 3> canonicalize_chi0_symmetry_R(
 #if defined(LIBRPA_USE_LIBGDLA) && __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
 // X(A,K,V) has an auxiliary and an AO index on A and one AO index on K.
 // Real orbitals use the same transposed shell rotations for both signs.
-using ChiXStars = gdla::contractions::PeriodicPolarizability<double>::XStars;
-static ChiXStars make_chi_x_stars(const SymmetryContext &ctx, const AtomicBasis &abf,
-                                   const AtomicBasis &ao, const std::array<int, 3> &period)
+static GdlaXStars make_gdla_x_stars(const SymmetryContext &ctx, const AtomicBasis &abf,
+                                   const AtomicBasis &ao, const std::array<int, 3> &period,
+                                   const std::vector<bool> &allowed)
 {
-    ChiXStars stars;
+    GdlaXStars stars;
     const auto aux_layouts = abf.build_species_basis_layouts(ctx.atom_to_type);
     const auto ao_layouts = ao.build_species_basis_layouts(ctx.atom_to_type);
     std::map<std::tuple<bool, int, int>, int> axes;
@@ -501,7 +499,7 @@ static ChiXStars make_chi_x_stars(const SymmetryContext &ctx, const AtomicBasis 
                 // Discard only roundoff from the complex-to-real harmonic transform.
                 constexpr double roundoff = 32 * std::numeric_limits<double>::epsilon();
                 if (std::abs(v.imag()) > roundoff)
-                    throw LIBRPA_RUNTIME_ERROR("Complex rotation in a real chi0 X star");
+                    throw LIBRPA_RUNTIME_ERROR("Complex rotation in a real C-G product");
                 return std::abs(v.real()) < roundoff ? 0.0 : v.real();
             });
         }
@@ -523,6 +521,7 @@ static ChiXStars make_chi_x_stars(const SymmetryContext &ctx, const AtomicBasis 
                 // contain a subset of the partner atoms.
                 if (member.full_atom_pair != pair || key(member.full_R) == source) continue;
                 const auto op = member.isym;
+                if (!allowed.empty() && !allowed.at(op)) continue;
                 const int u = axis(true, pair.first, op);
                 const int j = axis(false, pair.second, op);
                 const int p = axis(false, pair.first, op);
@@ -530,6 +529,26 @@ static ChiXStars make_chi_x_stars(const SymmetryContext &ctx, const AtomicBasis 
             }
         }
     }
+    return stars;
+}
+
+GdlaXStars gdla_x_stars(MPI_Comm comm, const SymmetryContext &ctx,
+                        const AtomicBasis &abf, const AtomicBasis &ao,
+                        const std::array<int, 3> &period, const std::vector<bool> &allowed)
+{
+    GdlaXStars stars;
+    int ready = 1;
+    try
+    {
+        stars = make_gdla_x_stars(ctx, abf, ao, period, allowed);
+    }
+    catch (const std::exception &e)
+    {
+        global::ofs_myid << "C-G rotations unavailable: " << e.what() << std::endl;
+        ready = 0;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, comm);
+    if (!ready) return {};
     return stars;
 }
 #endif
@@ -2340,6 +2359,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     const bool chi0_band_space_complete =
         this->n_bands_exclude == 0
         && rspace_symmetry_has_complete_band_space(this->mf, this->nbands_G);
+    const bool use_gf_symmetry = this->use_symmetry_context && !qstar_only_symmetry &&
+        symmetry_allows_gf_reuse(mf, symmetry_context, pbc.kfrac_list);
     const bool use_chi0_rspace_symmetry =
         chi0_rspace_symmetry_available && chi0_band_space_complete && !qstar_only_symmetry;
     if (qstar_only_symmetry && this->use_symmetry_context && comm_h.is_root())
@@ -2479,16 +2500,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         {
             gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
             gdla_periodic_rpa->use_gpu(use_gpu);
-            const char *symmetry = "off";
-            if constexpr (std::is_same_v<Tdata, double>)
-                symmetry = gdla_use_chi0_transpose_symmetry(*gdla_periodic_rpa);
-            else
-                // An off-diagonal spin block is related to the other spin
-                // channel. It has no independent transpose or adjoint mirror.
-                gdla_periodic_rpa->use_transpose_symmetry(false);
+            // Real chi0_AB(R) = chi0_BA(-R)^T independently of crystal symmetry.
+            // Mirroring an off-diagonal spinor block would exchange spin channels.
+            constexpr bool transpose = std::is_same_v<Tdata, double>;
+            gdla_periodic_rpa->use_transpose_symmetry(transpose);
             gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
             printf_comm_root(comm_h, "LibGDLA periodic chi0 backend=%s symmetry=%s scalar=%s\n",
-                             gdla_contraction_device(use_gpu), symmetry,
+                             gdla_contraction_device(use_gpu), transpose ? "transpose" : "off",
                              std::is_same_v<Tdata, double> ? "real" : "spinor");
         }
         else if constexpr (std::is_same_v<Tdata, double>)
@@ -2541,28 +2559,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #if defined(LIBRPA_USE_LIBGDLA) && __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
         if constexpr (std::is_same_v<Tdata, double>)
         {
-            if (gdla_periodic_rpa && mf.get_n_spins() == 1 && mf.get_n_spinor() == 1 &&
+            if (gdla_periodic_rpa && use_gf_symmetry && mf.get_n_spins() == 1 && mf.get_n_spinor() == 1 &&
                 band_mask.empty() && atbasis_wfc.has_l_shells())
             {
-                const char *opt = std::getenv("LIBRPA_CHI0_X_STARS");
-                int enable = opt && std::strcmp(opt, "1") == 0;
-                MPI_Bcast(&enable, 1, MPI_INT, 0, comm_h.comm);
-                if (enable)
-                {
-                    ChiXStars stars;
-                    int ready = 1;
-                    try
-                    {
-                        stars = make_chi_x_stars(symmetry_context, abf_Cs, atbasis_wfc, period_array);
-                    }
-                    catch (const std::exception &e)
-                    {
-                        global::ofs_myid << "chi0 X stars unavailable: " << e.what() << std::endl;
-                        ready = 0;
-                    }
-                    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, comm_h.comm);
-                    if (ready) gdla_periodic_rpa->set_x_stars(std::move(stars));
-                }
+                gdla_periodic_rpa->set_x_stars(gdla_x_stars(
+                    comm_h.comm, symmetry_context, abf_Cs, atbasis_wfc, period_array));
             }
         }
 #endif
@@ -2730,7 +2731,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         build_gf_Rt_libri_kblacs_para(
                             this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
                             isp, is1, is2, this->pbc, this->symmetry_context,
-                            this->use_symmetry_context, this->pbc.kfrac_list, Rs_gf, tau,
+                            use_gf_symmetry,
+                            this->pbc.kfrac_list, Rs_gf, tau,
                             gf_po_libri, this->band_mask);
                         global::profiler.start("chi0_gf_neg_entry_wait", LIBRPA_VERBOSE_DEBUG);
                         comm_h.barrier();
@@ -2738,7 +2740,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         build_gf_Rt_libri_kblacs_para(
                             this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
                             isp, is1, is2, this->pbc, this->symmetry_context,
-                            this->use_symmetry_context, this->pbc.kfrac_list, Rs_gf, -tau,
+                            use_gf_symmetry,
+                            this->pbc.kfrac_list, Rs_gf, -tau,
                             gf_ne_libri, this->band_mask);
                     }
                     else
@@ -2746,12 +2749,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         build_gf_Rt_libri_serial(
                             this->mf, this->band_mask, this->band_selection_, this->atbasis_wfc,
                             isp, is1, is2, this->pbc, this->symmetry_context,
-                            this->use_symmetry_context && !this->qstar_only_symmetry,
+                            use_gf_symmetry,
                             this->pbc.kfrac_list, this->IJRs_gf_local, tau, gf_po_libri);
                         build_gf_Rt_libri_serial(
                             this->mf, this->band_mask, this->band_selection_, this->atbasis_wfc,
                             isp, is1, is2, this->pbc, this->symmetry_context,
-                            this->use_symmetry_context && !this->qstar_only_symmetry,
+                            use_gf_symmetry,
                             this->pbc.kfrac_list, this->IJRs_gf_local, -tau, gf_ne_libri);
                     }
                     // LibRI contracts both Gs in the same AO/translation ordering.

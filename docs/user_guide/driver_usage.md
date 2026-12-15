@@ -89,9 +89,20 @@ prefix_coul_full = coulomb_mat_alt
 prefix_coul_cut = coulomb_cut_alt
 ```
 
-If `stru_out` contains symmetry operations, the driver builds a symmetry context from
-the structure, basis metadata, and k-point grids. Runtime `use_symmetry_*` switches
-then decide whether calculation paths use that context.
+### Crystal symmetry
+
+Set `use_symmetry = t` in `librpa.in` to use crystal symmetry for EXX, RPA/χ₀
+and GW. The driver builds the symmetry context from operations in `stru_out`,
+basis metadata and k-point grids. The selected stages automatically use
+eligible reductions, including LibGDLA χ₀ and GW intermediate reuse and
+scalar full-grid k-star reconstruction. Supply orbitals and RI data consistent
+with those operations.
+
+Use `use_symmetry = f` for a full-grid calculation without crystal symmetry.
+This requires full input data when the calculation would otherwise restore
+missing k points. The global setting overrides all three stage switches.
+Existing inputs without it keep their per-stage behavior. The default
+is off.
 
 ### QSGW with an optional band path
 
@@ -153,9 +164,7 @@ g0w0_fn_rr = OUT.ABACUS/data-rR-sparse.csr
 g0w0_hr_unit = Ry
 g0w0_rr_unit = Bohr
 use_kpara_scf_eigvec = false
-use_symmetry_rpa = false
-use_symmetry_gw = false
-use_symmetry_exx = false
+use_symmetry = false
 ```
 
 Native velocity requires `replace_w_head = true`. For options 3 and 53 the

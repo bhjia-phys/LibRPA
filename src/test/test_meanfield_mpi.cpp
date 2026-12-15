@@ -645,6 +645,24 @@ static MeanField build_two_atom_full_bz_meanfield_from_kstar(bool time_reversal)
     return mf_full;
 }
 
+static void test_gw_x_star_selection()
+{
+    auto ctx = build_two_atom_swap_kstar_context();
+    ctx.rspace_operations.push_back(SpaceGroupSymOp::INVERSE);
+    auto &star = ctx.kstars.front();
+    const std::vector<Vector3_Order<double>> ks{{0.25, 0., 0.}, {-0.25, 0., 0.}};
+    star.k_ibz = star.members[0].k_bz = ks[0];
+    star.members[1].k_bz = ks[1];
+    star.members[1].spatial_isym = 1;
+    auto mf = build_two_atom_full_bz_meanfield_from_kstar(false);
+    assert(gw_x_symmetry_operations(mf, ctx, ks) == std::vector<bool>({true, true}));
+    // The occupied star remains intact. A virtual splitting only rules out
+    // the inversion for real-space C-G products shared between time signs.
+    mf.get_eigenvals()[0](1, 1) += 1e-7;
+    assert(symmetry_allows_gf_reuse(mf, ctx, ks));
+    assert(gw_x_symmetry_operations(mf, ctx, ks) == std::vector<bool>({true, false}));
+}
+
 static void test_gf_full_grid_representatives(bool antiunitary)
 {
     if (size_global != 1 && size_global != 2 && size_global != 4) return;
@@ -675,26 +693,23 @@ static void test_gf_full_grid_representatives(bool antiunitary)
                             assert(std::abs(result.at(tau).at(r)(i, j)
                                             - expected.at(tau).at(r)(i, j)) < 1e-12);
         };
-        const auto *old = std::getenv("LIBRPA_GF_FULL_KSTARS");
-        const std::string previous = old ? old : "";
-        // Deliberately change a non-representative wavefunction. The fast
-        // path must not use it, and check mode must detect the mismatch.
-        mf.get_eigenvectors()[0][0][1](0, 0) += cplxdb{0.3, 0.2};
-        setenv("LIBRPA_GF_FULL_KSTARS", "1", 1);
+        assert(symmetry_allows_gf_reuse(mf, ctx, ks));
+        mf.get_eigenvals()[0](1, 0) += 0.01;
+        assert(!symmetry_allows_gf_reuse(mf, ctx, ks));
+        mf.get_eigenvals()[0](1, 0) = mf.get_eigenvals()[0](0, 0);
+        mf.get_weight()[0](1, 0) = 0.5;
+        assert(!symmetry_allows_gf_reuse(mf, ctx, ks));
+        mf.get_weight()[0](1, 0) = 1.0;
         compare(direct);
-        const auto changed = mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, taus, Rs);
-        setenv("LIBRPA_GF_FULL_KSTARS", "check", 1);
-        compare(changed);
+        // With equivalent spectra the second wavefunction is never read.
+        mf.get_eigenvectors()[0][0][1](0, 0) += cplxdb{0.3, 0.2};
+        compare(direct);
         // Breaking the virtual spectrum requires a second source for
         // the pair. Its own Bloch phase and antiunitary map must cancel.
-        setenv("LIBRPA_GF_FULL_KSTARS", "1", 1);
-        const double saved = mf.get_eigenvals()[0](1, 1);
         mf.get_eigenvals()[0](1, 1) += 0.01;
-        compare(mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, taus, Rs));
-        mf.get_eigenvals()[0](1, 1) = saved;
-        unsetenv("LIBRPA_GF_FULL_KSTARS");
-        compare(changed);
-        if (old) setenv("LIBRPA_GF_FULL_KSTARS", previous.c_str(), 1);
+        assert(symmetry_allows_gf_reuse(mf, ctx, ks));
+        compare(get_gf_cplx_imagtimes_Rs_kblacs_para(
+            0, 0, 0, mf, ks, taus, Rs, context, desc, desc));
     }
     MPI_Comm_free(&comm);
 }
@@ -1310,6 +1325,7 @@ int main (int argc, char *argv[])
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc();
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(true);
     test_dm_gf_kblacs_para_redistributed_full_wfc();
+    test_gw_x_star_selection();
     test_gf_full_grid_representatives(false);
     test_gf_full_grid_representatives(true);
     test_dmat_kblacs_reduced_kstar_matches_symmetry_restore();

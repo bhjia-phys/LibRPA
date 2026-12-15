@@ -14,40 +14,55 @@ the contraction. This preserves the operation, spin and gauge of every
 restored image. The standalone finite-image builder still returns the
 unfolded representatives.
 
-### Testing irreducible X intermediates in periodic χ₀
+The driver keyword `use_symmetry` sets the EXX, RPA and GW switches
+together. Each stage enables the following reductions automatically when
+its symmetry switch is on and the input supports them. For a direct
+reference, run the full grid with `use_symmetry = f` and the same tolerances.
+Use a full-grid dataset for this comparison so the reference has all the
+wavefunctions it needs.
 
-Set `LIBRPA_CHI0_X_STARS=1` to reuse X half-products in a symmetry-enabled
-LibGDLA calculation with real scalar orbitals, one spin, complete unmasked
-bands and AO and auxiliary shell layouts. This requires a LibGDLA build
-with `set_x_stars`. The default computes every required X directly.
-For a fixed atom pair the ABF, partner AO and local AO axes transform
-with transposed real shell rotations. Missing representatives, different
-atom pairs and sources in other memory batches retain direct products.
+Full-grid scalar reuse requires identical occupations and occupied
+eigenvalues within `1e-11` Ha throughout each star. When this check fails,
+LibRPA keeps the original Green functions and direct C-G products while
+retaining the existing output-sector reductions. Input files containing
+only irreducible k points still use their usual reconstruction.
+
+### Irreducible X intermediates in periodic χ₀ and GW
+
+LibGDLA can reuse X half-products with real scalar orbitals, one spin,
+complete unmasked bands and AO and auxiliary shell layouts. This requires
+a LibGDLA build with `set_x_stars`. For a fixed atom pair the ABF, partner
+AO and local AO axes transform with transposed real shell rotations.
+Missing representatives, different atom pairs and sources in other memory
+batches retain direct products.
 
 Inspect `LibGDLA chi0 X stars restored_local_both_signs` in each rank log.
-The count includes both signs and may be replicated across ranks. Compare
-with this variable unset on the same inputs. Screening and symmetry errors
-in the original C or G matrices can affect the reconstructed products.
-The Green's function check below tests a different operation.
+The count includes both signs and may be replicated across ranks. Screening
+and symmetry errors in C or G can affect reconstructed products.
 
-### Testing full-grid Green's functions with irreducible k points
+The real periodic GW solver also reuses C-G products when it supports
+`set_x_stars`. Its shared plan covers both time signs. On a full grid it
+checks each rotation against all bands, including empty states, and drops
+rotations that map a k point outside its star or violate the spectral
+tolerance `1e-11 * max(1, |E|, |E'|)` in Hartree. Inspect
+`GW C-G spectrum-compatible operations` and `LibGDLA GW X stars
+restored_local_last_call`. The latter counts local reconstructions in the
+last solver call, including recomputation across GPU slices. The CPU solver
+requires a local source. Compact GPU panels require it in the same slice.
 
-`LIBRPA_GF_FULL_KSTARS` is a process environment variable. The default
-uses the supplied full grid. For a symmetry-enabled scalar kBLACS run
-with one spin, one process per k-point matrix, AO shell layouts, unmasked
-bands and a complete reduced star mapping, the following modes are available.
+A small error in a C-G product does not bound the error of a quasiparticle
+root after analytic continuation. Check the full spectrum as well as the
+band edges. For a numerical audit, compare each restored tile with a
+direct contraction of the same screened inputs before using it in GW.
 
-- `check` evaluates both paths. It compares every requested complex AO
-  matrix over all ranks and falls back to the direct result for that call
-  if a difference is nonfinite or exceeds `1e-10` in absolute value.
-  Inspect `GF full-grid k-star check` in the rank logs for both signs
-  and all times. This mode includes duplicate work.
-- `1` uses the representative products without a comparison. Use it only
-  after checking the same input, settings and gauge. Symmetry-related
-  eigenvalues, occupations and AO products must agree. A complete grid
-  alone cannot establish this property.
+### Full-grid Green's functions with irreducible k points
 
-Both modes subdivide the crystal stars using the input occupations and
+The scalar kBLACS path uses representatives for one spin, one process
+per k-point matrix, AO shell layouts, complete unmasked bands and a
+complete reduced star mapping. The input AO products must respect the
+declared symmetry. The cRPA q-star-only route keeps the original grid.
+
+The algorithm subdivides the crystal stars using the input occupations and
 eigenvalues. Members must have identical occupations and agree within
 `1e-11` Ha on each band contributing to the requested time signs. A paired
 call checks the union of both sign selections. Read `representatives` and
