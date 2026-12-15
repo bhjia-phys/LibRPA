@@ -37,6 +37,7 @@
 #include "../utils/profiler.h"
 #include "../utils/utils_mem.h"
 #include "symmetry_context.h"
+#include "sparse_symmetry_rotation.h"
 #include "atomic_basis.h"
 #include "meanfield_mpi.h"
 #include "pbc.h"
@@ -558,24 +559,7 @@ static bool can_use_chi0_rspace_symmetry(
     return symmetry_ctx.count_irreducible_blocks() < n_full_blocks;
 }
 
-template <typename Tdata>
-static RI::Tensor<Tdata> convert_complex_matrix_to_libri_tensor_chi0(
-    const ComplexMatrix &matrix)
-{
-    RI::Tensor<Tdata> tensor(
-        {static_cast<std::size_t>(matrix.nr), static_cast<std::size_t>(matrix.nc)});
-    for (int row = 0; row != matrix.nr; ++row)
-    {
-        for (int col = 0; col != matrix.nc; ++col)
-        {
-            if constexpr (std::is_same<Tdata, std::complex<double>>::value)
-                tensor(row, col) = matrix(row, col);
-            else
-                tensor(row, col) = matrix(row, col).real();
-        }
-    }
-    return tensor;
-}
+using Chi0Rotations = std::map<std::pair<int, int>, SparseSymmetryRotation>;
 
 template <typename Tdata>
 static Chi0CollectMap<Tdata> restore_symmetry_abf_rspace_tensor_map_chi0(
@@ -584,7 +568,8 @@ static Chi0CollectMap<Tdata> restore_symmetry_abf_rspace_tensor_map_chi0(
     const symmetry_rspace_sector_stars_t &sector_stars,
     const AtomicBasis &abf_basis,
     const std::array<int, 3> &period,
-    const std::vector<atpair_t> &target_atpairs)
+    const std::vector<atpair_t> &target_atpairs,
+    Chi0Rotations &rotations)
 {
     Chi0CollectMap<Tdata> tensors_full;
     const std::set<atpair_t> target_set(target_atpairs.begin(), target_atpairs.end());
@@ -592,6 +577,26 @@ static Chi0CollectMap<Tdata> restore_symmetry_abf_rspace_tensor_map_chi0(
         return tensors_full;
 
     const auto abf_layouts = abf_basis.build_species_basis_layouts(symmetry_ctx.atom_to_type);
+    // L = T_i^T, R = T_j^T, so L X R^dagger = T_i^T X conj(T_j).
+    const auto rotation = [&](atom_t atom, int isym) -> const SparseSymmetryRotation & {
+        const int type = symmetry_ctx.atom_to_type.at(atom);
+        const auto key = std::make_pair(type, isym);
+        auto it = rotations.find(key);
+        if (it == rotations.end())
+            it = rotations.try_emplace(
+                key, symmetry_ctx.get_rotation_matrix(abf_layouts, type, isym), true).first;
+        return it->second;
+    };
+    struct Task
+    {
+        const Tdata *input;
+        Tdata *output;
+        const SparseSymmetryRotation *left;
+        const SparseSymmetryRotation *right;
+        bool conjugate;
+    };
+    std::vector<Task> tasks;
+    std::size_t max_cols = 0;
     for (const auto &i_entry : tensors_ir)
     {
         const auto ir_I = static_cast<atom_t>(i_entry.first);
@@ -613,22 +618,19 @@ static Chi0CollectMap<Tdata> restore_symmetry_abf_rspace_tensor_map_chi0(
                 throw LIBRPA_RUNTIME_ERROR(oss.str());
             }
 
-            const ComplexMatrix chi0_ir = convert_libri_tensor_to_complex_matrix(
-                jr_entry.second, abf_basis.get_atom_nb(ir_I), abf_basis.get_atom_nb(ir_J));
+            const auto &input = jr_entry.second;
+            const auto nr = abf_basis.get_atom_nb(ir_I);
+            const auto nc = abf_basis.get_atom_nb(ir_J);
+            if (input.shape.size() != 2 || input.shape[0] != nr || input.shape[1] != nc)
+                throw LIBRPA_RUNTIME_ERROR("Incompatible chi0 tensor dimensions during restore");
             for (const auto &restore_member : pair_iter->second.at(ir_R))
             {
                 if (target_set.count(restore_member.full_atom_pair) == 0)
                     continue;
-                ComplexMatrix chi0_full = rotate_symmetry_rspace_block(
-                    symmetry_ctx, abf_layouts, restore_member.isym, ir_I, ir_J, chi0_ir);
-                // Charge-channel response under an antiunitary (g, U_s, eta=1)
-                // operation: the spin trace cancels U_s and the orbital-rotated
-                // block is complex conjugated (bosonic imaginary-time/frequency
-                // convention, same as the dense Wc q-star TR handling).
-                if (symmetry_rspace_restore_member_is_antiunitary(symmetry_ctx, restore_member))
-                {
-                    chi0_full = conj(chi0_full);
-                }
+                const auto &left = rotation(ir_I, restore_member.isym);
+                const auto &right = rotation(ir_J, restore_member.isym);
+                if (as_size(left.size()) != nr || as_size(right.size()) != nc)
+                    throw LIBRPA_RUNTIME_ERROR("Incompatible chi0 rotation dimensions");
                 auto &target = tensors_full[as_int(restore_member.full_atom_pair.first)][{
                     as_int(restore_member.full_atom_pair.second),
                     {restore_member.full_R.x,
@@ -639,7 +641,35 @@ static Chi0CollectMap<Tdata> restore_symmetry_abf_rspace_tensor_map_chi0(
                     throw LIBRPA_RUNTIME_ERROR(
                         "Duplicate full-sector chi0 block appears during symmetry restore");
                 }
-                target = convert_complex_matrix_to_libri_tensor_chi0<Tdata>(chi0_full);
+                target = RI::Tensor<Tdata>({nr, nc});
+                max_cols = std::max(max_cols, nc);
+                tasks.push_back({input.ptr(), target.ptr(), &left, &right,
+                    symmetry_rspace_restore_member_is_antiunitary(symmetry_ctx, restore_member)});
+            }
+        }
+    }
+
+    // Allocate and validate the maps before the parallel region. Each
+    // destination block has one writer and all source tensors stay alive.
+    const bool parallel = tasks.size() > 1 && max_cols >= 32;
+    std::vector<cplxdb> scratch(max_cols * (parallel ? omp_get_max_threads() : 1));
+    #pragma omp parallel for schedule(dynamic) if(parallel)
+    for (std::size_t k = 0; k < tasks.size(); ++k)
+    {
+        const auto &task = tasks[k];
+        const auto nc = task.right->size();
+        auto *row = scratch.data() + omp_get_thread_num() * max_cols;
+        for (int i = 0; i < task.left->size(); ++i)
+        {
+            task.left->multiply_row(i, task.input, nc, row);
+            for (int j = 0; j < nc; ++j)
+            {
+                const auto value = task.right->multiply_adjoint_column(row, j);
+                // The spin trace leaves a conjugation for antiunitary operations.
+                if constexpr (std::is_same_v<Tdata, cplxdb>)
+                    task.output[static_cast<std::size_t>(i) * nc + j] = task.conjugate ? std::conj(value) : value;
+                else
+                    task.output[static_cast<std::size_t>(i) * nc + j] = value.real();
             }
         }
     }
@@ -2375,22 +2405,34 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     global::profiler.start("chi0_libri_routing_set_parallel");
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::Polarizability> gdla_rpa;
-    std::optional<gdla::contractions::PeriodicPolarizability<double>> gdla_periodic_rpa;
+    using PeriodicChi0 = gdla::contractions::PeriodicPolarizability<Tdata>;
+    std::optional<PeriodicChi0> gdla_periodic_rpa;
     std::optional<GdlaChi0Dispatch> last_gdla_chi0_dispatch;
     if (request_gdla)
     {
-        if constexpr (std::is_same_v<Tdata, double>)
+        const bool image_resolved = gdla_periodic_grid(pbc) ||
+                                    (gdla_gamma_grid(pbc) &&
+                                     (!std::is_same_v<Tdata, double> || use_chi0_rspace_symmetry));
+        if (image_resolved && natoms > 0 &&
+            (!use_chi0_rspace_symmetry || gdla_output_sectors<PeriodicChi0>))
         {
-            if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_periodic_grid(pbc))
-            {
-                gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
-                gdla_periodic_rpa->use_gpu(use_gpu);
-                const char *symmetry = gdla_use_chi0_transpose_symmetry(*gdla_periodic_rpa);
-                gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
-                printf_comm_root(comm_h, "LibGDLA periodic chi0 backend=%s symmetry=%s\n",
-                                 gdla_contraction_device(use_gpu), symmetry);
-            }
-            else if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_gamma_grid(pbc))
+            gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
+            gdla_periodic_rpa->use_gpu(use_gpu);
+            const char *symmetry = "off";
+            if constexpr (std::is_same_v<Tdata, double>)
+                symmetry = gdla_use_chi0_transpose_symmetry(*gdla_periodic_rpa);
+            else
+                // An off-diagonal spin block is related to the other spin
+                // channel. It has no independent transpose or adjoint mirror.
+                gdla_periodic_rpa->use_transpose_symmetry(false);
+            gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
+            printf_comm_root(comm_h, "LibGDLA periodic chi0 backend=%s symmetry=%s scalar=%s\n",
+                             gdla_contraction_device(use_gpu), symmetry,
+                             std::is_same_v<Tdata, double> ? "real" : "spinor");
+        }
+        else if constexpr (std::is_same_v<Tdata, double>)
+        {
+            if (!use_chi0_rspace_symmetry && natoms > 0 && gdla_gamma_grid(pbc))
             {
                 gdla_rpa.emplace();
                 gdla_rpa->use_atom_pairs(atom_nw, abf_Cs.get_atom_nb_map<int>());
@@ -2418,12 +2460,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         {
             if (gdla_rpa)
                 return operation(*gdla_rpa);
-            if (gdla_periodic_rpa)
-                return operation(*gdla_periodic_rpa);
         }
+        if (gdla_periodic_rpa)
+            return operation(*gdla_periodic_rpa);
 #endif
         return operation(rpa);
     };
+    Chi0Rotations chi0_rotations;
     const auto libri_chi0_irreducible_sector =
         use_chi0_rspace_symmetry ? convert_symmetry_irreducible_sector_to_libri_chi0(
                                        this->symmetry_context.irreducible_sector, period_array)
@@ -2433,7 +2476,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         if (comm_h.is_root())
             global::lib_printf(
                 "Reducing chi0 real-space blocks with symmetry irreducible sectors\n");
-        rpa.set_symmetry(true, libri_chi0_irreducible_sector);
+        with_chi0_solver([&](auto &solver) { solver.set_symmetry(true, libri_chi0_irreducible_sector); });
     }
     // The solvers produce chi0s on the same full communicator. The q/uhap
     // split narrows the requested atom pairs first; once Cs/Gs are scoped to the
@@ -2483,7 +2526,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 data_libri[I][JR] = RI::Global_Func::convert<Tdata>(C);
             }
         }
-        rpa.set_Cs(data_libri, libri_threshold_C);
+        with_chi0_solver([&](auto &solver) { solver.set_Cs(data_libri, libri_threshold_C); });
     }
     else
         with_chi0_solver([&](auto &solver) { solver.set_Cs(Cs.data_libri, libri_threshold_C); });
@@ -2818,7 +2861,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 chi0s_IJR = restore_symmetry_abf_rspace_tensor_map_chi0<Tdata>(
                     chi0s_IJR, this->symmetry_context,
                     this->symmetry_context.rspace_sector_stars,
-                    abf_Cs, period_array, atpairs_chi0);
+                    abf_Cs, period_array, atpairs_chi0, chi0_rotations);
                 profiler.stop("chi0_libri_routing_symmetry_restore_R");
             }
 
@@ -2920,7 +2963,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 it_freq_R->second = restore_symmetry_abf_rspace_tensor_map_chi0<Tdata>(
                     it_freq_R->second, this->symmetry_context,
                     this->symmetry_context.rspace_sector_stars,
-                    abf_Cs, period_array, atpairs_chi0);
+                    abf_Cs, period_array, atpairs_chi0, chi0_rotations);
                 profiler.stop("chi0_libri_routing_symmetry_restore_R");
             }
             if constexpr (std::is_same_v<Tdata, double>)

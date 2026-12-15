@@ -629,7 +629,8 @@ void assert_dense_wq_rspace_maps_close(
     }
 }
 
-void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandler &blacs_h)
+void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandler &blacs_h,
+                                                         int block_size)
 {
     const auto pbc_full = make_wq_full_pbc();
     const auto pbc_sym = make_wq_reduced_pbc();
@@ -642,7 +643,7 @@ void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandl
     const auto layouts = basis_abf.build_species_basis_layouts(ctx.atom_to_type);
     const std::map<atom_t, size_t> atom_nabf{{0, 1}, {1, 1}};
     ArrayDesc ad_Wc(blacs_h);
-    ad_Wc.init(2, 2, 2, 2, 0, 0);
+    ad_Wc.init(2, 2, block_size, block_size, 0, 0);
 
     const auto gamma_blocks = scalar_wq_to_blocks({
         {0, {{0, {1.5, 0.0}}, {1, {0.4, 0.0}}}},
@@ -665,6 +666,15 @@ void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandl
     wq_full[freq][pbc_full.klist.at(2)] =
         dense_wq_from_scalar_blocks(inversion_minus_blocks, ad_Wc);
 
+    // Reuse the rotation at another frequency, never the source values.
+    for (auto *data : {&wq_sym, &wq_full})
+        for (const auto &[q, block] : data->at(freq))
+        {
+            auto scaled = block.copy();
+            scaled *= 1.75;
+            (*data)[0.75][q] = std::move(scaled);
+        }
+
     const auto expected = librpa_int::FT_Wc_freq_q(
         librpa_int::global::mpi_comm_global_h, wq_full, pbc_full, false);
     const auto actual = librpa_int::FT_Wc_freq_q(
@@ -672,6 +682,33 @@ void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandl
         &qpoint_view, &ctx, &basis_abf, &ad_Wc);
 
     assert_dense_wq_rspace_maps_close(actual, expected);
+}
+
+void test_dense_wq_antiunitary_restore(const BlacsCtxtHandler &blacs_h)
+{
+    const auto pbc = make_wq_reduced_pbc();
+    const auto ctx = make_single_atom_antiunitary_context(pbc);
+    const auto view = build_symmetry_qpoint_view(ctx, pbc, true);
+    AtomicBasis abf(std::vector<std::size_t>{1});
+    abf.set_l_shells({{0}});
+    ArrayDesc desc(blacs_h);
+    desc.init(1, 1, 1, 1, 0, 0);
+    std::map<Vector3_Order<double>, Matz> source;
+    for (const auto &q : view.representatives)
+    {
+        auto block = Matz(desc.m_loc(), desc.n_loc(), MAJOR::COL);
+        if (desc.is_src())
+            block(0, 0) = {2.1, -0.7};
+        source[q] = std::move(block);
+    }
+    const auto full = restore_symmetry_dense_wq_map(source, pbc, view, ctx, abf, desc);
+    if (full.size() != 3)
+        throw std::runtime_error("Incomplete dense antiunitary q star");
+    if (desc.is_src())
+    {
+        assert_complex_close(full.at(pbc.klist_full.at(1))(0, 0), {2.1, -0.7}, 1e-12);
+        assert_complex_close(full.at(pbc.klist_full.at(2))(0, 0), {2.1, 0.7}, 1e-12);
+    }
 }
 
 void test_dense_wc_real_ct_matches_complex_real_part(const MAJOR major = MAJOR::COL,
@@ -1879,7 +1916,9 @@ int main(int argc, char *argv[])
         test_wq_to_wr_symmetry_reduced_q_matches_full_bz();
         test_wq_to_wr_antiunitary_member_conjugates();
         test_wq_to_wr_symmetry_collective_handles_empty_local_rank();
-        test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h);
+        test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 2);
+        test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 1);
+        test_dense_wq_antiunitary_restore(blacs_h);
 #ifdef LIBRPA_USE_DDLA
         blacs_h.init_ddla_handle(ddla::DdlaBackend::CPU);
 #endif

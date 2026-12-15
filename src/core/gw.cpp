@@ -63,6 +63,7 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #include <optional>
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
+#include "gdla_signed_blocks.h"
 #endif
 
 namespace librpa_int
@@ -1798,26 +1799,6 @@ void G0W0::build_spacetime(
     const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
 
     global::profiler.start("g0w0_build_spacetime_2", "Setup LibRI G0W0 object and C data");
-    if (use_complex_tensor)
-    {
-        const bool libri_gpu = configure_libri_contraction_device(gw_libri_cplx.lri, atom_nw, use_gpu);
-        printf_comm_root(comm_h, "LibRI CWCG backend=%s\n", libri_gpu ? "GPU" : "CPU");
-        gw_libri_cplx.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
-        ztensor_map data_libri;
-        for (const auto &I_JR_C : LRI_Cs.data_libri)
-        {
-            const auto I = I_JR_C.first;
-            for (const auto &JR_C : I_JR_C.second)
-            {
-                const auto J = JR_C.first.first;
-                const auto R = JR_C.first.second;
-                const auto &C = JR_C.second;
-                auto JR = std::pair<int, std::array<int, 3>>(J, R);
-                data_libri[I][JR] = RI::Global_Func::convert<cplxdb>(C);
-            }
-        }
-        gw_libri_cplx.set_Cs(data_libri, this->libri_threshold_C);
-    }
     const auto &symmetry_ctx = this->symmetry_context;
     const auto wfc_layouts = atbasis_wfc.build_species_basis_layouts(symmetry_ctx.atom_to_type);
     const auto n_full_rspace_blocks =
@@ -1841,27 +1822,37 @@ void G0W0::build_spacetime(
         sigc_rspace_symmetry_available && sigc_band_space_complete;
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::GW> gw_gdla;
+    using SpinorGW = gdla::contractions::PeriodicGW<cplxdb>;
+    std::optional<SpinorGW> gw_gdla_cplx;
     std::optional<bool> last_gdla_cwcg_paired;
     const bool periodic_gdla = gdla_periodic_grid(pbc);
     if (parallel_routing == LIBRPA_ROUTING_LIBGDLA)
     {
         const auto time_nodes = tfg.get_time_nodes();
         const bool supported = (periodic_gdla || gdla_gamma_grid(pbc))
-                            && !use_complex_tensor && !use_input_sigc_symmetry && natom > 0
+                            && natom > 0
+                            && (!use_input_sigc_symmetry ||
+                                (use_complex_tensor ? gdla_output_sectors<SpinorGW>
+                                                    : gdla_output_sectors<gdla::contractions::GW>))
                             && std::all_of(time_nodes.begin(), time_nodes.end(), [](double t) { return t > 0.0; });
-        if (supported)
+        if (supported && use_complex_tensor)
+        {
+            gw_gdla_cplx.emplace(atom_nw, atbasis_abf.get_atom_nb_map<int>());
+            gw_gdla_cplx->use_gpu(use_gpu);
+            gw_gdla_cplx->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+            printf_comm_root(comm_h, "LibGDLA periodic spinor CWCG enabled (%s, %d MPI ranks)\n",
+                             gdla_contraction_device(use_gpu), comm_h.nprocs);
+        }
+        else if (supported)
         {
             gw_gdla.emplace();
             const auto naux = atbasis_abf.get_atom_nb_map<int>();
             gw_gdla->use_gpu(use_gpu);
-            if (periodic_gdla || (use_gpu && comm_h.nprocs > 1))
-                gw_gdla->use_atom_pairs(atom_nw, naux);
-            else
-                gw_gdla->use_dense_blocks(atom_nw, naux);
-            if (!periodic_gdla && !use_gpu)
+            gdla_gw_layout(*gw_gdla, atom_nw, naux, use_input_sigc_symmetry,
+                           periodic_gdla || (use_gpu && comm_h.nprocs > 1));
+            if (!periodic_gdla && !use_input_sigc_symmetry && !use_gpu)
                 configure_gdla_cpu_panels(*gw_gdla, 0);
             gw_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
-            gw_gdla->set_symmetry(false, {});
             gw_gdla->set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
             printf_comm_root(comm_h, "LibGDLA %s CWCG enabled (%s, %d MPI ranks)\n",
                              periodic_gdla ? "periodic" : "Gamma",
@@ -1879,6 +1870,37 @@ void G0W0::build_spacetime(
         printf_comm_root(comm_h, "LibRI CWCG backend=%s\n", libri_gpu ? "GPU" : "CPU");
         gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
         gw_libri.set_Cs(LRI_Cs.data_libri, this->libri_threshold_C);
+    }
+
+    if (use_complex_tensor)
+    {
+#ifdef LIBRPA_USE_LIBGDLA
+        if (!gw_gdla_cplx)
+#endif
+        {
+            const bool libri_gpu = configure_libri_contraction_device(gw_libri_cplx.lri, atom_nw, use_gpu);
+            printf_comm_root(comm_h, "LibRI CWCG backend=%s\n", libri_gpu ? "GPU" : "CPU");
+            gw_libri_cplx.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+        }
+        ztensor_map data_libri;
+        for (const auto &I_JR_C : LRI_Cs.data_libri)
+        {
+            const auto I = I_JR_C.first;
+            for (const auto &JR_C : I_JR_C.second)
+            {
+                const auto J = JR_C.first.first;
+                const auto R = JR_C.first.second;
+                const auto &C = JR_C.second;
+                auto JR = std::pair<int, std::array<int, 3>>(J, R);
+                data_libri[I][JR] = RI::Global_Func::convert<cplxdb>(C);
+            }
+        }
+#ifdef LIBRPA_USE_LIBGDLA
+        if (gw_gdla_cplx)
+            gw_gdla_cplx->set_Cs(data_libri, this->libri_threshold_C);
+        else
+#endif
+            gw_libri_cplx.set_Cs(data_libri, this->libri_threshold_C);
     }
 
     if (sigc_rspace_symmetry_available && !sigc_band_space_complete && comm_h.is_root())
@@ -1900,20 +1922,22 @@ void G0W0::build_spacetime(
     {
         gw_libri.set_symmetry(false, {});
         gw_libri_cplx.set_symmetry(false, {});
+        printf_comm_root(comm_h, "Reducing GW real-space self-energy outputs with symmetry irreducible sectors\n");
+#ifdef LIBRPA_USE_LIBGDLA
+        if (gw_gdla_cplx)
+            gw_gdla_cplx->set_symmetry(true, libri_sigc_irreducible_sector);
+        else if (gw_gdla)
+            gw_gdla->set_symmetry(true, libri_sigc_irreducible_sector);
+        else
+#endif
         if (use_complex_tensor)
         {
-            printf_comm_root(
-                comm_h,
-                "Reducing GW real-space self-energy outputs with symmetry irreducible sectors\n");
             gw_libri_cplx.lri.filter_atom =
                 std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
                     gw_libri_cplx.lri.period, libri_sigc_irreducible_sector);
         }
         else
         {
-            printf_comm_root(
-                comm_h,
-                "Reducing GW real-space self-energy outputs with symmetry irreducible sectors\n");
             gw_libri.lri.filter_atom =
                 std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, double>>(
                     gw_libri.lri.period, libri_sigc_irreducible_sector);
@@ -1974,7 +1998,12 @@ void G0W0::build_spacetime(
             {
                 n_obj_wc_libri += w.second.size();
             }
-            gw_libri_cplx.set_Ws(Wc_libri, this->libri_threshold_Wc);
+#ifdef LIBRPA_USE_LIBGDLA
+            if (gw_gdla_cplx)
+                gw_gdla_cplx->set_Ws(Wc_libri, this->libri_threshold_Wc);
+            else
+#endif
+                gw_libri_cplx.set_Ws(Wc_libri, this->libri_threshold_Wc);
             if (it != tau_Wc_libri_cplx.end()) tau_Wc_libri_cplx.erase(it);
         }
         else
@@ -2230,41 +2259,59 @@ void G0W0::build_spacetime(
                     }
 
 #ifdef LIBRPA_USE_LIBGDLA
-                    if (gw_gdla)
-                    {
+                    auto contract_signed = [&](auto &solver, const auto &greens, auto &positive, auto &negative) {
+                        using Blocks = std::decay_t<decltype(positive)>;
                         const std::array<std::string, 2> signs{"positive", "negative"};
                         global::profiler.start("g0w0_set_Gs", LIBRPA_VERBOSE_DEBUG);
                         for (std::size_t sign = 0; sign < signs.size(); ++sign)
-                            gw_gdla->set_Gs(tau_gf_libri.at(taus[sign]), this->libri_threshold_G, signs[sign]);
+                            solver.set_Gs(greens.at(taus[sign]), this->libri_threshold_G, signs[sign]);
                         global::profiler.stop("g0w0_set_Gs");
 
-                        std::array<gdla::contractions::Native, 2> sigma;
+                        std::array<Blocks, 2> sigma;
                         global::profiler.start("g0w0_build_spacetime_5", "Call LibGDLA cal_Sigmas");
                         // The backend can share C^T W across signs when their screened G layouts match.
-                        const bool paired = try_gdla_paired_sigmas(*gw_gdla, signs, sigma, 0);
+                        const bool paired = try_gdla_paired_sigmas(solver, signs, sigma, 0);
                         if (!paired)
                         {
                             for (std::size_t sign = 0; sign < signs.size(); ++sign)
                             {
-                                gw_gdla->cal_Sigmas({"", "", signs[sign]});
-                                sigma[sign] = std::move(gw_gdla->Sigmas);
+                                solver.cal_Sigmas({"", "", signs[sign]});
+                                sigma[sign] = std::move(solver.Sigmas);
                             }
+                            align_gdla_signed_blocks(comm_h.comm, natom, use_input_sigc_symmetry, sigma);
                         }
+                        if (restore_input_sigc_output && !defer_spinor_sigc_restore)
+                            for (auto &blocks : sigma)
+                                blocks = restore_symmetry_ao_rspace_tensor_map_gw(
+                                    blocks, symmetry_ctx, symmetry_sector_stars, this->atbasis_wfc);
                         global::profiler.stop("g0w0_build_spacetime_5");
                         if (comm_h.is_root() && paired != last_gdla_cwcg_paired)
                         {
                             printf_comm_root(comm_h, "LibGDLA %s CWCG dispatch i_spin=%d i_tau=%d signed_calls=%s\n",
-                                             periodic_gdla ? "periodic" : "Gamma", ispin + 1, itau + 1,
+                                             use_complex_tensor ? "spinor" : (periodic_gdla ? "periodic" : "Gamma"),
+                                             ispin + 1, itau + 1,
                                              paired ? "paired" : "separate");
                             last_gdla_cwcg_paired = paired;
                         }
                         global::profiler.start("g0w0_build_spacetime_5_clean", LIBRPA_VERBOSE_DEBUG);
-                        for (const auto &sign : signs) gw_gdla->free_Gs(sign);
-                        sigc_posi_tau = std::move(sigma[0]);
-                        sigc_nega_tau = std::move(sigma[1]);
+                        for (const auto &sign : signs) solver.free_Gs(sign);
+                        positive = std::move(sigma[0]);
+                        negative = std::move(sigma[1]);
                         release_free_mem();
                         global::profiler.stop("g0w0_build_spacetime_5_clean");
+                    };
+                    if (gw_gdla_cplx)
+                    {
+                        contract_signed(*gw_gdla_cplx, tau_gf_libri_cplx, sigc_posi_tau_cplx, sigc_nega_tau_cplx);
+                        if (defer_spinor_sigc_restore)
+                        {
+                            const auto channel = static_cast<std::size_t>(ispinor_bra * 2 + ispinor_ket);
+                            sigc_posi_tau_ir_channels[channel] = std::move(sigc_posi_tau_cplx);
+                            sigc_nega_tau_ir_channels[channel] = std::move(sigc_nega_tau_cplx);
+                        }
                     }
+                    else if (gw_gdla)
+                        contract_signed(*gw_gdla, tau_gf_libri, sigc_posi_tau, sigc_nega_tau);
                     else
 #endif
                     for (auto t: taus)
@@ -2498,10 +2545,15 @@ void G0W0::build_spacetime(
         }
         global::profiler.start("g0w0_build_spacetime_free_Ws");
 #ifdef LIBRPA_USE_LIBGDLA
-        if (gw_gdla)
+        if (gw_gdla_cplx)
+            gw_gdla_cplx->free_Ws();
+        else if (gw_gdla)
             gw_gdla->free_Ws();
         else
 #endif
+        if (use_complex_tensor)
+            gw_libri_cplx.free_Ws();
+        else
             gw_libri.free_Ws();
         global::profiler.stop("g0w0_build_spacetime_free_Ws");
         // Release freed memory to OS, to resolve memory fragments in LibRI

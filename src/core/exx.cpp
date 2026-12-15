@@ -667,19 +667,29 @@ void Exx::build(const LibrpaParallelRouting routing,
     // EXX has the same contraction as CWCG, with bare V and one density
     // matrix per spin. Keep the raw sign until the usual EXX output step.
     std::optional<gdla::contractions::GW> exx_gdla;
+    using SpinorExchange = gdla::contractions::PeriodicGW<cplxdb>;
+    std::optional<SpinorExchange> exx_gdla_cplx;
     if (routing == LIBRPA_ROUTING_LIBGDLA)
     {
         const bool periodic = gdla_periodic_grid(pbc);
-        if (!use_complex_exx_r && !use_symmetry_exx && n_atoms > 0 &&
-            (periodic || gdla_gamma_grid(pbc)))
+        if (use_complex_exx_r && n_atoms > 0 && (periodic || gdla_gamma_grid(pbc)) &&
+            (!use_symmetry_exx || gdla_output_sectors<SpinorExchange>))
+        {
+            exx_gdla_cplx.emplace(atom_nw, atbasis_abf.get_atom_nb_map<int>());
+            exx_gdla_cplx->use_gpu(use_gpu);
+            exx_gdla_cplx->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+            printf_comm_root(comm_h, "LibGDLA periodic spinor EXX backend=%s (%d MPI ranks)\n",
+                             gdla_contraction_device(use_gpu), comm_h.nprocs);
+        }
+        else if (!use_complex_exx_r && n_atoms > 0 &&
+                 (!use_symmetry_exx || gdla_output_sectors<gdla::contractions::GW>) &&
+                 (periodic || gdla_gamma_grid(pbc)))
         {
             exx_gdla.emplace();
             const auto naux = atbasis_abf.get_atom_nb_map<int>();
             exx_gdla->use_gpu(use_gpu);
-            if (periodic || (use_gpu && comm_h.nprocs > 1))
-                exx_gdla->use_atom_pairs(atom_nw, naux);
-            else
-                exx_gdla->use_dense_blocks(atom_nw, naux);
+            gdla_gw_layout(*exx_gdla, atom_nw, naux, use_symmetry_exx,
+                           periodic || (use_gpu && comm_h.nprocs > 1));
             const auto setup = [&] {
                 exx_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
             };
@@ -690,13 +700,12 @@ void Exx::build(const LibrpaParallelRouting routing,
             }
             else
                 setup();
-            exx_gdla->set_symmetry(false, {});
             printf_comm_root(comm_h, "LibGDLA %s EXX backend=%s (%d MPI ranks)\n",
                              periodic ? "periodic" : "Gamma", gdla_contraction_device(use_gpu),
                              comm_h.nprocs);
         }
     }
-    if (!exx_gdla)
+    if (!exx_gdla && !exx_gdla_cplx)
 #endif
     {
         bool libri_gpu;
@@ -734,6 +743,13 @@ void Exx::build(const LibrpaParallelRouting routing,
     {
         printf_comm_root(
             comm_h, "Reducing EXX real-space contractions with irreducible sectors\n");
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla_cplx)
+            exx_gdla_cplx->set_symmetry(true, libri_irreducible_sector);
+        else if (exx_gdla)
+            exx_gdla->set_symmetry(true, libri_irreducible_sector);
+        else
+#endif
         if (use_complex_exx_r)
         {
             exx_libri_cplx.lri.filter_atom =
@@ -777,7 +793,12 @@ void Exx::build(const LibrpaParallelRouting routing,
                 data_libri[I][JR] = RI::Global_Func::convert<cplxdb>(C);
             }
         }
-        exx_libri_cplx.set_Cs(data_libri, libri_threshold_C);
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla_cplx)
+            exx_gdla_cplx->set_Cs(data_libri, libri_threshold_C);
+        else
+#endif
+            exx_libri_cplx.set_Cs(data_libri, libri_threshold_C);
     }
 #ifdef LIBRPA_USE_LIBGDLA
     else if (exx_gdla)
@@ -968,7 +989,12 @@ void Exx::build(const LibrpaParallelRouting routing,
     if (use_complex_exx_r)
     {
         global::ofs_myid << "Number of V keys: " << get_num_keys(V_libri_cplx) << endl;
-        exx_libri_cplx.set_Vs(V_libri_cplx, libri_threshold_V);
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla_cplx)
+            exx_gdla_cplx->set_Ws(V_libri_cplx, libri_threshold_V);
+        else
+#endif
+            exx_libri_cplx.set_Vs(V_libri_cplx, libri_threshold_V);
         V_libri_cplx.clear();
     }
     else
@@ -1051,7 +1077,12 @@ void Exx::build(const LibrpaParallelRouting routing,
                 if (use_complex_exx_r)
                 {
                     global::ofs_myid << "Number of Dmat keys: " << get_num_keys(dmat_libri_cplx) << "\n";
-                    exx_libri_cplx.set_Ds(dmat_libri_cplx, libri_threshold_D);
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (exx_gdla_cplx)
+                        exx_gdla_cplx->set_Gs(dmat_libri_cplx, libri_threshold_D);
+                    else
+#endif
+                        exx_libri_cplx.set_Ds(dmat_libri_cplx, libri_threshold_D);
                 }
                 else
                 {
@@ -1068,9 +1099,22 @@ void Exx::build(const LibrpaParallelRouting routing,
                 printf_comm_coll(comm_h, "Task %4d: DM setup for EXX\n", comm_h.myid);
 
                 const auto *real_Hs = &exx_libri.Hs;
+                auto *complex_Hs = &exx_libri_cplx.Hs;
                 global::profiler.start("build_real_space_exx_4", "Contract exchange Hamiltonian");
                 if (use_complex_exx_r)
-                    exx_libri_cplx.cal_Hs();
+                {
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (exx_gdla_cplx)
+                    {
+                        // Keep the raw CWCG sign. The projection applies the exchange sign.
+                        exx_gdla_cplx->cal_Sigmas();
+                        complex_Hs = &exx_gdla_cplx->Sigmas;
+                        exx_gdla_cplx->free_Gs();
+                    }
+                    else
+#endif
+                        exx_libri_cplx.cal_Hs();
+                }
 #ifdef LIBRPA_USE_LIBGDLA
                 else if (exx_gdla)
                 {
@@ -1122,7 +1166,7 @@ void Exx::build(const LibrpaParallelRouting routing,
                     {
                         printf_comm_root(
                             comm_h,
-                            "Restoring the symmetry-filtered LibRI EXX blocks to the full AO real-space sector\n");
+                            "Restoring the symmetry-filtered EXX blocks to the full AO real-space sector\n");
                     }
                     for (const auto &I_JR_exx : Hs)
                     {
@@ -1188,11 +1232,11 @@ void Exx::build(const LibrpaParallelRouting routing,
                         // Stash the irreducible-sector Hs; the joint
                         // four-channel restore runs after the (bra, ket) loops.
                         exx_hs_ir_channels[static_cast<std::size_t>(ispn_bra * 2 + ispn_ket)] =
-                            std::move(exx_libri_cplx.Hs);
+                            std::move(*complex_Hs);
                     }
                     else
                     {
-                        copy_exx_blocks(exx_libri_cplx.Hs);
+                        copy_exx_blocks(*complex_Hs);
                     }
                 }
                 else

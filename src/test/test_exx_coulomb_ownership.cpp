@@ -104,6 +104,11 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
         comm.nprocs == 2 ? KPointBlacsProcessShape{2, 1} : KPointBlacsProcessShape{1, comm.nprocs};
     KPointBlacsParallelContext kctx(shape, comm.comm, 2);
     auto desc = kctx.create_array_desc(1, 1, 1, 1);
+    // The q-star fixture uses k-distributed wave functions. Its 1x1
+    // block has a single owner per BLACS group. The direct fixture
+    // uses a replicated wave function on every rank.
+    if (qstar && (desc.m_loc() == 0 || desc.n_loc() == 0))
+        mf.get_eigenvectors().clear();
     // The band wave-function descriptor is unused by this fixture but must
     // still refer to a live object; the last flag enables the symmetry context.
     Exx exx(mf, basis, pbc, ctx, kctx, kctx, desc, desc, qstar, true);
@@ -291,12 +296,22 @@ int main(int argc, char** argv)
         // contraction itself needs no real-space symmetry reduction.
         const double gdla = exchange(false, false, false, 1, LIBRPA_ROUTING_LIBGDLA);
         const double replicated = exchange(true, false, false, 1, LIBRPA_ROUTING_LIBGDLA);
-        const double fallback = exchange(true, false, true, 1, LIBRPA_ROUTING_LIBGDLA);
-        const double spinor_fallback = exchange(false, false, false, 2, LIBRPA_ROUTING_LIBGDLA);
-        failure |= !(std::abs(gdla - direct) <= 1e-11 &&
+        const double gdla_reduced = exchange(true, false, true, 1, LIBRPA_ROUTING_LIBGDLA);
+        const double gdla_spinor = exchange(false, false, false, 2, LIBRPA_ROUTING_LIBGDLA);
+        // Inversion and time reversal act differently on the complex spinor.
+        // Compare identical k-star expansions on both backends.
+        const double spinor_ir = exchange(true, false, true, 2, LIBRPA_ROUTING_LIBRI);
+        const double gdla_spinor_ir = exchange(true, false, true, 2, LIBRPA_ROUTING_LIBGDLA);
+        if (global::mpi_comm_global_h.is_root())
+            std::cout << "SPINOR_RESULT direct=" << spinor << " gdla=" << gdla_spinor
+                      << " reduced=" << spinor_ir << " gdla_reduced=" << gdla_spinor_ir << std::endl;
+        // The R=0 (0,0) block with inversion is V * (4 C^2) * sum_k w_k |c_0|^2.
+        failure |= !(std::abs(spinor_ir - 2.0 * (4.0 / 3.0) * 0.36) <= 1e-11 &&
+                     std::abs(gdla_spinor_ir - spinor_ir) <= 1e-11 &&
+                     std::abs(gdla - direct) <= 1e-11 &&
                      std::abs(replicated - direct) <= 1e-11 &&
-                     std::abs(fallback - reduced) <= 1e-11 &&
-                     std::abs(spinor_fallback - spinor) <= 1e-11);
+                     std::abs(gdla_reduced - reduced) <= 1e-11 &&
+                     std::abs(gdla_spinor - spinor) <= 1e-11);
 #endif
     }
     global::finalize_global_io();

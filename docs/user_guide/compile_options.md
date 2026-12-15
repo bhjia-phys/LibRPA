@@ -118,11 +118,12 @@ head and RPA calculations without an analytic wing remain available without LibR
 (librpa-use-libgdla)=
 ### `LIBRPA_USE_LIBGDLA`
 
-Builds optional LibGDLA backends for real Γ-point and periodic χ₀, EXX and
-correlation self-energy contractions. Install LibGDLA at commit `46b0504` or later, which
-provides `PeriodicPolarizability` with its transpose symmetry and the periodic
-atom-pair `GW` interface. Build both projects against the same
-LibRI headers and BLAS provider.
+Builds optional LibGDLA backends for Γ-point and periodic χ₀, EXX and
+correlation self-energy contractions. The spinor route requires real and
+complex FP64 specializations of `PeriodicPolarizability` and `PeriodicGW`.
+For crystal symmetry use a package that exposes `supports_output_sectors`
+and `GW::use_periodic_atom_pairs`. Rebuild LibRPA after changing LibGDLA
+headers. Use the same LibRI headers and BLAS provider for both projects.
 When LibRPA also uses LibDDLA, set `LIBDDLA_PATH` to the installation used
 to build LibGDLA.
 
@@ -136,23 +137,32 @@ supported contractions. Set `parallel_routing = libri` to select LibRI in
 the same executable. The C and Fortran options provide the corresponding
 `LIBRPA_ROUTING_LIBGDLA` and `LIBRPA_ROUTING_LIBRI` values.
 
-For Γ-point calculations, LibGDLA uses atom pairs for χ₀ and dense blocks
-for CPU CWCG and EXX. The available LibGDLA build determines support for
-asynchronous panels and paired-sign GPU CWCG. On a multi-k BvK grid,
-all three contractions use periodic atom-pair blocks keyed by the atoms and
-their relative cell. In CUDA and HIP builds, `use_gpu` selects the device.
-Periodic χ₀ uses the transpose symmetry of LibGDLA: the real G(R) satisfies
-G_IJ(R) = G_JI(−R)ᵀ, so the solver contracts one block of each χ₀ mirror pair
-and transposes it into the other. Set `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` on
-all ranks to contract every block.
-The log identifies the selected Γ-point or periodic solver for each stage.
-Spinor or complex tensors and symmetry-reduced real-space sectors use
-LibRI. For standalone EXX and the exchange step in GW, LibGDLA contracts
-the bare Coulomb matrix and the density matrix of each spin using
-`raw_exchange`. LibRPA retains the exchange sign and KS rotation. The
-`libri_exx_threshold_C`, `libri_exx_threshold_V` and `libri_exx_threshold_D`
-settings apply to both backends. The screened interaction keeps its existing
-backend.
+Unrestricted real Γ-point calculations use atom pairs for χ₀ and dense
+blocks for CPU CWCG and EXX. Multi-k grids, spinors and irreducible output
+sectors use image-resolved atom pairs. In CUDA and HIP builds, `use_gpu`
+selects the device. Check the backend log for each contraction.
+
+- Real periodic χ₀ uses G_IJ(R) = G_JI(−R)ᵀ to compute one block of each
+  requested mirror pair. Set `LIBGDLA_PERIODIC_CHI0_SYMMETRY=off` on all
+  ranks to contract both. Spinor χ₀ always computes each requested block
+  directly because the mirror of an off-diagonal channel exchanges spin indices.
+- With crystal symmetry, LibRPA passes irreducible real-space output keys
+  to LibGDLA and restores the stars. Spin rotations can mix all four
+  channels of EXX and Σc. LibRPA keeps their joint restoration and applies
+  the Σc transformation in imaginary time. A package without output-sector
+  support uses LibRI for reduced contractions.
+- EXX uses bare V and the spin density matrix. LibRPA applies the exchange
+  sign and KS rotation. Both backends use `libri_exx_threshold_C`,
+  `libri_exx_threshold_V` and `libri_exx_threshold_D`.
+- The periodic CPU and compact GPU paths can share the ±τ contraction
+  for matching screened G layouts. Check `signed_calls=paired` in the log.
+  A layout mismatch or `LIBGDLA_PERIODIC_GW_PAIR=0` on all ranks selects
+  separate calls. A missing sign contributes zero at that key.
+
+The screened interaction keeps its existing backend. To check the real
+and spinor routes against the existing regression references, run
+`python3 regression_tests/verification/verify_libgdla_periodic.py build/chi0_main.exe --workspace gdla-check`.
+Use a fresh workspace and add `--backend HIP` or `--backend CUDA` for GPU runs.
 
 With LibGDLA versions that provide `prefer_compact_gpu()`, periodic GPU EXX
 prefers the compact layout when device kernels are available. This choice

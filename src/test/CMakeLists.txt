@@ -63,6 +63,10 @@ add_test(NAME test_la_connector_single_rank_subcommunicators
 config_test(test_linear_algebra_options 1)
 if(LIBRPA_USE_LIBGDLA)
   target_compile_definitions(test_linear_algebra_options PRIVATE LIBRPA_USE_LIBGDLA)
+  config_test(test_gdla_signed_blocks 4)
+  add_test(NAME test_gdla_signed_blocks_serial COMMAND $<TARGET_FILE:test_gdla_signed_blocks>)
+  set_tests_properties(test_gdla_signed_blocks test_gdla_signed_blocks_serial PROPERTIES
+    TIMEOUT 60 ENVIRONMENT "OMP_NUM_THREADS=1")
 endif()
 if(LIBRPA_USE_DDLA AND LIBRPA_USE_LIBRI)
   config_test(test_rpa_gamma_lu 4)

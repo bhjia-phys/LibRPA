@@ -3,12 +3,40 @@
 #include <array>
 #include <cstdlib>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "pbc.h"
 
 namespace librpa_int
 {
+
+// Earlier packages expose set_symmetry but reject active sectors.
+template <typename Solver, typename = void>
+inline constexpr bool gdla_output_sectors = false;
+
+template <typename Solver>
+inline constexpr bool gdla_output_sectors<Solver, std::void_t<decltype(Solver::supports_output_sectors)>> =
+    Solver::supports_output_sectors;
+
+// The dense Gamma layouts require unrestricted outputs. Select the
+// image-resolved solver for crystal sectors even on a one-cell grid.
+template <typename Solver, typename Basis>
+void gdla_gw_layout(Solver &solver, const Basis &ao, const Basis &aux, bool sectors, bool atom_pairs)
+{
+    if constexpr (gdla_output_sectors<Solver>)
+    {
+        if (sectors)
+        {
+            solver.use_periodic_atom_pairs(ao, aux);
+            return;
+        }
+    }
+    if (atom_pairs)
+        solver.use_atom_pairs(ao, aux);
+    else
+        solver.use_dense_blocks(ao, aux);
+}
 
 inline bool gdla_gamma_grid(const PeriodicBoundaryData &pbc)
 {
