@@ -15,8 +15,11 @@ The default build prepares the unmodified LibRI revision
 `ab81ac939d820b1350c1e00f0e09e8e1edfc3d96`. No separate LibRI installation or auxiliary-potential
 extension is needed. With `LIBRPA_USE_LIBRI=ON`, CMake checks for
 `RI/physics/Hartree.h` in the resolved headers, including external headers.
-This header enables standalone Hartree and QSGW feedback.
-CMake reports this capability; unsupported Hartree requests fail explicitly.
+This header enables the LibRI backend for standalone Hartree and QSGW
+feedback. With `LIBRPA_USE_LIBGDLA=ON`, both can use LibGDLA's
+`PeriodicHartree` with the same directed coefficient data. The LibGDLA
+algorithm keeps coefficients distributed and reduces the auxiliary charge
+and the final AO matrices.
 See {ref}`Installation <install-local-dependencies>` for dependency selection.
 
 Band-path matrices use the ordinary mesh Hartree result: inverse Fourier
@@ -80,7 +83,8 @@ The first implementation requires a complete Gamma-centered BZ mean-field grid, 
 three-dimensional periodic geometry, and no atomic-position Bloch phase
 (`bloch_ratom=0`). The producer's remaining Bloch convention must match the
 computation API and native comparison; these restrictions are not a claim of
-support for arbitrary basis gauges. Only `parallel_routing=libri` is supported.
+support for arbitrary basis gauges. Select `parallel_routing=libri` or
+`parallel_routing=libgdla`.
 `parallel_routing=auto` selects `libri` before any data input. Explicit `rtau`
 and `atompair` routes are rejected collectively at that point. The `rtau`
 setter uses a different coefficient representation that this Hartree backend
@@ -144,7 +148,7 @@ Use `v1_Cs_hartree_data_` for the full, unshrunk auxiliary basis. The raw-C
 prefix must match the auxiliary basis selected by `use_shrink_abfs`;
 the coefficients are folded consistently onto the integration mesh. Band paths
 use the resulting AO operator with the EXX BvK interpolation convention. The supported public
-route uses LibRI, bare 3D Coulomb, a complete unshifted Gamma-containing mesh,
+route uses LibRI or LibGDLA, bare 3D Coulomb, a complete unshifted Gamma-containing mesh,
 and `bloch_ratom=0`. Disabled behavior retains its previous requirements.
 
 `qsgw_hartree.csv` reports the entering and post-update density differences,

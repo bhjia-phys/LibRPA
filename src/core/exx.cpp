@@ -636,6 +636,10 @@ void Exx::build(const LibrpaParallelRouting routing,
     comm_h.barrier();
 
     // Use either one
+#ifndef LIBRPA_USE_LIBGDLA
+    if (routing == LIBRPA_ROUTING_LIBGDLA)
+        throw LIBRPA_RUNTIME_ERROR("LibGDLA EXX requires LIBRPA_USE_LIBGDLA=ON");
+#endif
     RI::Exx<int, int, 3, double> exx_libri;
     RI::Exx<int, int, 3, cplxdb> exx_libri_cplx;
 
@@ -704,6 +708,8 @@ void Exx::build(const LibrpaParallelRouting routing,
                              periodic ? "periodic" : "Gamma", gdla_contraction_device(use_gpu),
                              comm_h.nprocs);
         }
+        else
+            throw LIBRPA_RUNTIME_ERROR("Requested LibGDLA EXX cannot handle this grid or symmetry layout");
     }
     if (!exx_gdla && !exx_gdla_cplx)
 #endif

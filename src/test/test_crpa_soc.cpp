@@ -43,6 +43,7 @@ bool mixed_ddla_requested = false;
 bool borrowed_cpu_requested = false;
 bool workflow_profile_requested = false;
 bool public_api_requested = false, public_api_gpu = false;
+bool gdla_requested = false;
 bool public_api_mixed = true;
 
 bool workflow_policy_requested()
@@ -54,6 +55,7 @@ LibrpaOptions workflow_options()
 {
     LibrpaOptions options;
     librpa_init_options(&options);
+    if (gdla_requested) options.parallel_routing = LIBRPA_ROUTING_LIBGDLA;
     options.use_gpu = LIBRPA_SWITCH_OFF;
     options.use_shrink_abfs = LIBRPA_SWITCH_OFF;
     options.sqrt_coulomb_threshold = 0;
@@ -64,6 +66,7 @@ LibrpaOptions workflow_options()
 
 void select_workflow_policy(CrpaContext& context)
 {
+    if (gdla_requested) context.routing = LIBRPA_ROUTING_LIBGDLA;
     if (!workflow_policy_requested()) return;
     const auto options = workflow_options();
     context.use_gpu = options.use_gpu == LIBRPA_SWITCH_ON;
@@ -688,7 +691,8 @@ struct Fixture
             chi->set_band_selection(selection());
         else
             chi->clear_band_selection();
-        chi->build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, ds.cs_data, pairs, ds.basis_aux,
+        chi->build(gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI,
+                   LIBRPA_METHOD_AUTO, ds.cs_data, pairs, ds.basis_aux,
                    no_shrink, ds.blacs_h);
         for (double frequency : ds.tfg.get_freq_nodes())
             for (int iq = 0; iq < 4; ++iq)
@@ -728,8 +732,12 @@ struct Fixture
     {
         auto context = [&] {
             if (!workflow_policy_requested())
-                return CrpaContext{*chi, ds.cs_data, ds.basis_aux, pairs,
-                                   no_shrink, ds.vq, ds.blacs_h, ds.desc_abf};
+            {
+                CrpaContext selected{*chi, ds.cs_data, ds.basis_aux, pairs,
+                                     no_shrink, ds.vq, ds.blacs_h, ds.desc_abf};
+                select_workflow_policy(selected);
+                return selected;
+            }
             // Exercise the same production factory as the public cRPA task,
             // borrowing the fixture's existing owners and unchanged input data.
             CrpaTaskContext task{ds.mf, ds.pbc, ds.atoms, ds.basis_wfc, ds.basis_aux,
@@ -738,6 +746,8 @@ struct Fixture
                                  ds.vq, chi, {}, {}};
             const auto options = workflow_options();
             auto selected = make_crpa_context(task, options);
+            if (gdla_requested && selected.routing != LIBRPA_ROUTING_LIBGDLA)
+                throw std::runtime_error("cRPA discarded the explicit LibGDLA route");
             if (selected.use_gpu || selected.linear_algorithm != "ddla" ||
                 selected.eigensolver_method != "scalapack")
                 throw std::runtime_error("cRPA task factory dropped its resolved CPU DDLA policy");
@@ -970,7 +980,8 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
         for (int ij = 0; ij < 9; ++ij)
             for (int mu = 0; mu < 2; ++mu)
                 coefficients[2 * ij + mu] = 0.5 * source.density[mu].c[ij].real();
-        librpa_set_lri_coeff(handler.get(), LIBRPA_ROUTING_LIBRI, 0, 0, 3, 3, 2, translation, coefficients);
+        librpa_set_lri_coeff(handler.get(), gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI,
+                              0, 0, 3, 3, 2, translation, coefficients);
     }
     const char* species[] = {"X"};
     const int response[] = {0, 1}, orbital[] = {0, 1, 2};
@@ -983,7 +994,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     input.n_kpoints = 4; input.n_aos = 3; input.overlap_k_ri = overlap.data();
     LibrpaOptions raw;
     librpa_init_options(&raw);
-    raw.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    raw.parallel_routing = gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI;
     raw.tfgrids_type = LIBRPA_TFGRID_MINIMAX; raw.nfreq = 24;
     raw.minimax_emin = 0.4; raw.minimax_emax = 4;
     raw.use_fullcoul_eps = raw.use_fullcoul_wc = LIBRPA_SWITCH_ON;
@@ -1386,7 +1397,8 @@ void test_magnetic_qstar_screening()
             f.chi->set_band_selection(f.selection());
         else
             f.chi->clear_band_selection();
-        f.chi->build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, f.ds.cs_data, f.pairs,
+        f.chi->build(gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI,
+                     LIBRPA_METHOD_AUTO, f.ds.cs_data, f.pairs,
                      f.ds.basis_aux, f.no_shrink, f.ds.blacs_h);
         for (double frequency : f.ds.tfg.get_freq_nodes())
             for (const auto& q : f.chi->active_qpoints())
@@ -1987,7 +1999,8 @@ int main(int argc, char** argv)
         for (int argument = 1; argument < argc; ++argument)
         {
             const std::string option = argv[argument];
-            if (option == "--mixed-ddla") mixed_ddla_requested = true;
+            if (option == "--gdla") gdla_requested = true;
+            else if (option == "--mixed-ddla") mixed_ddla_requested = true;
             else if (option == "--borrow-cpu-owner") borrowed_cpu_requested = true;
             else if (option == "--profile-workflow") workflow_profile_requested = true;
             else if (option == "--public-api-cpu")

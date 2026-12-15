@@ -1552,6 +1552,10 @@ void G0W0::build_spacetime(
         throw LIBRPA_RUNTIME_ERROR("not implemented");
     }
 
+    const bool request_gdla = parallel_routing == LIBRPA_ROUTING_LIBGDLA;
+#ifndef LIBRPA_USE_LIBGDLA
+    if (request_gdla) throw LIBRPA_RUNTIME_ERROR("LibGDLA CWCG requires LIBRPA_USE_LIBGDLA=ON");
+#endif
     lib_printf_root("Calculating correlation self-energy by space-time method\n");
     if (!tfg.has_time_grids())
     {
@@ -1798,7 +1802,8 @@ void G0W0::build_spacetime(
         atoms_pos.insert(std::pair<int, std::array<double, 3>>{i, {0, 0, 0}});
     const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
 
-    global::profiler.start("g0w0_build_spacetime_2", "Setup LibRI G0W0 object and C data");
+    global::profiler.start("g0w0_build_spacetime_2", request_gdla ?
+                           "Setup LibGDLA G0W0 object and C data" : "Setup LibRI G0W0 object and C data");
     const auto &symmetry_ctx = this->symmetry_context;
     const auto wfc_layouts = atbasis_wfc.build_species_basis_layouts(symmetry_ctx.atom_to_type);
     const auto n_full_rspace_blocks =
@@ -1826,7 +1831,7 @@ void G0W0::build_spacetime(
     std::optional<SpinorGW> gw_gdla_cplx;
     std::optional<bool> last_gdla_cwcg_paired;
     const bool periodic_gdla = gdla_periodic_grid(pbc);
-    if (parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+    if (request_gdla)
     {
         const auto time_nodes = tfg.get_time_nodes();
         const bool supported = (periodic_gdla || gdla_gamma_grid(pbc))
@@ -1859,7 +1864,7 @@ void G0W0::build_spacetime(
                              gdla_contraction_device(use_gpu), comm_h.nprocs);
         }
         else
-            printf_comm_root(comm_h, "Using LibRI CWCG for this calculation's tensor or symmetry settings\n");
+            throw LIBRPA_RUNTIME_ERROR("Requested LibGDLA CWCG requires a supported grid, symmetry layout and positive time nodes");
     }
     if (!use_complex_tensor && !gw_gdla)
 #else
@@ -1920,8 +1925,6 @@ void G0W0::build_spacetime(
     const auto& symmetry_sector_stars = symmetry_ctx.rspace_sector_stars;
     if (use_input_sigc_symmetry)
     {
-        gw_libri.set_symmetry(false, {});
-        gw_libri_cplx.set_symmetry(false, {});
         printf_comm_root(comm_h, "Reducing GW real-space self-energy outputs with symmetry irreducible sectors\n");
 #ifdef LIBRPA_USE_LIBGDLA
         if (gw_gdla_cplx)
@@ -1943,13 +1946,16 @@ void G0W0::build_spacetime(
                     gw_libri.lri.period, libri_sigc_irreducible_sector);
         }
     }
-    else
+    else if (!request_gdla)
     {
-        gw_libri.set_symmetry(false, {});
-        gw_libri_cplx.set_symmetry(false, {});
+        if (use_complex_tensor)
+            gw_libri_cplx.set_symmetry(false, {});
+        else
+            gw_libri.set_symmetry(false, {});
     }
     profiler.stop("g0w0_build_spacetime_2");
-    lib_printf_root("Time for LibRI G0W0 setup (seconds, Wall/CPU): %f %f\n",
+    lib_printf_root("Time for %s G0W0 setup (seconds, Wall/CPU): %f %f\n",
+            request_gdla ? "LibGDLA" : "LibRI",
             profiler.get_wall_time_last("g0w0_build_spacetime_2"),
             profiler.get_cpu_time_last("g0w0_build_spacetime_2"));
 
@@ -1987,7 +1993,7 @@ void G0W0::build_spacetime(
         profiler.start("g0w0_setup_wc_entry_wait", LIBRPA_VERBOSE_DEBUG);
         comm_h.barrier();
         profiler.stop("g0w0_setup_wc_entry_wait");
-        profiler.start("g0w0_build_spacetime_3", "Setup LibRI Wc");
+        profiler.start("g0w0_build_spacetime_3", request_gdla ? "Setup LibGDLA Wc" : "Setup LibRI Wc");
         profiler.start("g0w0_setup_wc_set_Ws", LIBRPA_VERBOSE_DEBUG);
         size_t n_obj_wc_libri = 0;
         if (use_complex_tensor)

@@ -491,7 +491,7 @@ void Task::set_input(TaskInput input)
     input_.auxiliary_monopole_norm_squared = normalization[1];
     if (controls_.qsgw_update_hartree)
     {
-#ifndef LIBRPA_LIBRI_HAS_HARTREE
+#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
         throw LIBRPA_INVALID_ARGUMENT(
             "QSGW Hartree feedback requires LibRI Hartree support");
 #else
@@ -943,7 +943,8 @@ void Task::run()
             enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
         delta_hartree_ao =
             compute_hartree_ao_k(dataset->basis_wfc, aux, unique_cs, *input_.hartree_coulomb_q0,
-                                 dataset->pbc, density, dataset->comm_h, &hartree_kpoints, hartree_remap);
+                                 dataset->pbc, density, dataset->comm_h, &hartree_kpoints, hartree_remap,
+                                 opts.parallel_routing, opts.use_gpu == LIBRPA_SWITCH_ON);
         collective_root_stage(
             dataset->comm_h, "QSGW Delta Hartree projection",
             [&]

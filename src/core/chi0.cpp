@@ -2267,7 +2267,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #else
     const bool use_shrink_chi = sinvS.size() > 0;
     const bool use_delayed_ft_shrink = use_shrink_chi && global::dev_opts.use_delayed_ft_shrink;
-    global::profiler.start("LibRI_routing", "Loop over LibRI");
+#ifndef LIBRPA_USE_LIBGDLA
+    if (request_gdla) throw LIBRPA_RUNTIME_ERROR("LibGDLA chi0 requires LIBRPA_USE_LIBGDLA=ON");
+#endif
+    global::profiler.start("LibRI_routing", request_gdla ? "Loop over LibGDLA" : "Loop over LibRI");
     const auto &qlist = this->active_qpoints();
     const std::vector<Vector3_Order<double>> qlist_all(qlist.begin(), qlist.end());
     const auto all_atpairs_ABF = generate_atom_pair_from_nat(atbasis_abf.n_atoms, false);
@@ -2444,7 +2447,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             }
         }
         if (!gdla_rpa && !gdla_periodic_rpa)
-            printf_comm_root(comm_h, "Using LibRI chi0 for this calculation's tensor or symmetry settings\n");
+            throw LIBRPA_RUNTIME_ERROR("Requested LibGDLA chi0 cannot handle this grid or symmetry layout");
     }
     if (!gdla_rpa && !gdla_periodic_rpa)
 #endif

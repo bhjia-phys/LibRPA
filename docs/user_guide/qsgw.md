@@ -62,7 +62,7 @@ selected by `use_shrink_abfs`. For a full-basis run, use the producer's full
 dedicated prefixes are required whenever feedback is enabled; neither has a
 fallback to the ordinary GW input.
 
-This first periodic feedback route requires LibRI, a complete regular Gamma-containing
+Periodic feedback requires LibRI or LibGDLA, a complete regular Gamma-containing
 three-dimensional SCF grid, and `bloch_ratom=0`; the library task checks these
 constraints collectively. AUTO selects LibRI before data
 input; explicit RTAU and atom-pair routes are rejected collectively. Supply the

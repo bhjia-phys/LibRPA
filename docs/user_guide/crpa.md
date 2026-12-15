@@ -565,7 +565,10 @@ are enabled by the existing `crpa_output_analysis` default and use the same
 current eigenvectors; no extra physical KS solve is required.
 
 The coupled path currently requires replicated full-BZ states, native minimax
-frequencies and the LibRI response path. Explicit magnetic q reduction is
+frequencies and the shared RI coefficient layout. With
+`parallel_routing=libgdla`, LibGDLA computes both the total and excluded
+responses. When GW provides the total response, cRPA reuses it and builds
+only the excluded response. Explicit magnetic q reduction is
 supported for compatible live states and targets. The QSGW task can expand
 paired IBZ inputs internally; the direct coupled API requires full-grid KS
 frames. G0W0 with `crpa_enabled = true` also requires complete replicated KS

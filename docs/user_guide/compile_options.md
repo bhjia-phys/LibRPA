@@ -118,8 +118,8 @@ head and RPA calculations without an analytic wing remain available without LibR
 (librpa-use-libgdla)=
 ### `LIBRPA_USE_LIBGDLA`
 
-Builds optional LibGDLA backends for Γ-point and periodic χ₀, EXX and
-correlation self-energy contractions. The spinor route requires real and
+Builds optional LibGDLA backends for Γ-point and periodic χ₀, EXX,
+correlation self-energy, cRPA response and Hartree contractions. The spinor route requires real and
 complex FP64 specializations of `PeriodicPolarizability` and `PeriodicGW`.
 For crystal symmetry use a package that exposes `supports_output_sectors`
 and `GW::use_periodic_atom_pairs`. Rebuild LibRPA after changing LibGDLA
@@ -149,8 +149,14 @@ selects the device. Check the backend log for each contraction.
 - With crystal symmetry, LibRPA passes irreducible real-space output keys
   to LibGDLA and restores the stars. Spin rotations can mix all four
   channels of EXX and Σc. LibRPA keeps their joint restoration and applies
-  the Σc transformation in imaginary time. A package without output-sector
-  support uses LibRI for reduced contractions.
+  the Σc transformation in imaginary time. Explicit LibGDLA selection
+  rejects unsupported contractions, including unavailable output sectors.
+- Both the total and excluded cRPA responses follow the selected backend.
+  A reused total response keeps its original values.
+- Standalone and QSGW Hartree use the same backend choice. Use a LibGDLA
+  package with `periodic_hartree.hpp`. Keep `LIBRPA_USE_LIBRI=ON` for
+  tensor storage and shared communication. The default automatic route
+  for Hartree and standalone cRPA remains LibRI.
 - EXX uses bare V and the spin density matrix. LibRPA applies the exchange
   sign and KS rotation. Both backends use `libri_exx_threshold_C`,
   `libri_exx_threshold_V` and `libri_exx_threshold_D`.
