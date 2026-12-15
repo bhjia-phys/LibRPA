@@ -63,6 +63,7 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #include <optional>
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
+#include "soc_time_reversal.h"
 #include "gdla_signed_blocks.h"
 #endif
 
@@ -2041,6 +2042,11 @@ void G0W0::build_spacetime(
 
     const int nfreq = tfg.get_n_grids();
 
+#ifdef LIBRPA_USE_LIBGDLA
+    const bool check_soc_pair = mf.get_n_spinor() == 2 && soc_tr::requested(comm_h.comm,
+        gw_gdla_cplx && this->is_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+        sigc_band_space_complete && libri_threshold_G == 0);
+#endif
     for (auto itau = 0; itau != nfreq; itau++)
     {
         // global::lib_printf("task %d itau %d start\n", mpi_comm_global_h.myid, itau);
@@ -2051,6 +2057,9 @@ void G0W0::build_spacetime(
         profiler.stop("g0w0_setup_wc_entry_wait");
         profiler.start("g0w0_build_spacetime_3", request_gdla ? "Setup LibGDLA Wc" : "Setup LibRI Wc");
         profiler.start("g0w0_setup_wc_set_Ws", LIBRPA_VERBOSE_DEBUG);
+#ifdef LIBRPA_USE_LIBGDLA
+        bool real_wc = false;
+#endif
         size_t n_obj_wc_libri = 0;
         if (use_complex_tensor)
         {
@@ -2061,6 +2070,11 @@ void G0W0::build_spacetime(
                 n_obj_wc_libri += w.second.size();
             }
 #ifdef LIBRPA_USE_LIBGDLA
+            if (check_soc_pair)
+            {
+                real_wc = soc_tr::real_interaction(comm_h.comm, Wc_libri);
+                global::ofs_myid << "SOC TR Wc tau=" << itau + 1 << " real=" << real_wc << "\n";
+            }
             if (gw_gdla_cplx)
                 gw_gdla_cplx->set_Ws(Wc_libri, this->libri_threshold_Wc);
             else
@@ -2247,10 +2261,12 @@ void G0W0::build_spacetime(
                 }
             };
 
+            std::array<bool, 2> paired_spin{};
             for (int ispinor_bra = 0; ispinor_bra < n_spinor; ispinor_bra++)
             {
                 for (int ispinor_ket = 0; ispinor_ket < n_spinor; ispinor_ket++)
                 {
+                    if (ispinor_bra == 1 && paired_spin[1 - ispinor_ket]) continue;
                     dtensor_map sigc_posi_tau, sigc_nega_tau;
                     ztensor_map sigc_posi_tau_cplx, sigc_nega_tau_cplx;
 
@@ -2268,11 +2284,26 @@ void G0W0::build_spacetime(
                     {
                         if (this->is_eigvec_k_distributed_)
                         {
-                            build_gf_libri_kblacs_para(
-                                mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
-                                ispin, ispinor_bra, ispinor_ket, this->pbc,
-                                this->symmetry_context, use_gf_symmetry,
-                                this->pbc.kfrac_list, taus, Rs_gf, tau_gf_libri_cplx);
+                            auto build_pair = [&](int bra, int ket, auto &greens) {
+                                build_gf_libri_kblacs_para(
+                                    mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
+                                    ispin, bra, ket, this->pbc, this->symmetry_context, use_gf_symmetry,
+                                    this->pbc.kfrac_list, taus, Rs_gf, greens);
+                            };
+                            build_pair(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
+#ifdef LIBRPA_USE_LIBGDLA
+                            if (real_wc && ispinor_bra == 0)
+                            {
+                                decltype(tau_gf_libri_cplx) other;
+                                build_pair(1, 1 - ispinor_ket, other);
+                                const double sign = ispinor_ket == 0 ? 1 : -1;
+                                paired_spin[ispinor_ket] = soc_tr::agree(comm_h.comm,
+                                    soc_tr::compare(tau_gf_libri_cplx.at(tau), other.at(tau), sign),
+                                    soc_tr::compare(tau_gf_libri_cplx.at(-tau), other.at(-tau), sign));
+                                global::ofs_myid << "SOC TR GW tau=" << itau + 1 << " ket=" << ispinor_ket
+                                                 << " reuse=" << paired_spin[ispinor_ket] << "\n";
+                            }
+#endif
                         }
                         else
                         {
@@ -2374,6 +2405,22 @@ void G0W0::build_spacetime(
                     if (gw_gdla_cplx)
                     {
                         contract_signed(*gw_gdla_cplx, tau_gf_libri_cplx, sigc_posi_tau_cplx, sigc_nega_tau_cplx);
+                        // Reconstruct in tau before the complex sine transform. In the
+                        // sector path all four components still undergo the joint lift.
+                        if (ispinor_bra == 0 && paired_spin[ispinor_ket])
+                        {
+                            const double sign = ispinor_ket == 0 ? 1 : -1;
+                            auto pos = soc_tr::partner(sigc_posi_tau_cplx, sign);
+                            auto neg = soc_tr::partner(sigc_nega_tau_cplx, sign);
+                            if (defer_spinor_sigc_restore)
+                            {
+                                sigc_posi_tau_ir_channels[3 - ispinor_ket] = std::move(pos);
+                                sigc_nega_tau_ir_channels[3 - ispinor_ket] = std::move(neg);
+                            }
+                            else
+                                flush_sigc_channel(1, 1 - ispinor_ket, pos, neg, cplxdb(0.5, 0.0),
+                                                   sigc_t2f_value_cplx, sizeof(cplxdb));
+                        }
                         if (defer_spinor_sigc_restore)
                         {
                             const auto channel = static_cast<std::size_t>(ispinor_bra * 2 + ispinor_ket);

@@ -58,6 +58,7 @@
 #include <optional>
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
+#include "soc_time_reversal.h"
 #endif
 
 namespace librpa_int {
@@ -2696,6 +2697,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     // omp_lock_t lock_chi0_fourier_cosine;
     // omp_init_lock(&lock_chi0_fourier_cosine);
     // int count_gf = 0;
+#ifdef LIBRPA_USE_LIBGDLA
+    const bool check_soc_pair = n_soc == 2 && soc_tr::requested(comm_h.comm,
+        gdla_periodic_rpa && this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+        chi0_band_space_complete && band_mask.empty() && libri_threshold_G == 0);
+#endif
     map<double, Chi0CollectMap<Tdata>> chi0_freq_R;
     for (size_t it = 0; it != tfg.size(); it++)
     {
@@ -2706,10 +2712,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> chi0s_IJR;
             std::clock_t cpu_clock_start_isp_tau = clock();
             double wtime_start_isp_tau = omp_get_wtime();
+            std::array<bool, 2> paired_spin{};
             for (auto is1 = 0; is1 < n_soc; is1++)
             {
                 for (auto is2 = 0; is2 < n_soc; is2++)
                 {
+                    if (is1 == 1 && paired_spin[1 - is2]) continue;
                     std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> gf_po_libri;
                     std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> gf_ne_libri;
 
@@ -2725,24 +2733,43 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     }
                     if (this->is_mf_eigvec_k_distributed_)
                     {
-                        global::profiler.start("chi0_gf_pos_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                        comm_h.barrier();
-                        global::profiler.stop("chi0_gf_pos_entry_wait");
-                        build_gf_Rt_libri_kblacs_para(
-                            this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
-                            isp, is1, is2, this->pbc, this->symmetry_context,
-                            use_gf_symmetry,
-                            this->pbc.kfrac_list, Rs_gf, tau,
-                            gf_po_libri, this->band_mask);
-                        global::profiler.start("chi0_gf_neg_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                        comm_h.barrier();
-                        global::profiler.stop("chi0_gf_neg_entry_wait");
-                        build_gf_Rt_libri_kblacs_para(
-                            this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
-                            isp, is1, is2, this->pbc, this->symmetry_context,
-                            use_gf_symmetry,
-                            this->pbc.kfrac_list, Rs_gf, -tau,
-                            gf_ne_libri, this->band_mask);
+                        auto build_pair = [&](int bra, int ket, auto &pos, auto &neg) {
+                            global::profiler.start("chi0_gf_pos_entry_wait", LIBRPA_VERBOSE_DEBUG);
+                            comm_h.barrier();
+                            global::profiler.stop("chi0_gf_pos_entry_wait");
+                            build_gf_Rt_libri_kblacs_para(
+                                this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
+                                isp, bra, ket, this->pbc, this->symmetry_context,
+                                use_gf_symmetry,
+                                this->pbc.kfrac_list, Rs_gf, tau,
+                                pos, this->band_mask);
+                            global::profiler.start("chi0_gf_neg_entry_wait", LIBRPA_VERBOSE_DEBUG);
+                            comm_h.barrier();
+                            global::profiler.stop("chi0_gf_neg_entry_wait");
+                            build_gf_Rt_libri_kblacs_para(
+                                this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
+                                isp, bra, ket, this->pbc, this->symmetry_context,
+                                use_gf_symmetry,
+                                this->pbc.kfrac_list, Rs_gf, -tau,
+                                neg, this->band_mask);
+                        };
+                        build_pair(is1, is2, gf_po_libri, gf_ne_libri);
+#ifdef LIBRPA_USE_LIBGDLA
+                        if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                        {
+                            if (check_soc_pair && is1 == 0)
+                            {
+                                decltype(gf_po_libri) pos, neg;
+                                build_pair(1, 1 - is2, pos, neg);
+                                const double sign = is2 == 0 ? 1 : -1;
+                                paired_spin[is2] = soc_tr::agree(comm_h.comm,
+                                    soc_tr::compare(gf_po_libri, pos, sign),
+                                    soc_tr::compare(gf_ne_libri, neg, sign));
+                                global::ofs_myid << "SOC TR chi0 tau=" << it + 1 << " ket=" << is2
+                                                 << " reuse=" << paired_spin[is2] << "\n";
+                            }
+                        }
+#endif
                     }
                     else
                     {
@@ -2812,6 +2839,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     // collect chi0 on selected atpairs and, for q/uhap split, selected R vectors
                     global::profiler.start("chi0_libri_routing_collect_Rs", "Collect R blocks");
                     auto &local_chi0s = with_chi0_solver([](auto &solver) -> auto & { return solver.chi0s; });
+#ifdef LIBRPA_USE_LIBGDLA
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                        if (is1 == 0 && paired_spin[is2]) soc_tr::sum_bubble_partners(local_chi0s);
+#endif
                     if (comm_h.nprocs > 1)
                     {
                         if (use_chi0_rspace_symmetry)
