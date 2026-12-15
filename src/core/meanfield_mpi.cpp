@@ -1447,14 +1447,32 @@ struct GFStarPlan
     std::vector<int> sources;
     std::vector<std::size_t> offsets{0};
     std::vector<GFStarColumn> columns;
+    std::vector<std::optional<GFStarColumn>> inverse;
+    std::size_t total_sources = 0;
 
     void pack(std::size_t source, const Matz &gf_k, Matz &kmat) const
     {
-        const auto matrix = matz_to_complex_matrix(gf_k);
+        auto matrix = matz_to_complex_matrix(gf_k);
         const int n = matrix.nr;
         const auto first = offsets[source], last = offsets[source + 1];
         const auto stride = columns.size();
         std::vector<cplxdb> scratch(n);
+        // A split star can start at a different member. Undo its
+        // antiunitary operation first, then return to the common IBZ gauge.
+        if (inverse[source])
+        {
+            const auto &op = *inverse[source];
+            if (op.conjugate)
+                for (int i = 0; i < n * n; ++i) matrix.c[i] = std::conj(matrix.c[i]);
+            ComplexMatrix ibz(n, n);
+            for (int i = 0; i < n; ++i)
+            {
+                op.rotation.multiply_row(i, matrix.c, n, scratch.data());
+                for (int j = 0; j < n; ++j)
+                    ibz(i, j) = op.rotation.multiply_adjoint_column(scratch.data(), j);
+            }
+            matrix = std::move(ibz);
+        }
         for (auto col = first; col < last; ++col)
         {
             const auto &op = columns[col];
@@ -1479,27 +1497,65 @@ static GFStarPlan build_full_grid_gf_plan(
     const std::map<atom_t, size_t> &atom_nw, const std::vector<Vector3_Order<double>> &kfrac,
     const KPointBlacsParallelContext &ctxt,
     const symmetry_kstar_representative_indices_t &reps,
-    const symmetry_kstar_member_kfrac_targets_t &targets, int nao)
+    const symmetry_kstar_member_kfrac_targets_t &targets, const MeanField &mf,
+    const std::vector<double> &imagtimes)
 {
     GFStarPlan plan;
     const auto &local = ctxt.kpoints_local();
+    const int nao = mf.get_n_aos();
+    const bool positive = std::any_of(imagtimes.begin(), imagtimes.end(), [](double t) { return t > 0; });
+    const bool negative = std::any_of(imagtimes.begin(), imagtimes.end(), [](double t) { return t <= 0; });
+    const auto &weight = mf.get_weight()[0];
+    const auto &energy = mf.get_eigenvals()[0];
+    // Full-grid eigensolvers can preserve a subgroup more accurately than
+    // the nominal crystal group. Split a star when any contributing band
+    // differs. This is a prefilter, not a bound on the AO product error.
+    const auto compatible = [&](int a, int b) {
+        if (a == b) return true;
+        for (int ib = 0; ib < mf.get_n_states(); ++ib)
+        {
+            if (weight(a, ib) != weight(b, ib)) return false;
+            const double occ = 0.5 * weight(a, ib);
+            if ((positive && occ < 1.0 / mf.get_n_kpoints()) || (negative && occ > 0))
+                if (!(std::abs(energy(a, ib) - energy(b, ib)) <= 1e-11)) return false;
+        }
+        return true;
+    };
+    std::map<Vector3_Order<double>, int> indices;
+    for (int i = 0; i < mf.get_n_kpoints(); ++i) indices.emplace(kfrac[i], i);
     for (std::size_t s = 0; s < reps.size(); ++s)
     {
-        const int ik = reps[s];
-        if (std::find(local.begin(), local.end(), ik) == local.end()) continue;
-        plan.sources.push_back(ik);
         const auto &star = ctx.kstars[s];
-        for (std::size_t j = 0; j < star.members.size(); ++j)
-        {
+        const auto rotation = [&](std::size_t j, bool inverse) {
             const auto &member = star.members[j];
             const auto &k = targets[s][j];
-            auto m = build_symmetry_kspace_rotation_matrix(
-                ctx, layouts, member, atom_nw, kfrac[ik], member.time_reversal, &k);
+            const auto m = build_symmetry_kspace_rotation_matrix(
+                ctx, layouts, member, atom_nw, kfrac[reps[s]], member.time_reversal, &k);
             if (m.nr != nao || m.nc != nao)
                 throw LIBRPA_RUNTIME_ERROR("Inconsistent AO dimension for k-star Green's function");
-            plan.columns.push_back({k, SparseSymmetryRotation(m, true), member.time_reversal});
+            // Forward is M^T, its inverse is conj(M).
+            return GFStarColumn{k, inverse ? SparseSymmetryRotation(conj(m))
+                                           : SparseSymmetryRotation(m, true), member.time_reversal};
+        };
+        std::vector<std::pair<int, std::vector<std::size_t>>> groups{{reps[s], {}}};
+        for (std::size_t j = 0; j < star.members.size(); ++j)
+        {
+            const int ik = indices.at(targets[s][j]);
+            auto it = std::find_if(groups.begin(), groups.end(),
+                [&](const auto &g) { return compatible(g.first, ik); });
+            if (it == groups.end()) groups.push_back({ik, {j}});
+            else it->second.push_back(j);
         }
-        plan.offsets.push_back(plan.columns.size());
+        plan.total_sources += groups.size();
+        for (const auto &[ik, members] : groups)
+        {
+            if (std::find(local.begin(), local.end(), ik) == local.end()) continue;
+            plan.sources.push_back(ik);
+            plan.inverse.emplace_back();
+            if (ik != reps[s]) plan.inverse.back() = rotation(members.front(), true);
+            for (const auto j : members) plan.columns.push_back(rotation(j, false));
+            plan.offsets.push_back(plan.columns.size());
+        }
     }
     return plan;
 }
@@ -1806,7 +1862,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
                 {
                     plan = build_full_grid_gf_plan(
                         symmetry_context, wfc_layouts, atom_nw, kfrac_list, kblacs_ctxt,
-                        reps, targets, n_aos);
+                        reps, targets, mf, imagtimes);
                 }
                 catch (const std::exception &e)
                 {
@@ -1819,7 +1875,8 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
                         mf, kfrac_list, imagtimes, Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask);
                 auto reduced = gf_kblacs_impl(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list,
                     imagtimes, Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask, &plan);
-                global::ofs_myid << "GF full-grid k-stars: representatives=" << reps.size()
+                global::ofs_myid << "GF full-grid k-stars: representatives=" << plan.total_sources
+                                 << " crystal_stars=" << reps.size()
                                  << " members=" << n_kpoints << " local_sources=" << plan.sources.size()
                                  << " local_members=" << plan.columns.size() << std::endl;
                 if (mode == 1) return reduced;

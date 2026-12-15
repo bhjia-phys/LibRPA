@@ -14,6 +14,22 @@ the contraction. This preserves the operation, spin and gauge of every
 restored image. The standalone finite-image builder still returns the
 unfolded representatives.
 
+### Testing irreducible X intermediates in periodic χ₀
+
+Set `LIBRPA_CHI0_X_STARS=1` to reuse X half-products in a symmetry-enabled
+LibGDLA calculation with real scalar orbitals, one spin, complete unmasked
+bands and AO and auxiliary shell layouts. This requires a LibGDLA build
+with `set_x_stars`. The default computes every required X directly.
+For a fixed atom pair the ABF, partner AO and local AO axes transform
+with transposed real shell rotations. Missing representatives, different
+atom pairs and sources in other memory batches retain direct products.
+
+Inspect `LibGDLA chi0 X stars restored_local_both_signs` in each rank log.
+The count includes both signs and may be replicated across ranks. Compare
+with this variable unset on the same inputs. Screening and symmetry errors
+in the original C or G matrices can affect the reconstructed products.
+The Green's function check below tests a different operation.
+
 ### Testing full-grid Green's functions with irreducible k points
 
 `LIBRPA_GF_FULL_KSTARS` is a process environment variable. The default
@@ -30,6 +46,14 @@ bands and a complete reduced star mapping, the following modes are available.
   after checking the same input, settings and gauge. Symmetry-related
   eigenvalues, occupations and AO products must agree. A complete grid
   alone cannot establish this property.
+
+Both modes subdivide the crystal stars using the input occupations and
+eigenvalues. Members must have identical occupations and agree within
+`1e-11` Ha on each band contributing to the requested time signs. A paired
+call checks the union of both sign selections. Read `representatives` and
+`crystal_stars` in the rank log to distinguish the number of products
+per time from the nominal star count. This prefilter cannot detect
+inconsistent wavefunctions or bound the AO error.
 
 Each representative owner forms one product per time and rotates it into
 all target k gauges before the existing Fourier transform and reduction.

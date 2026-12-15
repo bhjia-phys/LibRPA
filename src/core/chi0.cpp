@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <limits>
+#include <tuple>
 #include <ctime>
 #include <cmath>
 #include <iostream>
@@ -475,6 +478,61 @@ static std::array<int, 3> canonicalize_chi0_symmetry_R(
             centered_mod(R[1], period[1]),
             centered_mod(R[2], period[2])};
 }
+
+#if defined(LIBRPA_USE_LIBGDLA) && __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
+// X(A,K,V) has an auxiliary and an AO index on A and one AO index on K.
+// Real orbitals use the same transposed shell rotations for both signs.
+using ChiXStars = gdla::contractions::PeriodicPolarizability<double>::XStars;
+static ChiXStars make_chi_x_stars(const SymmetryContext &ctx, const AtomicBasis &abf,
+                                   const AtomicBasis &ao, const std::array<int, 3> &period)
+{
+    ChiXStars stars;
+    const auto aux_layouts = abf.build_species_basis_layouts(ctx.atom_to_type);
+    const auto ao_layouts = ao.build_species_basis_layouts(ctx.atom_to_type);
+    std::map<std::tuple<bool, int, int>, int> axes;
+    const auto axis = [&](bool aux, atom_t atom, int op) {
+        const int type = ctx.atom_to_type.at(atom);
+        auto [it, fresh] = axes.try_emplace(std::make_tuple(aux, type, op));
+        if (fresh)
+        {
+            const auto m = ctx.get_rotation_matrix(aux ? aux_layouts : ao_layouts, type, op);
+            it->second = stars.add_axis(m.nr, [&](int i, int j) {
+                const auto v = m(j, i);
+                // Discard only roundoff from the complex-to-real harmonic transform.
+                constexpr double roundoff = 32 * std::numeric_limits<double>::epsilon();
+                if (std::abs(v.imag()) > roundoff)
+                    throw LIBRPA_RUNTIME_ERROR("Complex rotation in a real chi0 X star");
+                return std::abs(v.real()) < roundoff ? 0.0 : v.real();
+            });
+        }
+        return it->second;
+    };
+    for (const auto &sector : ctx.rspace_sector_stars)
+    {
+        const auto &pair = sector.first;
+        const auto key = [&](const Vector3_Order<int> &v) {
+            const auto r = canonicalize_chi0_symmetry_R({v.x, v.y, v.z}, period);
+            return std::array<int, 5>{as_int(pair.first), as_int(pair.second), r[0], r[1], r[2]};
+        };
+        for (const auto &[r, members] : sector.second)
+        {
+            const auto source = key(r);
+            for (const auto &member : members)
+            {
+                // A resident batch is scoped to one left site and may only
+                // contain a subset of the partner atoms.
+                if (member.full_atom_pair != pair || key(member.full_R) == source) continue;
+                const auto op = member.isym;
+                const int u = axis(true, pair.first, op);
+                const int j = axis(false, pair.second, op);
+                const int p = axis(false, pair.first, op);
+                stars.add_image(key(member.full_R), source, u, j, p);
+            }
+        }
+    }
+    return stars;
+}
+#endif
 
 static std::map<std::pair<int, int>, std::set<std::array<int, 3>>>
 convert_symmetry_irreducible_sector_to_libri_chi0(
@@ -2480,6 +2538,34 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             global::lib_printf(
                 "Reducing chi0 real-space blocks with symmetry irreducible sectors\n");
         with_chi0_solver([&](auto &solver) { solver.set_symmetry(true, libri_chi0_irreducible_sector); });
+#if defined(LIBRPA_USE_LIBGDLA) && __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
+        if constexpr (std::is_same_v<Tdata, double>)
+        {
+            if (gdla_periodic_rpa && mf.get_n_spins() == 1 && mf.get_n_spinor() == 1 &&
+                band_mask.empty() && atbasis_wfc.has_l_shells())
+            {
+                const char *opt = std::getenv("LIBRPA_CHI0_X_STARS");
+                int enable = opt && std::strcmp(opt, "1") == 0;
+                MPI_Bcast(&enable, 1, MPI_INT, 0, comm_h.comm);
+                if (enable)
+                {
+                    ChiXStars stars;
+                    int ready = 1;
+                    try
+                    {
+                        stars = make_chi_x_stars(symmetry_context, abf_Cs, atbasis_wfc, period_array);
+                    }
+                    catch (const std::exception &e)
+                    {
+                        global::ofs_myid << "chi0 X stars unavailable: " << e.what() << std::endl;
+                        ready = 0;
+                    }
+                    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, comm_h.comm);
+                    if (ready) gdla_periodic_rpa->set_x_stars(std::move(stars));
+                }
+            }
+        }
+#endif
     }
     // The solvers produce chi0s on the same full communicator. The q/uhap
     // split narrows the requested atom pairs first; once Cs/Gs are scoped to the
@@ -2690,6 +2776,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
                     global::profiler.stop("chi0_libri_routing_cal_chi0s");
 #ifdef LIBRPA_USE_LIBGDLA
+#if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
+                    if (gdla_periodic_rpa && gdla_periodic_rpa->last_dispatch().restored_x)
+                        global::ofs_myid << "LibGDLA chi0 X stars restored_local_both_signs="
+                                         << gdla_periodic_rpa->last_dispatch().restored_x << "\n";
+#endif
                     if (comm_h.is_root() && (gdla_rpa || gdla_periodic_rpa))
                     {
                         const auto dispatch = gdla_rpa ? gdla_chi0_dispatch(*gdla_rpa, 0)

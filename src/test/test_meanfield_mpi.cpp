@@ -685,6 +685,13 @@ static void test_gf_full_grid_representatives(bool antiunitary)
         const auto changed = mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, taus, Rs);
         setenv("LIBRPA_GF_FULL_KSTARS", "check", 1);
         compare(changed);
+        // Breaking the virtual spectrum requires a second source for
+        // the pair. Its own Bloch phase and antiunitary map must cancel.
+        setenv("LIBRPA_GF_FULL_KSTARS", "1", 1);
+        const double saved = mf.get_eigenvals()[0](1, 1);
+        mf.get_eigenvals()[0](1, 1) += 0.01;
+        compare(mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, taus, Rs));
+        mf.get_eigenvals()[0](1, 1) = saved;
         unsetenv("LIBRPA_GF_FULL_KSTARS");
         compare(changed);
         if (old) setenv("LIBRPA_GF_FULL_KSTARS", previous.c_str(), 1);
