@@ -115,4 +115,37 @@ void sum_bubble_partners(Blocks &source)
             for (auto &v : *item.second.data) v = 2.0 * v.real();
 }
 
+// A rank may own no blocks. Both channels must have exactly the same
+// placement before we add locally, including on otherwise idle ranks.
+template<class Blocks>
+bool combine_bubbles(MPI_Comm comm, Blocks &first, const Blocks &second)
+{
+    const auto compatible = [&]() {
+        if (first.size() != second.size()) return false;
+        for (const auto &[i, row] : first)
+        {
+            const auto other = second.find(i);
+            if (other == second.end() || other->second.size() != row.size()) return false;
+            for (const auto &[jr, a] : row)
+            {
+                const auto it = other->second.find(jr);
+                if (it == other->second.end()) return false;
+                const auto &b = it->second;
+                if (a.shape.size() != b.shape.size() ||
+                    !std::equal(a.shape.begin(), a.shape.end(), b.shape.begin()) ||
+                    !a.data || !b.data || a.data->size() != b.data->size()) return false;
+            }
+        }
+        return true;
+    };
+    int ok = compatible();
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!ok) return false;
+
+    for (auto &[i, row] : first)
+        for (auto &[jr, a] : row)
+            a += second.at(i).at(jr);
+    return true;
+}
+
 } // namespace librpa_int::soc_tr

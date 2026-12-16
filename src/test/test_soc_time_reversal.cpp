@@ -47,6 +47,23 @@ int main(int argc, char **argv)
     assert(!agree(comm, compare(upper, Map{}, -1)));
     if (!upper.empty()) down[3][7] = RI::Tensor<Z>({2, 1});
     assert(!agree(comm, compare(upper, down, 1)));
+    // One incompatible owner must force the original two collects everywhere.
+    Map a = partner(upper, 1), b = partner(upper, 1);
+    Map wrong_shape = partner(upper, 1);
+    if (rank == size - 1) wrong_shape[3][7] = RI::Tensor<Z>({2, 1});
+    assert(!combine_bubbles(comm, a, wrong_shape));
+    Map wrong_key = partner(upper, 1);
+    if (rank == size - 1) { wrong_key[3][8] = wrong_key[3].at(7); wrong_key[3].erase(7); }
+    assert(!combine_bubbles(comm, a, wrong_key));
+    assert(combine_bubbles(comm, a, b));
+    if (rank == size - 1)
+    {
+        assert(a[3][7].ptr()[0] == Z(2, -4));
+        assert(a[3][7].ptr()[1] == Z(6, 8));
+        assert(b[3][7].ptr()[1] == Z(3, 4));
+    }
+    assert(combine_bubbles(comm, a, b));
+    if (rank == size - 1) assert(a[3][7].ptr()[0] == Z(3, -6));
     setenv("LIBRPA_SOC_TR_REUSE", "1", 1);
     assert(requested(comm, true));
     if (!rank) unsetenv("LIBRPA_SOC_TR_REUSE");
