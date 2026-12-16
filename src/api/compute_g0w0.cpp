@@ -29,7 +29,6 @@
 #include "../core/timefreq.h"
 #if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
 #include "../core/wc_q_batch.h"
-#include "../utils/dev_options.h"
 #endif
 #include "../io/fs.h"
 #include "../io/global_io.h"
@@ -468,7 +467,8 @@ collect_w_blacs_to_atom_pairs(
     librpa_int::WcFreqQResult &wc,
     const librpa_int::AtomicBasis &basis_aux, const librpa_int::ArrayDesc &desc_abf,
     const librpa_int::MpiCommHandler &comm_h, const librpa_int::PeriodicBoundaryData &pbc,
-    const librpa_int::SymmetryContext &symmetry, const librpa_int::SymmetryQPointView *restore_view)
+    const librpa_int::SymmetryContext &symmetry, const librpa_int::SymmetryQPointView *restore_view,
+    [[maybe_unused]] bool batch_wc)
 {
     using namespace librpa_int;
 
@@ -551,10 +551,8 @@ collect_w_blacs_to_atom_pairs(
 
 #if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
     WcQCollector batch(basis_aux, desc_abf, comm_h);
-    const bool use_batch =
-        (global::dev_opts.use_wc_q_batch || global::dev_opts.use_gpu_q_batch) &&
-        !wc.complex_q.empty() && (restore_view || wc.complex_q.begin()->second.size() > 1) &&
-        batch.prepare();
+    const bool use_batch = batch_wc && !wc.complex_q.empty() &&
+        (restore_view || wc.complex_q.begin()->second.size() > 1) && batch.prepare();
 #endif
     for (auto &[freq, qs] : wc.complex_q)
     {
@@ -984,7 +982,8 @@ void librpa_int::api::build_gw_sigma_for_task(
                        "Collect compressed Wc from BLACS to atom pairs");
         Wc_freq_q_atom_pair = collect_w_blacs_to_atom_pairs(
             Wc, pds->basis_aux_shrink, wc_desc_abf, pds->comm_h, pds->pbc,
-            pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr);
+            pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr,
+            chi0.wc_q_batch());
         profiler.stop("collect_Wc_blacs_to_atom_pairs");
     }
     else if (Wc.complex_q.empty())

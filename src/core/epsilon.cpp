@@ -30,7 +30,6 @@
 #include "../math/vector3_order.h"
 #include "../utils/base_utility.h"
 #include "../utils/constants.h"
-#include "../utils/dev_options.h"
 #include "../utils/libri_utils.h"
 #include "../utils/profiler.h"
 #include "../utils/utils_mem.h"
@@ -2343,8 +2342,7 @@ struct WcResponsePlan
                 chi0.symmetry_context, layouts, atom_nabf, chi0.pbc);
 #ifdef LIBRPA_USE_LIBGDLA
         const auto n = chi0.atbasis_abf.nb_total;
-        if (!restore && (global::dev_opts.use_wc_q_batch || global::dev_opts.use_gpu_q_batch) &&
-            n > 0 && n <= 2048)
+        if (!restore && chi0.wc_q_batch() && n > 0 && n <= 2048)
         {
             // Conservative bound even if all the local pairs reside on one rank.
             std::size_t budget = std::size_t(128) << 20;

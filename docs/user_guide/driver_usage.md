@@ -294,20 +294,33 @@ to enable it (default `OFF`). For an external ELPA, check whether it was
 built with OpenMP and whether its OpenMP runtime is compatible with
 LibRPA and BLAS.
 
-### Experimental q batches for the periodic LibGDLA response
+### Automatic q batching for the periodic LibGDLA response
 
-The standalone driver supports three experimental q-batch options in a
-LibGDLA build. All default to false. Enable `use_shrink_abfs = t` and
-`use_shrink_chi = t` for a compressed GW calculation.
+With `parallel_routing = libgdla`, `use_gpu = t` and `use_kpara_scf_eigvec = t`,
+LibRPA requests GPU q batches when each SCF k-point group has a single MPI
+rank and there are more SCF k points than groups. No batch option is needed.
+For example, 64 k points on 16 single-rank groups give four k points per rank.
+A partial last wave also qualifies. All ranks make the same decision, including
+those with only one k point. Sharing a node does not imply shared ownership
+of a matrix. CPU calculations and multi-rank BLACS groups keep their previous
+defaults.
+
+For compressed GW, use `use_shrink_abfs = t` and `use_shrink_chi = t` to
+project the response from the full basis. The per-rank log reports the SCF
+distribution under `Automatic GPU q batching:`. Each stage still checks its
+q grid, symmetry and workspace before using the batch path.
+
+The following existing driver settings override automatic selection.
+Setting either CPU switch to true selects only the requested CPU stages.
 
 | Option | Operation |
 | --- | --- |
 | `use_chi0_q_batch = t` | Batch the ABF projection of the real or SOC periodic LibGDLA response on the CPU. The real path also batches the Fourier transform. |
 | `use_wc_q_batch = t` | Batch the response collection for W pools, redistribute compressed Wc to atom pairs in windows, and expand Wc on the CPU before q-to-R or frequency export. |
 | `use_gpu_q_batch = t` | Request both options and run their projection products on the dataset's LibDDLA GPU handle. This takes precedence over the two CPU switches. |
+| `use_gpu_q_batch = f` | Disable automatic GPU batching. Explicit CPU requests still apply. |
 
-For the GPU path, set `use_gpu = t` and `use_gpu_q_batch = t` with
-`parallel_routing = libgdla`. Each q owner uses two complex FP64 batched
+On the GPU path each q owner uses two complex FP64 batched
 GEMMs per window. Compression computes `U chi0 U^H` and expansion computes
 `U^H Wc U`, where U has the compressed basis on its rows. The intermediate
 stays on the device. MPI redistribution, packing and Fourier transforms
@@ -358,7 +371,7 @@ host storage is limited to the two Coulomb matrices and frequency responses
 for one q point per group. Collection, redistribution and unequal q workloads
 can limit scaling. Groups without a q point in a batch are idle.
 
-With `use_wc_q_batch` or `use_gpu_q_batch`, eligible W pools collect several
+When Wc batching is active, eligible W pools collect several
 q points at one frequency in a single exchange. Each pool requests only
 its own (atom, q) keys. Distributed symmetry projection of the response
 retains the single-q collection. The dielectric factorization stays local

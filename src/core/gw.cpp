@@ -1665,6 +1665,7 @@ void G0W0::build_spacetime(
 
         Chi0 unfold_helper(mf, atbasis_wfc, *basis_aux_compressed, pbc, symmetry_context, tfg, kblacs_ctxt,
                            *desc_wfc_in, is_eigvec_k_distributed_, this->use_symmetry_context);
+        unfold_helper.configure_q_batch(parallel_routing, use_gpu);
 
         if (output_wc_rf)
         {

@@ -169,6 +169,28 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
         assert(static_cast<std::size_t>(ad.m_loc()) * ad.n_loc() <=
                static_cast<std::size_t>(std::numeric_limits<int>::max()));
     Chi0 chi(mf, wfc, aux, pbc, symmetry, times, kctx, wd, inconsistent && grid.myid != 0 ? !enabled : enabled, dense_symmetry);
+    if (!inconsistent)
+    {
+        // Derive the expected decision independently from the actual dispatch.
+        // This includes a partial wave (5 points / 4 ranks) and split matrices.
+        int max_local = static_cast<int>(kctx.kpoints_local().size());
+        grid.comm_h().allreduce(MPI_IN_PLACE, &max_local, 1, MPI_MAX);
+        const bool eligible = enabled && kctx.comm_blacs_h.nprocs == 1 && max_local > 1;
+        auto &opts = global::dev_opts;
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBGDLA, true);
+        assert(chi.gpu_q_batch() == (eligible && !opts.use_wc_q_batch));
+        assert(chi.wc_q_batch() == (eligible || opts.use_wc_q_batch));
+        opts.use_gpu_q_batch = false;
+        assert(!chi.gpu_q_batch() && chi.wc_q_batch() == opts.use_wc_q_batch);
+        opts.use_gpu_q_batch = true;
+        assert(chi.gpu_q_batch() && chi.wc_q_batch());
+        opts.use_gpu_q_batch.reset();
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBRI, true);
+        assert(!chi.gpu_q_batch());
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBGDLA, false);
+        assert(!chi.gpu_q_batch());
+        chi.configure_q_batch(LIBRPA_ROUTING_LIBGDLA, gpu);
+    }
     Chi0QMap response;
     atpair_k_cplx_mat_t veps, vwc;
     // Oversized controls intentionally retain tiny input blocks. The size guard
@@ -328,7 +350,7 @@ int main(int argc, char **argv)
         {
             for (int groups : {1, 2, 4})
                 if (grid.nprocs % groups == 0)
-                    for (int nq : {1, 3, 5})
+                    for (int nq : {1, 3, 4, 5})
                         if (groups <= nq)
                             for (bool enabled : {false, true})
                                 check(grid, nq, groups, gpu, cpu, enabled);
