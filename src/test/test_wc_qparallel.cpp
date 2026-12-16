@@ -14,6 +14,7 @@
 #include "../io/global_io.h"
 #include "../math/utils_matrix_m_mpi.h"
 #include "../utils/constants.h"
+#include "../utils/dev_options.h"
 #include "mpi_test_config.h"
 
 namespace
@@ -351,6 +352,19 @@ int main(int argc, char **argv)
                         // collection fallback, just as full-grid W does.
                         check(grid, 3, 2, gpu, cpu, enabled, false, false,
                               interleaved, false, 0, true, shell_metadata);
+        if (!preparation_only && grid.nprocs == 4)
+        {
+            // Different q per group, a partial last wave, sparse source
+            // ownership, and a single-rank or multi-rank BLACS pool.
+            global::dev_opts.use_wc_q_batch = true;
+            for (bool interleaved : {false, true})
+            {
+                check(grid, 5, 2, gpu, cpu, true, false, false, interleaved);
+                check(grid, 7, 4, gpu, cpu, true, false, false, interleaved);
+                check(grid, 3, 2, gpu, cpu, true, false, false, interleaved, false, 0, true);
+            }
+            global::dev_opts.use_wc_q_batch = false;
+        }
         if (grid.nprocs == 4 && !gpu && !cpu)
             for (bool interleaved : {false, true})
             {

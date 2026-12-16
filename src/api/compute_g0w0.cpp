@@ -27,6 +27,10 @@
 #include "../core/meanfield.h"
 #include "../core/qpe_solver.h"
 #include "../core/timefreq.h"
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
+#include "../core/wc_q_batch.h"
+#include "../utils/dev_options.h"
+#endif
 #include "../io/fs.h"
 #include "../io/global_io.h"
 #include "../math/complexmatrix.h"
@@ -545,6 +549,13 @@ collect_w_blacs_to_atom_pairs(
         }
     };
 
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
+    WcQCollector batch(basis_aux, desc_abf, comm_h);
+    const bool use_batch =
+        (global::dev_opts.use_wc_q_batch || global::dev_opts.use_gpu_q_batch) &&
+        !wc.complex_q.empty() && (restore_view || wc.complex_q.begin()->second.size() > 1) &&
+        batch.prepare();
+#endif
     for (auto &[freq, qs] : wc.complex_q)
     {
         if (restore_view)
@@ -553,6 +564,18 @@ collect_w_blacs_to_atom_pairs(
             qs = restore_symmetry_dense_wq_map(qs, pbc, *restore_view, symmetry, basis_aux, desc_abf);
             global::profiler.stop("g0w0_restore_compressed_full_q");
         }
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
+        if (use_batch)
+        {
+            const auto count = qs.size();
+            const int windows = batch.collect(qs, Wc_freq_q_atom_pair[freq]);
+            if (windows)
+            {
+                ofs_myid << "Wc q collection: points=" << count << " windows=" << windows << "\n";
+                continue;
+            }
+        }
+#endif
         collect(freq, qs, cplxdb{});
     }
     for (auto &[freq, qs] : wc.real_q)

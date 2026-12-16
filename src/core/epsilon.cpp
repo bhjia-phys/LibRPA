@@ -30,6 +30,7 @@
 #include "../math/vector3_order.h"
 #include "../utils/base_utility.h"
 #include "../utils/constants.h"
+#include "../utils/dev_options.h"
 #include "../utils/libri_utils.h"
 #include "../utils/profiler.h"
 #include "../utils/utils_mem.h"
@@ -2324,34 +2325,57 @@ Matz collect_wc_coulomb(const Chi0 &chi0, const atpair_k_cplx_mat_t &coulomb,
     return result;
 }
 
-Matz collect_wc_chi0(Chi0 &chi0, double frequency, const Vector3_Order<double> &q,
-    const MpiCommHandler &source_comm, const ArrayDesc &target_desc, bool target,
-    const WcCollectionRequest &request)
+// Layout and symmetry eligibility are invariant over all q and frequencies.
+// Distributed symmetry restoration must still see one q at a time.
+struct WcResponsePlan
 {
     std::map<atom_t, size_t> atom_nabf;
     std::vector<SpeciesBasisLayout> layouts;
-    bool restore = false, distributed_symmetry = false;
-    prepare_wc_input_collectively(source_comm, "chi0 symmetry layout", [&]
+    bool restore = false;
+    int capacity = 1;
+
+    void init(const Chi0 &chi0, int groups)
     {
         atom_nabf = build_atom_nabf_map(chi0.atbasis_abf);
         layouts = chi0.atbasis_abf.build_species_basis_layouts(chi0.symmetry_context.atom_to_type);
-        // The restoration helper assumes this eligibility check. Ineligible
-        // metadata must retain the ordinary atom-block collection fallback.
         restore = chi0.use_symmetry_context && !chi0.qstar_only_symmetry &&
             can_symmetrize_symmetry_chi0_ibz_blocks(
                 chi0.symmetry_context, layouts, atom_nabf, chi0.pbc);
-        distributed_symmetry = restore && source_comm.nprocs > 1;
-    });
+#ifdef LIBRPA_USE_LIBGDLA
+        const auto n = chi0.atbasis_abf.nb_total;
+        if (!restore && (global::dev_opts.use_wc_q_batch || global::dev_opts.use_gpu_q_batch) &&
+            n > 0 && n <= 2048)
+        {
+            // Conservative bound even if all the local pairs reside on one rank.
+            std::size_t budget = std::size_t(128) << 20;
+            if (chi0.libri_collect_max_bytes > 0)
+                budget = std::min(budget, std::size_t(chi0.libri_collect_max_bytes));
+            const auto fit = budget / (sizeof(std::complex<double>) * n * n);
+            capacity = std::max(1, std::min(groups, int(std::min<std::size_t>(fit, 64))));
+        }
+#endif
+    }
+};
+
+Matz collect_wc_chi0(Chi0 &chi0, double frequency, const std::vector<Vector3_Order<double>> &qs,
+    std::size_t first, std::size_t last, std::size_t mine, const WcResponsePlan &plan,
+    const MpiCommHandler &source_comm, const ArrayDesc &target_desc,
+    const WcCollectionRequest &request)
+{
+    const bool target = first <= mine && mine < last;
+    const auto &q = qs[target ? mine : first];
+    const bool restore = plan.restore;
+    assert(!restore || last == first + 1);
     const bool local = chi0.get_chi0_q().count(frequency) &&
                        chi0.get_chi0_q().at(frequency).count(q);
     const atom_mapping<ComplexMatrix>::pair_t_old empty;
     const auto &local_blocks = local ? chi0.get_chi0_q().at(frequency).at(q) : empty;
     const auto restored = restore ? symmetrize_symmetry_chi0_ibz_blocks_if_needed(
-        source_comm, chi0.symmetry_context, layouts, local_blocks, q, chi0.pbc, atom_nabf,
+        source_comm, chi0.symmetry_context, plan.layouts, local_blocks, q, chi0.pbc, plan.atom_nabf,
         request.symmetry_pairs) : empty;
     const auto &response = restore ? restored : local_blocks;
     Matz result;
-    if (distributed_symmetry)
+    if (restore && source_comm.nprocs > 1)
     {
         prepare_wc_input_collectively(source_comm, "chi0 materialization", [&]
         {
@@ -2402,20 +2426,38 @@ Matz collect_wc_chi0(Chi0 &chi0, double frequency, const Vector3_Order<double> &
         std::map<int, std::map<std::pair<int, std::array<double, 3>>,
                                RI::Tensor<std::complex<double>>>> tensors;
         const std::array<double, 3> qa{q.x, q.y, q.z};
+        std::set<std::pair<int, std::array<double, 3>>> wanted;
+        const bool batch = last - first > 1;
         prepare_wc_input_collectively(source_comm, "chi0 collection request", [&]
         {
-            for (const auto &mu : response)
-                for (const auto &nu : mu.second)
-                {
-                    const auto nr = chi0.atbasis_abf.get_atom_nb(mu.first);
-                    const auto nc = chi0.atbasis_abf.get_atom_nb(nu.first);
-                    auto data = std::make_shared<std::valarray<std::complex<double>>>(nu.second.c, nu.second.size);
-                    tensors[mu.first][{nu.first, qa}] = RI::Tensor<std::complex<double>>({nr, nc}, data);
-                }
+            // Qualify the requested column atoms by q. comm_map2_first would
+            // replicate every q in this window onto every participating pool.
+            if (batch && target)
+                for (int atom : request.atoms.second) wanted.emplace(atom, qa);
+            for (std::size_t k = first; k < last; ++k)
+            {
+                const auto &v = qs[k];
+                if (!chi0.get_chi0_q().count(frequency) || !chi0.get_chi0_q().at(frequency).count(v))
+                    continue;
+                const auto &pairs = batch ? chi0.get_chi0_q().at(frequency).at(v) : response;
+                for (const auto &[i, row] : pairs)
+                    for (const auto &[j, block] : row)
+                    {
+                        const auto nr = chi0.atbasis_abf.get_atom_nb(i);
+                        const auto nc = chi0.atbasis_abf.get_atom_nb(j);
+                        auto data = std::make_shared<std::valarray<std::complex<double>>>(
+                            block.c, block.size);
+                        tensors[as_int(i)][{as_int(j), {v.x, v.y, v.z}}] =
+                            RI::Tensor<std::complex<double>>({nr, nc}, data);
+                    }
+            }
         });
         global::profiler.start("epsilon_prepare_chi0_2d_comm_map2", LIBRPA_VERBOSE_DEBUG);
-        const auto blocks = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
-            source_comm.comm, tensors, request.atoms.first, request.atoms.second);
+        const auto blocks = batch
+            ? RI::Communicate_Tensors_Map_Judge::comm_map2(
+                  source_comm.comm, tensors, request.atoms.first, wanted)
+            : RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+                  source_comm.comm, tensors, request.atoms.first, request.atoms.second);
         global::profiler.stop("epsilon_prepare_chi0_2d_comm_map2");
         prepare_wc_input_collectively(source_comm, "chi0 materialization", [&]
         {
@@ -2427,7 +2469,9 @@ Matz collect_wc_chi0(Chi0 &chi0, double frequency, const Vector3_Order<double> &
             global::profiler.stop("epsilon_prepare_chi0_2d_collect_block");
         });
     }
-    if (local) chi0.free_chi0_q(frequency, q);
+    for (std::size_t k = first; k < last; ++k)
+        if (chi0.get_chi0_q().count(frequency) && chi0.get_chi0_q().at(frequency).count(qs[k]))
+            chi0.free_chi0_q(frequency, qs[k]);
     return result;
 }
 #endif
@@ -3736,10 +3780,16 @@ WcFreqQResult compute_Wc_freq_q(
     local_desc.init(n, n, nb, nb, 0, 0);
     validate_wc_local_matrix_size(local_desc, world);
     WcCollectionRequest collection_request;
+    WcResponsePlan response_plan;
     prepare_wc_input_collectively(world, "collection request", [&]
     {
         collection_request = make_wc_collection_request(chi0.atbasis_abf, local_desc);
+        response_plan.init(chi0, n_q_groups);
     });
+    int capacity = response_plan.capacity;
+    world.allreduce(MPI_IN_PLACE, &capacity, 1, MPI_MIN);
+    if (capacity > 1)
+        global::ofs_myid << "Wc pool chi0 batch: capacity=" << capacity << "\n";
     const WcCollectionRequest empty_request;
     global::lib_printf_root("W q parallelism: %d groups, %d MPI ranks per group, %d x %d BLACS grid\n",
         n_q_groups, world.nprocs / n_q_groups, grid.nprows, grid.npcols);
@@ -3759,9 +3809,17 @@ WcFreqQResult compute_Wc_freq_q(
             auto veps = collect_wc_coulomb(chi0, coulmat_eps, qpoints[iq], world, local_desc, target, request);
             auto vwc = collect_wc_coulomb(chi0, coulmat_wc, qpoints[iq], world, local_desc, target, request, true);
             if (target) { input.coulomb_eps = std::move(veps); input.coulomb_wc = std::move(vwc); }
+        }
+        const std::size_t iq_local = wave + pool.kpoint_group_id();
+        for (std::size_t first = wave; first < end; first += capacity)
+        {
+            const auto last = std::min(first + capacity, end);
+            const bool target = first <= iq_local && iq_local < last;
+            const auto &request = target ? collection_request : empty_request;
             for (double freq : chi0.tfg.get_freq_nodes())
             {
-                auto response = collect_wc_chi0(chi0, freq, qpoints[iq], world, local_desc, target, request);
+                auto response = collect_wc_chi0(chi0, freq, qpoints, first, last, iq_local,
+                                                response_plan, world, local_desc, request);
                 prepare_wc_input_collectively(world, "chi0 retention", [&]
                 {
                     if (target) input.chi0.emplace(freq, std::move(response));
@@ -3771,7 +3829,7 @@ WcFreqQResult compute_Wc_freq_q(
         global::profiler.stop("epsilon_q_pool_collect");
         WcMatrices local;
         std::string error;
-        const std::size_t iq = wave + pool.kpoint_group_id();
+        const std::size_t iq = iq_local;
         try
         {
             if (iq < end)

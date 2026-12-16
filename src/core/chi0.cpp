@@ -3034,7 +3034,23 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     profiler.stop("chi0_libri_routing_ft_Rq");
                     chi0s_IJR.clear();
                     profiler.start("shrink_chi0_abfs", "Do shrink transformation");
-                    shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf, blacs_ctxt_h);
+#ifdef LIBRPA_USE_LIBGDLA
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                    {
+                        if (gdla_periodic_rpa &&
+                            (global::dev_opts.use_chi0_q_batch || global::dev_opts.use_gpu_q_batch))
+                        {
+                            batched = chi0_q_batch::shrink(
+                                chi0_tau_q[tau], qlist, sinvS, abf_Cs, atbasis_abf, blacs_ctxt_h,
+                                collect_max_bytes, global::dev_opts.use_gpu_q_batch);
+                            if (!batched)
+                                global::ofs_myid << "complex chi0 q batch unavailable, using ScaLAPACK\n";
+                        }
+                    }
+#endif
+                    if (!batched)
+                        shrink_abfs_chi0(chi0_tau_q[tau], sinvS, qlist, abf_Cs, atbasis_abf,
+                                         blacs_ctxt_h);
                     profiler.stop("shrink_chi0_abfs");
                 }
                 profiler.start("chi0_libri_routing_ft_tw");

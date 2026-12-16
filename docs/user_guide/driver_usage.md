@@ -302,9 +302,9 @@ LibGDLA build. All default to false. Enable `use_shrink_abfs = t` and
 
 | Option | Operation |
 | --- | --- |
-| `use_chi0_q_batch = t` | Fourier transform and project the real periodic LibGDLA response at each time node on the CPU. |
-| `use_wc_q_batch = t` | Expand the compressed atom-pair Wc matrices on the CPU before their q-to-R transform. This also applies to frequency export. |
-| `use_gpu_q_batch = t` | Request both batches and run their dense products on the dataset's LibDDLA GPU handle. This takes precedence over the two CPU switches. |
+| `use_chi0_q_batch = t` | Batch the ABF projection of the real or SOC periodic LibGDLA response on the CPU. The real path also batches the Fourier transform. |
+| `use_wc_q_batch = t` | Batch the response collection for W pools, redistribute compressed Wc to atom pairs in windows, and expand Wc on the CPU before q-to-R or frequency export. |
+| `use_gpu_q_batch = t` | Request both options and run their projection products on the dataset's LibDDLA GPU handle. This takes precedence over the two CPU switches. |
 
 For the GPU path, set `use_gpu = t` and `use_gpu_q_batch = t` with
 `parallel_routing = libgdla`. Each q owner uses two complex FP64 batched
@@ -315,12 +315,14 @@ remain on the host. Check the `chi0 q batch:` and `Wc q batch:` lines in
 per-rank logs for `GPU=1`. If any rank cannot set up the device workspace,
 all ranks use CPU batches. Errors during GPU execution stop the calculation.
 
-The response transform uses a positive, unnormalized three-dimensional FFT on
+The real response transform uses a positive, unnormalized three-dimensional FFT on
 a complete unshifted mesh with at most 4096 points. Builds with FFTW use
 its real transform. Without FFTW only power-of-two dimensions use the
 built-in FFT. Other meshes or incomplete R blocks use the original phases in
-a tiled real GEMM. SOC, symmetry-restored LibRI and delayed response
-transforms retain their original response paths.
+a tiled real GEMM. SOC uses the existing complex Fourier transform with
+unit spin factor. Its already spin-summed blocks enter the same dense
+projection at each time node. Look for `chi0 q batch: complex Fourier input`
+under the shrink timer. Delayed response transforms retain their original path.
 
 MPI distributes complete matrices in windows with at most one q per
 OpenMP thread on each rank. Set `OMP_MAX_ACTIVE_LEVELS=1` with an OpenMP
@@ -355,6 +357,21 @@ Fourier, symmetry and auxiliary-basis unfolding consumers. Additional retained
 host storage is limited to the two Coulomb matrices and frequency responses
 for one q point per group. Collection, redistribution and unequal q workloads
 can limit scaling. Groups without a q point in a batch are idle.
+
+With `use_wc_q_batch` or `use_gpu_q_batch`, eligible W pools collect several
+q points at one frequency in a single exchange. Each pool requests only
+its own (atom, q) keys. Distributed symmetry projection of the response
+retains the single-q collection. The dielectric factorization stays local
+to each pool. Look for `Wc pool chi0 batch:` and check the call count of
+`epsilon_prepare_chi0_2d_comm_map2`.
+
+After any full-grid restoration, compressed complex Wc can be transferred
+directly from the BLACS grid to the upper atom-pair owners. The line
+`Wc q collection:` reports the number of q points and MPI windows per
+frequency. The input and output collection paths each cap their q windows
+at 64 points and their main packing buffers at 128 MiB per rank. They use
+the ordinary collection for bases above 2048 functions or when a batch
+does not fit. These limits are separate from the projection workspace.
 
 GPU groups have separate DDLA handles and retain each process's GPU
 assignment. External LibDDLA installations need the same subcommunicator
