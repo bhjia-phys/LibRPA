@@ -1049,13 +1049,11 @@ void Chi0::replace_chi0_q_by_difference(const Chi0QMap &full)
 
 void Chi0::configure_q_batch(LibrpaParallelRouting routing, bool use_gpu)
 {
-    // The SCF dispatcher balances k points across groups. With one rank per
-    // group, nk > groups means at least one rank owns multiple whole k points.
-    // Use the same predicate on every rank, even on an uneven last wave.
-    const auto &shape = kblacs_ctxt.process_shape();
+    // A single-rank BLACS group owns complete matrices even when each rank
+    // has just one k point. The resolved shape is uniform across all ranks.
     auto_gpu_q_batch_ = routing == LIBRPA_ROUTING_LIBGDLA && use_gpu &&
         is_mf_eigvec_k_distributed_ && kblacs_ctxt.is_initialized() &&
-        shape.nprocs_blacs == 1 && kblacs_ctxt.n_kpoints() > shape.nprocs_kpoint;
+        kblacs_ctxt.process_shape().nprocs_blacs == 1;
 }
 
 bool Chi0::gpu_q_batch() const

@@ -171,11 +171,9 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
     Chi0 chi(mf, wfc, aux, pbc, symmetry, times, kctx, wd, inconsistent && grid.myid != 0 ? !enabled : enabled, dense_symmetry);
     if (!inconsistent)
     {
-        // Derive the expected decision independently from the actual dispatch.
-        // This includes a partial wave (5 points / 4 ranks) and split matrices.
-        int max_local = static_cast<int>(kctx.kpoints_local().size());
-        grid.comm_h().allreduce(MPI_IN_PLACE, &max_local, 1, MPI_MAX);
-        const bool eligible = enabled && kctx.comm_blacs_h.nprocs == 1 && max_local > 1;
+        // Check the actual communicator, including 4 points / 4 ranks,
+        // a partial last wave and matrices split across multiple ranks.
+        const bool eligible = enabled && kctx.comm_blacs_h.nprocs == 1;
         auto &opts = global::dev_opts;
         chi.configure_q_batch(LIBRPA_ROUTING_LIBGDLA, true);
         assert(chi.gpu_q_batch() == (eligible && !opts.use_wc_q_batch));
@@ -350,7 +348,7 @@ int main(int argc, char **argv)
         {
             for (int groups : {1, 2, 4})
                 if (grid.nprocs % groups == 0)
-                    for (int nq : {1, 3, 4, 5})
+                    for (int nq : {1, 2, 3, 4, 5})
                         if (groups <= nq)
                             for (bool enabled : {false, true})
                                 check(grid, nq, groups, gpu, cpu, enabled);

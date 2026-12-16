@@ -297,13 +297,12 @@ LibRPA and BLAS.
 ### Automatic q batching for the periodic LibGDLA response
 
 With `parallel_routing = libgdla`, `use_gpu = t` and `use_kpara_scf_eigvec = t`,
-LibRPA requests GPU q batches when each SCF k-point group has a single MPI
-rank and there are more SCF k points than groups. No batch option is needed.
-For example, 64 k points on 16 single-rank groups give four k points per rank.
-A partial last wave also qualifies. All ranks make the same decision, including
-those with only one k point. Sharing a node does not imply shared ownership
-of a matrix. CPU calculations and multi-rank BLACS groups keep their previous
-defaults.
+LibRPA automatically requests GPU q batches when each SCF k-point group
+contains one MPI rank. Each rank may own one or several complete k points.
+For example, 16 k points on 16 single-rank groups and 64 k points on the
+same groups both qualify. If multiple ranks share each k-point matrix,
+automatic batching stays off, even if those ranks share a node. CPU defaults
+are unchanged. No batch option is needed.
 
 For compressed GW, use `use_shrink_abfs = t` and `use_shrink_chi = t` to
 project the response from the full basis. The per-rank log reports the SCF
