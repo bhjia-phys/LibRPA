@@ -81,6 +81,16 @@ channel with the appropriate sign before the frequency transform and
 before joint spatial spin restoration. This operation does not enable
 scalar X-star rotations for spinors.
 
+For each accepted GPU spin pair, a LibGDLA build providing
+`cal_chi0s_spinor()` also checks the screened periodic G blocks for
+both signs. Hermitian fields allow adjoint mirrors. Two skew-symmetric
+fields allow transpose mirrors because their signs cancel in χ₀.
+The test requires real C and reversed support, including self-mirrors.
+Each sign must meet absolute and relative bounds of 1e-11 and 1e-8.
+Check `SOC chi0 mirror` for the selected relation and the number of
+local blocks restored. A failed check retains direct evaluation of
+both orientations. Older builds use the ordinary χ₀ call.
+
 Inspect `SOC TR chi0`, `SOC TR Wc` and `SOC TR GW` in the rank logs.
 Count successful checks on **one** rank and confirm the counts against
 `Call cal_chi0s` and `Call LibGDLA cal_Sigmas`. Compare every imaginary-axis
