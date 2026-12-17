@@ -44,6 +44,7 @@ public:
 private:
     BandSelection band_selection_;
     bool is_mf_eigvec_k_distributed_;
+    bool auto_gpu_q_batch_ = false;
     std::size_t gf_save;
     std::size_t gf_discard;
     //! space-time Green's function in occupied space, [ispin][isoc1][isoc2][I][J][R][tau]
@@ -83,7 +84,8 @@ private:
                                  const std::vector<atpair_t> &atpairs_ABF,
                                  const AtomicBasis &abf_Cs,
                                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                 const BlacsCtxtHandler &blacs_ctxt_h, bool store_real_gamma);
+                                 const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu,
+                                 bool store_real_gamma);
 
     // NOTE: the following three methods could be converted to static functions in chi0.cpp
     void build_chi0_q_space_time_atom_pair_routing(const Cs_LRI &Cs,
@@ -95,7 +97,8 @@ private:
                                                const std::vector<atpair_t> &atpairs_ABF,
                                                const AtomicBasis &abf_Cs,
                                                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-                                               const BlacsCtxtHandler &blacs_ctxt_h, bool store_real_gamma);
+                                               const BlacsCtxtHandler &blacs_ctxt_h, bool request_gdla,
+                                               bool use_gpu, bool store_real_gamma);
 
     //! Internal procedure to compute chi0_q in the conventional method, i.e. in frequency domain and reciprocal space
     void build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI &Cs,
@@ -128,6 +131,11 @@ public:
     //! SCF distribution state initialized from use_kpara_scf_eigvec.
     bool is_mf_eigvec_k_distributed() const noexcept { return is_mf_eigvec_k_distributed_; }
 
+    // The Wc expansion helper is constructed separately from the response builder.
+    void configure_q_batch(LibrpaParallelRouting routing, bool use_gpu);
+    bool gpu_q_batch() const;
+    bool wc_q_batch() const;
+
     //! Reduce response q sampling only; retain original full-k GF and full real-space contractions.
     //! cRPA uses this route so the original endpoint mask is never lost in k-star restoration.
     bool qstar_only_symmetry = false;
@@ -157,7 +165,8 @@ public:
                const std::vector<atpair_t> &atpair_ABF,
                const AtomicBasis &abf_Cs,
                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
-               const BlacsCtxtHandler &blacs_ctxt_h, bool store_real_gamma = false);
+               const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu = false,
+               bool store_real_gamma = false);
     //! The optional real Gamma storage is for a consuming Wc calculation.
     //! Other builds keep the complex map contract used by RPA and cRPA.
     const Chi0QMap &get_chi0_q() const { return chi0_q; }

@@ -27,6 +27,9 @@
 #include "../core/meanfield.h"
 #include "../core/qpe_solver.h"
 #include "../core/timefreq.h"
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
+#include "../core/wc_q_batch.h"
+#endif
 #include "../io/fs.h"
 #include "../io/global_io.h"
 #include "../math/complexmatrix.h"
@@ -445,7 +448,7 @@ void ensure_band_sigc_ks_blacs(librpa_int::Dataset &ds, const LibrpaOptions &opt
     ds.p_g0w0->build_sigc_matrix_KS_band_blacs(ds.mf_band.get_eigenvectors(),
                                                ds.kfrac_band_list,
                                                bvk_remap, ds.blacs_h,
-                                               opts.use_gpu_replace_scalapack,
+                                               opts.use_gpu,
                                                &iks_output);
     ds.is_band_calc_done = true;
 }
@@ -464,7 +467,8 @@ collect_w_blacs_to_atom_pairs(
     librpa_int::WcFreqQResult &wc,
     const librpa_int::AtomicBasis &basis_aux, const librpa_int::ArrayDesc &desc_abf,
     const librpa_int::MpiCommHandler &comm_h, const librpa_int::PeriodicBoundaryData &pbc,
-    const librpa_int::SymmetryContext &symmetry, const librpa_int::SymmetryQPointView *restore_view)
+    const librpa_int::SymmetryContext &symmetry, const librpa_int::SymmetryQPointView *restore_view,
+    [[maybe_unused]] bool batch_wc)
 {
     using namespace librpa_int;
 
@@ -545,6 +549,11 @@ collect_w_blacs_to_atom_pairs(
         }
     };
 
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
+    WcQCollector batch(basis_aux, desc_abf, comm_h);
+    const bool use_batch = batch_wc && !wc.complex_q.empty() &&
+        (restore_view || wc.complex_q.begin()->second.size() > 1) && batch.prepare();
+#endif
     for (auto &[freq, qs] : wc.complex_q)
     {
         if (restore_view)
@@ -553,6 +562,18 @@ collect_w_blacs_to_atom_pairs(
             qs = restore_symmetry_dense_wq_map(qs, pbc, *restore_view, symmetry, basis_aux, desc_abf);
             global::profiler.stop("g0w0_restore_compressed_full_q");
         }
+#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
+        if (use_batch)
+        {
+            const auto count = qs.size();
+            const int windows = batch.collect(qs, Wc_freq_q_atom_pair[freq]);
+            if (windows)
+            {
+                ofs_myid << "Wc q collection: points=" << count << " windows=" << windows << "\n";
+                continue;
+            }
+        }
+#endif
         collect(freq, qs, cplxdb{});
     }
     for (auto &[freq, qs] : wc.real_q)
@@ -756,12 +777,12 @@ void librpa_int::api::build_gw_sigma_for_task(
         const int n_atoms = pds->atoms.size();
         routing = decide_auto_routing(n_atoms, opts.nfreq * pds->pbc.get_n_cells_bvk());
     }
-    if (on_response && routing != LIBRPA_ROUTING_LIBRI)
+    if (on_response && !uses_libri_layout(routing))
         throw LIBRPA_INVALID_ARGUMENT("shared GW/cRPA requires LIBRI response routing");
 
     if (opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
     {
-        if (routing == LIBRPA_ROUTING_LIBRI)
+        if (uses_libri_layout(routing))
             pds->redistribute_eigvecs_kpara_2d();
         else
             pds->redistribute_eigvecs_kpara();
@@ -777,7 +798,8 @@ void librpa_int::api::build_gw_sigma_for_task(
         const auto &basis_aux_exx = use_shrink_abfs ? pds->basis_aux_shrink : pds->basis_aux;
         const auto &cs_data_exx = use_shrink_abfs ? pds->cs_data_shrink : pds->cs_data;
         const auto &coul = opts.use_fullcoul_exx ? pds->vq : pds->vq_cut;
-        profiler.start("ft_vq_cut", "Fourier transform truncated Coulomb");
+        profiler.start("ft_vq_cut", opts.use_fullcoul_exx ? "Fourier transform full Coulomb"
+                                                      : "Fourier transform truncated Coulomb");
         bool coul_mat_is_replicated = false;
         const auto VR = librpa_int::FT_Vq(
             pds->comm_h, basis_aux_exx, pds->symmetry_context, coul, pds->pbc, true,
@@ -785,7 +807,8 @@ void librpa_int::api::build_gw_sigma_for_task(
         profiler.stop("ft_vq_cut");
 
         profiler.start("g0w0_exx_real_work");
-        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR, coul_mat_is_replicated);
+        pds->p_exx->build(routing, basis_aux_exx, cs_data_exx, VR, coul_mat_is_replicated,
+                          opts.use_gpu == LIBRPA_SWITCH_ON);
         // pds->p_exx->build_KS_kgrid_blacs(pds->blacs_h);
         profiler.stop("g0w0_exx_real_work");
         profiler.stop("g0w0_exx");
@@ -838,7 +861,8 @@ void librpa_int::api::build_gw_sigma_for_task(
     std::map<Vector3_Order<double>, ComplexMatrix> empty_sinvS;
     auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
     chi0.build(routing, LIBRPA_METHOD_SPACE_TIME, cs_data_chi0, pds->atpairs_local,
-               basis_aux_chi0, sinvS_chi0, pds->blacs_h, !on_response);
+               basis_aux_chi0, sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON,
+               !on_response);
     profiler.stop("chi0_build");
     if (export_bare_chi0) export_ds_chi0(*pds, opts, routing, LIBRPA_METHOD_SPACE_TIME);
     pds->comm_h.barrier();
@@ -933,7 +957,7 @@ void librpa_int::api::build_gw_sigma_for_task(
         chi0, coul_eps, coul_wc, opts.sqrt_coulomb_threshold,
         opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
         epsmac_LF_imagfreq, pds->p_headwing.get(), pds->blacs_h, wc_desc_abf,
-        debug, opts.output_dir, opts.use_gpu_replace_scalapack, opts.eigensolver_method,
+        debug, opts.output_dir, opts.use_gpu, opts.eigensolver_method,
         opts.linear_algorithm);
     auto &Wc_freq_q = Wc.complex_q;
 
@@ -958,7 +982,8 @@ void librpa_int::api::build_gw_sigma_for_task(
                        "Collect compressed Wc from BLACS to atom pairs");
         Wc_freq_q_atom_pair = collect_w_blacs_to_atom_pairs(
             Wc, pds->basis_aux_shrink, wc_desc_abf, pds->comm_h, pds->pbc,
-            pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr);
+            pds->symmetry_context, restore_full_grid ? &chi0.qpoint_view() : nullptr,
+            chi0.wc_q_batch());
         profiler.stop("collect_Wc_blacs_to_atom_pairs");
     }
     else if (Wc.complex_q.empty())
@@ -1013,7 +1038,8 @@ void librpa_int::api::build_gw_sigma_for_task(
             ? &(pds->eigvecs_kpara_2d_ready() ? pds->desc_wfc_kb
                                               : pds->desc_wfc_kb_full)
             : nullptr,
-        have_real_Wc ? &Wc_gamma_freq_R : nullptr);
+        have_real_Wc ? &Wc_gamma_freq_R : nullptr,
+        opts.use_gpu == LIBRPA_SWITCH_ON);
     profiler.stop("g0w0_sigc_IJ");
     release_free_mem();
 
@@ -1053,7 +1079,7 @@ void librpa_get_g0w0_qpe_kgrid(LibrpaHandler *h, const LibrpaOptions *p_opts, co
     }
 
     profiler.start("g0w0_sigc_rotate_KS", "Correlation self-energy in K-S space");
-    pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h, opts.use_gpu_replace_scalapack);
+    pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h, opts.use_gpu);
     pds->is_band_calc_done = false;
     profiler.stop("g0w0_sigc_rotate_KS");
     if (opts.output_gw_sigc_ks_mat_kf == LIBRPA_SWITCH_ON)
@@ -1211,7 +1237,7 @@ void librpa_get_g0w0_spectral_function_kgrid(
 
     profiler.start("g0w0_sigc_rotate_KS", "Correlation self-energy in K-S space");
     pds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(pds->blacs_h,
-                                                  opts.use_gpu_replace_scalapack);
+                                                  opts.use_gpu);
     pds->is_band_calc_done = false;
     profiler.stop("g0w0_sigc_rotate_KS");
     if (opts.output_gw_sigc_ks_mat_kf == LIBRPA_SWITCH_ON)

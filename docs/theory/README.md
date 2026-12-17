@@ -11,6 +11,7 @@ remain in the built documentation sections.
 
 - [Padé continuation and numerical breakdown](numerical_methods/pade.md)
 - [Bloch phases in k-star reconstruction](numerical_methods/bloch_phase.md)
+- [Crystal symmetry of periodic C-G products](numerical_methods/cg_symmetry.md)
 - [Real-space screened interaction from an irreducible q grid](numerical_methods/wr_real_space.md)
 
 ## GW

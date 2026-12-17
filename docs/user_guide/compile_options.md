@@ -36,7 +36,9 @@ It also includes selected standard CMake options for reference, but does not cov
 
 | Option                                                      | Type              | Default    |
 |-------------------------------------------------------------|-------------------|------------|
+| [`LIBRPA_USE_FFTW`](#librpa-use-fftw)                       | bool              | `OFF`      |
 | [`LIBRPA_USE_LIBRI`](#librpa-use-libri)                     | bool              | `ON`       |
+| [`LIBRPA_USE_LIBGDLA`](#librpa-use-libgdla)                 | bool              | `OFF`      |
 | [`LIBRPA_USE_LIBRI_GPU`](#librpa-use-libri-gpu)             | bool              | `OFF`      |
 | [`LIBRPA_USE_CUDA`](#librpa-use-cuda)                       | bool              | `OFF`      |
 | [`LIBRPA_USE_DDLA`](#librpa-use-ddla)                       | bool              | build-dependent |
@@ -81,6 +83,29 @@ It also includes selected standard CMake options for reference, but does not cov
 
 ## Option details
 
+(librpa-use-fftw)=
+### `LIBRPA_USE_FFTW`
+
+Enable batched CPU transforms of the LibRI independent-particle response
+from R to q and of both the screened interaction Wc and the bare EXX
+Coulomb matrix from q to R. Configure with
+`-DLIBRPA_USE_FFTW=ON` and, for a nonstandard installation, set
+`-DFFTW3_ROOT=/path/to/fftw`. The build needs `fftw3.h` and the double-precision
+`fftw3` library. OpenMP parallelizes independent matrix elements, so no
+FFTW thread library is required.
+
+The FFT path needs a complete unshifted mesh in the local transform.
+It retains the positive phase and spin weights for the response and the
+negative phase and inverse grid size for Wc and EXX. Dense Wc uses the
+existing full-grid packing after symmetry restoration. EXX uses the same
+transform for full and truncated Coulomb matrices with either contraction
+backend. It packs time-reversal partners locally and retains the direct
+q-star sum when space-group rotations are needed. Gamma-only, incomplete and
+off-grid transforms retain the existing algorithms. The FFT scratch arrays
+are limited to 64 MiB per active transform. If a single worker cannot fit,
+the original transform is used. The order of summation can change roundoff.
+No driver input or file format changes are required.
+
 (librpa-use-libri)=
 ### `LIBRPA_USE_LIBRI`
 
@@ -90,6 +115,89 @@ The *GW* and EXX calculations require `LIBRPA_USE_LIBRI=ON`, while the RPA corre
 The analytic optical wing also requires LibRI tensor communication; the analytic
 head and RPA calculations without an analytic wing remain available without LibRI.
 
+(librpa-use-libgdla)=
+### `LIBRPA_USE_LIBGDLA`
+
+Builds optional LibGDLA backends for Γ-point and periodic χ₀, EXX,
+correlation self-energy, cRPA response and Hartree contractions. The spinor route requires real and
+complex FP64 specializations of `PeriodicPolarizability` and `PeriodicGW`.
+For crystal symmetry use a package that exposes `supports_output_sectors`
+and `GW::use_periodic_atom_pairs`. Rebuild LibRPA after changing LibGDLA
+headers. Use the same LibRI headers and BLAS provider for both projects.
+When LibRPA also uses LibDDLA, set `LIBDDLA_PATH` to the installation used
+to build LibGDLA.
+
+```sh
+cmake -B build -DLIBRPA_USE_LIBGDLA=ON \
+      -DCMAKE_PREFIX_PATH="/path/to/libgdla;/path/to/libddla"
+```
+
+In `librpa.in`, set `parallel_routing = libgdla` to select LibGDLA for all
+supported contractions. Set `parallel_routing = libri` to select LibRI in
+the same executable. The C and Fortran options provide the corresponding
+`LIBRPA_ROUTING_LIBGDLA` and `LIBRPA_ROUTING_LIBRI` values.
+
+Unrestricted real Γ-point calculations use atom pairs for χ₀ and dense
+blocks for CPU CWCG and EXX. Multi-k grids, spinors and irreducible output
+sectors use image-resolved atom pairs. In CUDA and HIP builds, `use_gpu`
+selects the device. Check the backend log for each contraction.
+
+- Real periodic χ₀ uses G_IJ(R) = G_JI(−R)ᵀ to compute one block of each
+  requested mirror pair. This identity holds with either value of
+  `use_symmetry`. Spinor χ₀ always computes each requested block
+  directly because the mirror of an off-diagonal channel exchanges spin indices.
+- With crystal symmetry, LibRPA passes irreducible real-space output keys
+  to LibGDLA and restores the stars. Spin rotations can mix all four
+  channels of EXX and Σc. LibRPA keeps their joint restoration and applies
+  the Σc transformation in imaginary time. Explicit LibGDLA selection
+  rejects unsupported contractions, including unavailable output sectors.
+- Both the total and excluded cRPA responses follow the selected backend.
+  A reused total response keeps its original values.
+- Standalone and QSGW Hartree use the same backend choice. Use a LibGDLA
+  package with `periodic_hartree.hpp`. Keep `LIBRPA_USE_LIBRI=ON` for
+  tensor storage and shared communication. The default automatic route
+  for Hartree and standalone cRPA remains LibRI.
+- EXX uses bare V and the spin density matrix. LibRPA applies the exchange
+  sign and KS rotation. Both backends use `libri_exx_threshold_C`,
+  `libri_exx_threshold_V` and `libri_exx_threshold_D`.
+- The periodic CPU and compact GPU paths can share the ±τ contraction
+  for matching screened G layouts. Check `signed_calls=paired` in the log.
+  A layout mismatch or `LIBGDLA_PERIODIC_GW_PAIR=0` on all ranks selects
+  separate calls. A missing sign contributes zero at that key.
+
+The screened interaction keeps its existing backend. To check the real
+and spinor routes against the existing regression references, run
+`python3 regression_tests/verification/verify_libgdla_periodic.py build/chi0_main.exe --workspace gdla-check`.
+Use a fresh workspace and add `--backend HIP` or `--backend CUDA` for GPU runs.
+
+With LibGDLA versions that provide `prefer_compact_gpu()`, periodic GPU EXX
+prefers the compact layout when device kernels are available. This choice
+is local to EXX. An explicit `LIBGDLA_PERIODIC_GW_COMPACT=0` or `1` on all
+ranks overrides it for both EXX and the correlation self-energy. Older
+packages use their own default. Check `LibGDLA periodic EXX layout` in the
+log and rebuild LibRPA after updating LibGDLA headers.
+
+The periodic response memory optimizations come from the LibGDLA installation.
+The tested revision of [LibGDLA #23](https://github.com/userchba/LibGDLA/pull/23)
+is `96799b0399162e002ed6961b634dc8bf262ad497`. Use the same LibDDLA
+installation and compatible LibRI headers for both libraries.
+
+For a HIP build with FFTW, add these options to the standard configuration.
+
+```sh
+cmake -S . -B build -DLIBRPA_USE_LIBRI=ON -DLIBRPA_USE_LIBRI_GPU=ON \
+  -DLIBRPA_USE_LIBGDLA=ON -DLIBRPA_USE_DDLA=ON -DLIBRPA_USE_HIP=ON \
+  -DLIBDDLA_PATH="$DDLA_PREFIX" -DLibDDLA_DIR="$DDLA_PREFIX/lib/cmake/LibDDLA" \
+  -DLibGDLA_DIR="$GDLA_PREFIX/lib/cmake/LibGDLA" -DLIBRPA_USE_FFTW=ON \
+  -DFFTW3_ROOT="$FFTW_PREFIX"
+```
+
+With HIP, `parallel_routing = libgdla` and `use_gpu = t`, the default
+ScaLAPACK selection in builds without ELPA keeps the Coulomb eigensolver
+on the CPU. Set `eigensolver_method = ddla` to select the device solver.
+Both choices retain the LibGDLA GPU contractions and DDLA linear algebra.
+Check that FFTW and BLAS load a compatible OpenMP runtime.
+
 (librpa-use-libri-gpu)=
 ### `LIBRPA_USE_LIBRI_GPU`
 
@@ -98,10 +206,10 @@ This option enables GPU-accelerated LibRI tensor contractions. It requires [`LIB
 [`LIBRPA_USE_HIP`](#librpa-use-hip) to be enabled.
 
 CPU and GPU builds use the same resolved LibRI headers.
-With this option enabled, LibRPA defines `__GPU_RI` and `__DDLA_RI` and selects
-LibRI's GPU calculation mode for RPA, EXX, and GW tensor contractions. LibDDLA
-uses the selected CUDA or HIP backend. With this option disabled, LibRI tensor
-contractions remain on the CPU even if CUDA or HIP is enabled for other operations.
+With this option enabled, LibRPA defines `__GPU_RI` and `__DDLA_RI` to compile
+LibRI's GPU contraction support. At runtime, `use_gpu` selects CPU or GPU for
+RPA, EXX, and GW tensor contractions. LibDDLA uses the selected CUDA or HIP
+backend. Builds with this capability disabled use CPU for LibRI contractions.
 
 When an external `LIBRI_INCLUDE_DIR` is supplied, its headers must support
 `__GPU_RI`, the DDLA backend, and `RI::LRI_Cal_Mode::GPU`.
@@ -135,7 +243,7 @@ They require host BLAS/LAPACK and MPI, but no GPU toolkit. Use
 
 `linear_algorithm = scalapack|ddla` separately selects distributed screened-Coulomb
 GEMM and LU/Cholesky operations dispatched through `LaConnector`, including
-the shared matrix-power reconstruction. With `use_gpu_replace_scalapack = false`, DDLA
+the shared matrix-power reconstruction. With `use_gpu = false`, DDLA
 uses its CPU interface. Unit-offset Cholesky factorization and solves use DDLA
 on both square and rectangular process grids. CPU submatrix operations with
 non-unit offsets retain the native route where the DDLA wrapper cannot
@@ -156,7 +264,7 @@ The filtered head/wing projection and screened-interaction transformations
 dispatched through `LaConnector` follow the selected backend. Matrix
 redistribution through `pgemr2d` remains native.
 
-`use_gpu_replace_scalapack = true` requires a CUDA/HIP build. It promotes
+`use_gpu = true` requires a CUDA/HIP build. It promotes
 ScaLAPACK linear operations to DDLA and a ScaLAPACK eigensolver choice to ELPA.
 When ELPA is not built, DDLA's GPU eigensolver is used instead. An explicitly
 chosen DDLA or ELPA eigensolver is retained when available. ELPA must support
@@ -165,13 +273,21 @@ For a managed CUDA ELPA source build, enable its GPU kernels, for example
 `-DLIBRPA_ELPA_CONFIGURE_ARGS="--enable-nvidia-gpu-kernels --with-cuda-path=/path/to/cuda --with-NVIDIA-GPU-compute-capability=sm_80"`.
 Use the corresponding AMD GPU build options for HIP, or supply a matching
 GPU-enabled external ELPA installation.
-This existing switch also controls GPU EXX, mean-field and self-energy matrix
-operations. Its default follows device availability.
+The same switch controls supported LibRI and LibGDLA tensor contractions,
+EXX and self-energy matrix operations, and mean-field matrix operations.
+Its default follows device availability. The input key
+`use_gpu_replace_scalapack` is accepted as an alias for `use_gpu` and has
+the same unified behavior. A valid `use_gpu` takes precedence over the alias.
+The driver warns about malformed values and prints the effective setting.
+It corrects `flase` to `false` and uses the detected default for `ture`.
+Other malformed values use a valid legacy alias when available, or the
+detected default.
+The C and Fortran option field is `use_gpu` in the existing ABI slot.
 
 For GPU matrix operations and screened Coulomb:
 
 ```text
-use_gpu_replace_scalapack = true
+use_gpu = true
 linear_algorithm = scalapack
 eigensolver_method = scalapack
 ```

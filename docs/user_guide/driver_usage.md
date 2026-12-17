@@ -89,9 +89,20 @@ prefix_coul_full = coulomb_mat_alt
 prefix_coul_cut = coulomb_cut_alt
 ```
 
-If `stru_out` contains symmetry operations, the driver builds a symmetry context from
-the structure, basis metadata, and k-point grids. Runtime `use_symmetry_*` switches
-then decide whether calculation paths use that context.
+### Crystal symmetry
+
+Set `use_symmetry = t` in `librpa.in` to use crystal symmetry for EXX, RPA/χ₀
+and GW. The driver builds the symmetry context from operations in `stru_out`,
+basis metadata and k-point grids. The selected stages automatically use
+eligible reductions, including LibGDLA χ₀ and GW intermediate reuse and
+scalar full-grid k-star reconstruction. Supply orbitals and RI data consistent
+with those operations.
+
+Use `use_symmetry = f` for a full-grid calculation without crystal symmetry.
+This requires full input data when the calculation would otherwise restore
+missing k points. The global setting overrides all three stage switches.
+Existing inputs without it keep their per-stage behavior. The default
+is off.
 
 ### QSGW with an optional band path
 
@@ -153,9 +164,7 @@ g0w0_fn_rr = OUT.ABACUS/data-rR-sparse.csr
 g0w0_hr_unit = Ry
 g0w0_rr_unit = Bohr
 use_kpara_scf_eigvec = false
-use_symmetry_rpa = false
-use_symmetry_gw = false
-use_symmetry_exx = false
+use_symmetry = false
 ```
 
 Native velocity requires `replace_w_head = true`. For options 3 and 53 the
@@ -285,6 +294,59 @@ to enable it (default `OFF`). For an external ELPA, check whether it was
 built with OpenMP and whether its OpenMP runtime is compatible with
 LibRPA and BLAS.
 
+### Automatic q batching for the periodic LibGDLA response
+
+With `parallel_routing = libgdla`, `use_gpu = t` and `use_kpara_scf_eigvec = t`,
+LibRPA automatically requests GPU q batches when each SCF k-point group
+contains one MPI rank. Each rank may own one or several complete k points.
+For example, 16 k points on 16 single-rank groups and 64 k points on the
+same groups both qualify. If multiple ranks share each k-point matrix,
+automatic batching stays off, even if those ranks share a node. CPU defaults
+are unchanged. No batch option is needed.
+
+For compressed GW, use `use_shrink_abfs = t` and `use_shrink_chi = t` to
+project the response from the full basis. The per-rank log reports the SCF
+distribution under `Automatic GPU q batching:`. Each stage still checks its
+q grid, symmetry and workspace before using the batch path.
+
+The following existing driver settings override automatic selection.
+Setting either CPU switch to true selects only the requested CPU stages.
+
+| Option | Operation |
+| --- | --- |
+| `use_chi0_q_batch = t` | Batch the ABF projection of the real or SOC periodic LibGDLA response on the CPU. The real path also batches the Fourier transform. |
+| `use_wc_q_batch = t` | Batch the response collection for W pools, redistribute compressed Wc to atom pairs in windows, and expand Wc on the CPU before q-to-R or frequency export. |
+| `use_gpu_q_batch = t` | Request both options and run their projection products on the dataset's LibDDLA GPU handle. This takes precedence over the two CPU switches. |
+| `use_gpu_q_batch = f` | Disable automatic GPU batching. Explicit CPU requests still apply. |
+
+On the GPU path each q owner uses two complex FP64 batched
+GEMMs per window. Compression computes `U chi0 U^H` and expansion computes
+`U^H Wc U`, where U has the compressed basis on its rows. The intermediate
+stays on the device. MPI redistribution, packing and Fourier transforms
+remain on the host. Check the `chi0 q batch:` and `Wc q batch:` lines in
+per-rank logs for `GPU=1`. If any rank cannot set up the device workspace,
+all ranks use CPU batches. Errors during GPU execution stop the calculation.
+
+The real response transform uses a positive, unnormalized three-dimensional FFT on
+a complete unshifted mesh with at most 4096 points. Builds with FFTW use
+its real transform. Without FFTW only power-of-two dimensions use the
+built-in FFT. Other meshes or incomplete R blocks use the original phases in
+a tiled real GEMM. SOC uses the existing complex Fourier transform with
+unit spin factor. Its already spin-summed blocks enter the same dense
+projection at each time node. Look for `chi0 q batch: complex Fourier input`
+under the shrink timer. Delayed response transforms retain their original path.
+
+MPI distributes complete matrices in windows with at most one q per
+OpenMP thread on each rank. Set `OMP_MAX_ACTIVE_LEVELS=1` with an OpenMP
+BLAS, or limit a pthread BLAS to one thread per call. The main temporary
+host buffers are capped at 1 GiB per rank. A positive
+`libri_chi0_collect_max_bytes` further limits the response buffers.
+This excludes inputs, output matrices, metadata and BLAS/MPI working
+memory. Device storage per local q is approximately `16 * (n + m)^2`
+bytes for original and compressed basis sizes n and m. The existing
+ScaLAPACK path handles single q points, unsupported ownership or dimensions,
+and batches that cannot fit. Leave all three options off to force that path.
+
 ### k-point parallelism for W
 
 W follows the existing SCF eigenvector setting:
@@ -307,6 +369,21 @@ Fourier, symmetry and auxiliary-basis unfolding consumers. Additional retained
 host storage is limited to the two Coulomb matrices and frequency responses
 for one q point per group. Collection, redistribution and unequal q workloads
 can limit scaling. Groups without a q point in a batch are idle.
+
+When Wc batching is active, eligible W pools collect several
+q points at one frequency in a single exchange. Each pool requests only
+its own (atom, q) keys. Distributed symmetry projection of the response
+retains the single-q collection. The dielectric factorization stays local
+to each pool. Look for `Wc pool chi0 batch:` and check the call count of
+`epsilon_prepare_chi0_2d_comm_map2`.
+
+After any full-grid restoration, compressed complex Wc can be transferred
+directly from the BLACS grid to the upper atom-pair owners. The line
+`Wc q collection:` reports the number of q points and MPI windows per
+frequency. The input and output collection paths each cap their q windows
+at 64 points and their main packing buffers at 128 MiB per rank. They use
+the ordinary collection for bases above 2048 functions or when a batch
+does not fit. These limits are separate from the projection workspace.
 
 GPU groups have separate DDLA handles and retain each process's GPU
 assignment. External LibDDLA installations need the same subcommunicator

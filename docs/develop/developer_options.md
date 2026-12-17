@@ -5,6 +5,110 @@ in the C++ `DevOptions` structure (`src/utils/dev_options.h`). They are intended
 for development and prototype comparisons rather than the public C/Fortran
 options interface.
 
+## Crystal symmetry in periodic calculations
+
+Space-group operations first assign each real-space atom-pair image to
+its first generating operation, including lattice returns and periodic
+wrapping. After this assignment only seeds with at least one target enter
+the contraction. This preserves the operation, spin and gauge of every
+restored image. The standalone finite-image builder still returns the
+unfolded representatives.
+
+The driver keyword `use_symmetry` sets the EXX, RPA and GW switches
+together. Each stage enables the following reductions automatically when
+its symmetry switch is on and the input supports them. For a direct
+reference, run the full grid with `use_symmetry = f` and the same tolerances.
+Use a full-grid dataset for this comparison so the reference has all the
+wavefunctions it needs.
+
+Full-grid scalar reuse requires identical occupations and occupied
+eigenvalues within `1e-11` Ha throughout each star. When this check fails,
+LibRPA keeps the original Green functions and direct C-G products while
+retaining the existing output-sector reductions. Input files containing
+only irreducible k points still use their usual reconstruction.
+
+### Irreducible X intermediates in periodic χ₀ and GW
+
+LibGDLA can reuse X half-products with real scalar orbitals, one spin,
+complete unmasked bands and AO and auxiliary shell layouts. This requires
+a LibGDLA build with `set_x_stars`. For a fixed atom pair the ABF, partner
+AO and local AO axes transform with transposed real shell rotations.
+Missing representatives, different atom pairs and sources in other memory
+batches retain direct products.
+
+Inspect `LibGDLA chi0 X stars restored_local_both_signs` in each rank log.
+The count includes both signs and may be replicated across ranks. Screening
+and symmetry errors in C or G can affect reconstructed products.
+
+The real periodic GW solver also reuses C-G products when it supports
+`set_x_stars`. Its shared plan covers both time signs. On a full grid it
+checks each rotation against all bands, including empty states, and drops
+rotations that map a k point outside its star or violate the spectral
+tolerance `1e-11 * max(1, |E|, |E'|)` in Hartree. Inspect
+`GW C-G spectrum-compatible operations` and `LibGDLA GW X stars
+restored_local_last_call`. The latter counts local reconstructions in the
+last solver call, including recomputation across GPU slices. The CPU solver
+requires a local source. Compact GPU panels require it in the same slice.
+
+A small error in a C-G product does not bound the error of a quasiparticle
+root after analytic continuation. Check the full spectrum as well as the
+band edges. For a numerical audit, compare each restored tile with a
+direct contraction of the same screened inputs before using it in GW.
+
+### Time-reversed spin channels in periodic SOC calculations
+
+Set the internal environment variable `LIBRPA_SOC_TR_REUSE=1` on every
+MPI rank to test spin-pair reuse (default off). This optimization uses
+the complex periodic LibGDLA route with two spinor components, one spin
+channel, k-distributed eigenvectors, complete bands and zero LibRI G
+threshold. The response also requires an empty band mask. It is independent
+of the crystal symmetry switches and of the GW signed-time batching option.
+
+In a real orbital basis, time reversal gives
+\(G_{11}(R,\tau)=G_{00}(R,\tau)^*\) and
+\(G_{10}(R,\tau)=-G_{01}(R,\tau)^*\). The real RI coefficients preserve
+these relations in C-G. For each channel pair and time node the solver
+checks the actual local G blocks at both time signs. The MPI-wide maximum
+absolute residual must be at most `1e-10` and at most `1e-8` times the
+maximum partner magnitude for each sign. A mismatch in support, shape or
+values on any rank keeps both direct contractions for that pair.
+
+The two signs from the off-diagonal spin partners cancel in the bubble,
+so the pair contributes twice the real part of the upper-channel bubble.
+GW also checks that the imaginary part of the screened interaction in
+cell and time space meets the same bounds. It restores the missing spin
+channel with the appropriate sign before the frequency transform and
+before joint spatial spin restoration. This operation does not enable
+scalar X-star rotations for spinors.
+
+Inspect `SOC TR chi0`, `SOC TR Wc` and `SOC TR GW` in the rank logs.
+Count successful checks on **one** rank and confirm the counts against
+`Call cal_chi0s` and `Call LibGDLA cal_Sigmas`. Compare every imaginary-axis
+self-energy and quasiparticle root with a run omitting the variable.
+Analytic continuation may amplify small changes in the imaginary-axis data.
+
+### Full-grid Green's functions with irreducible k points
+
+The scalar kBLACS path uses representatives for one spin, one process
+per k-point matrix, AO shell layouts, complete unmasked bands and a
+complete reduced star mapping. The input AO products must respect the
+declared symmetry. The cRPA q-star-only route keeps the original grid.
+
+The algorithm subdivides the crystal stars using the input occupations and
+eigenvalues. Members must have identical occupations and agree within
+`1e-11` Ha on each band contributing to the requested time signs. A paired
+call checks the union of both sign selections. Read `representatives` and
+`crystal_stars` in the rank log to distinguish the number of products
+per time from the nominal star count. This prefilter cannot detect
+inconsistent wavefunctions or bound the AO error.
+
+Each representative owner forms one product per time and rotates it into
+all target k gauges before the existing Fourier transform and reduction.
+Full-grid occupations already have per-member weights. The separate path
+for input files containing only irreducible k points retains its original
+star weights. Spinors, masked full-grid calculations and matrices split
+across BLACS ranks keep their existing routes.
+
 ## Real FP64 Gamma screening
 
 For scalar, non-SOC calculations on a single Gamma k point and q point
