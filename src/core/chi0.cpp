@@ -63,6 +63,28 @@
 
 namespace librpa_int {
 
+#ifdef LIBRPA_USE_LIBGDLA
+namespace {
+// Older LibGDLA builds do not expose the checked spinor path.
+template<class Solver>
+auto try_spinor_chi0(Solver &solver, size_t tau, int ket, int) -> decltype(solver.cal_chi0s_spinor(), bool())
+{
+    solver.cal_chi0s_spinor();
+    const auto &route = solver.last_dispatch();
+    global::ofs_myid << "SOC chi0 mirror tau=" << tau << " ket=" << ket
+                     << " active=" << route.transpose_symmetry << " adjoint=" << route.conjugate
+                     << " blocks=" << route.mirrored << "\n";
+    return true;
+}
+
+template<class Solver>
+bool try_spinor_chi0(Solver &, size_t, int, long)
+{
+    return false;
+}
+} // namespace
+#endif
+
 using std::map;
 using std::pair;
 using std::vector;
@@ -2531,7 +2553,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             gdla_periodic_rpa.emplace(atom_nw, abf_Cs.get_atom_nb_map<int>());
             gdla_periodic_rpa->use_gpu(use_gpu);
             // Real chi0_AB(R) = chi0_BA(-R)^T independently of crystal symmetry.
-            // Mirroring an off-diagonal spinor block would exchange spin channels.
+            // Keep spinors on the full path unless both screened G signs
+            // pass the per-call mirror check below.
             constexpr bool transpose = std::is_same_v<Tdata, double>;
             gdla_periodic_rpa->use_transpose_symmetry(transpose);
             gdla_periodic_rpa->set_parallel(comm_h.comm, atoms_pos, lat_array, period_array);
@@ -2977,7 +3000,16 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     global::profiler.stop("chi0_cal_entry_wait");
                     global::ofs_myid << "rpa.cal_chi0s begin,    tau = " << tau << "\n";
                     global::profiler.start("chi0_libri_routing_cal_chi0s", "Call cal_chi0s");
-                    with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
+                    bool calculated = false;
+#ifdef LIBRPA_USE_LIBGDLA
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                    {
+                        if (check_soc_pair && is1 == 0 && paired_spin[is2] && use_gpu)
+                            calculated = try_spinor_chi0(*gdla_periodic_rpa, it + 1, is2, 0);
+                    }
+#endif
+                    if (!calculated)
+                        with_chi0_solver([](auto &solver) { solver.cal_chi0s(); });
                     global::profiler.stop("chi0_libri_routing_cal_chi0s");
 #ifdef LIBRPA_USE_LIBGDLA
 #if __has_include(<gdla/contractions/detail/periodic_chi_stars.hpp>)
