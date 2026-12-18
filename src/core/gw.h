@@ -19,6 +19,9 @@
 namespace librpa_int
 {
 
+//! Full projections are needed by static GW even with all matrix files disabled.
+enum class SigmaRetention { OutputPolicy, Full };
+
 class G0W0
 {
 private:
@@ -47,7 +50,7 @@ private:
                                     const AtomPairBvKRemap<atom_t> &bvk_remap,
                                     const BlacsCtxtHandler &blacs_ctxt_h,
                                     bool use_gpu_replace_scalapack,
-                                    const std::string &source);
+                                    const std::string &source, SigmaRetention retention);
 
 public:
     const MeanField &mf;
@@ -157,13 +160,15 @@ public:
                                    const AtomPairBvKRemap<atom_t> &bvk_remap,
                                    const std::vector<int> *output_iks = nullptr);
     void build_sigc_matrix_KS_kgrid_blacs(const BlacsCtxtHandler &blacs_ctxt_h,
-                                          bool use_gpu_replace_scalapack = false);
+                                          bool use_gpu_replace_scalapack = false,
+                                          SigmaRetention retention = SigmaRetention::OutputPolicy);
     void build_sigc_matrix_KS_band_blacs(const std::map<int, std::map<int, std::map<int, ComplexMatrix>>> &wfc_band,
                                          const std::vector<Vector3_Order<double>> &kfrac_band,
                                          const AtomPairBvKRemap<atom_t> &bvk_remap,
                                          const BlacsCtxtHandler &blacs_ctxt_h,
                                          bool use_gpu_replace_scalapack = false,
-                                         const std::vector<int> *output_iks = nullptr);
+                                         const std::vector<int> *output_iks = nullptr,
+                                         SigmaRetention retention = SigmaRetention::OutputPolicy);
     void write_sigc_matrices_KS_binary(const std::string &output_dir,
                                        const std::string &source) const;
 };

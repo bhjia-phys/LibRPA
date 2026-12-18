@@ -50,7 +50,7 @@ def main():
                 assert "g0w0_build_gf_libri_kblacs_para" in log
                 for rank in range(ranks):
                     trace = directory / f"librpa_para_nprocs_{ranks}_myid_{rank}.out"
-                    assert "QSGW k-BLACS GW build" in trace.read_text()
+                    assert "GW temporary k-BLACS blocks" in trace.read_text()
             return directory
 
         reference = execute("replicated", False, args.ranks)

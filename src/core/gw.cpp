@@ -2727,8 +2727,9 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                       const AtomPairBvKRemap<atom_t> &bvk_remap,
                                       const BlacsCtxtHandler &blacs_ctxt_h,
                                       const bool use_gpu_replace_scalapack,
-                                      const std::string &source)
+                                      const std::string &source, SigmaRetention retention)
 {
+    const bool keep_full = retention == SigmaRetention::Full || output_sigc_ks_mat_kf;
     assert(blacs_ctxt_h.comm() == this->comm_h.comm);
     assert(this->is_rspace_built_);
 
@@ -2940,9 +2941,9 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
     }
 
     sigc_is_ik_f_KS.clear(); sigc_diag_is_ik_f_KS.clear();
-    auto store_sigc_local = [this](int isp, int ik, double freq, const Matz &sigc)
+    auto store_sigc_local = [this, keep_full](int isp, int ik, double freq, const Matz &sigc)
     {
-        if (!this->output_sigc_ks_mat_kf) return;
+        if (!keep_full) return;
         auto &mat_map = this->sigc_is_ik_f_KS[isp][ik];
         auto it = mat_map.find(freq);
         if (it == mat_map.end())
@@ -3200,7 +3201,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                                             0.0,
                                                             sigc_nband_nband_opt.ptr(), 1, 1, desc_nband_nband_opt.desc);
                             }
-                            if (this->output_sigc_ks_mat_kf)
+                            if (keep_full)
                             {
                                 store_sigc_local(isp, ik, freq, sigc_nband_nband_opt);
                             }
@@ -3341,7 +3342,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                 }
                                 broadcast_ComplexMatrix(
                                     sigc_nband_nband_dense, 0, comm_h.comm);
-                                if (this->output_sigc_ks_mat_kf)
+                                if (keep_full)
                                 {
                                     const Matz sigc_dense(n_bands, n_bands,
                                                           sigc_nband_nband_dense.c,
@@ -3385,7 +3386,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                                             wfc_ket_block.ptr(), 1, 1, desc_nband_nao.desc, 0.0,
                                                             sigc_nband_nband.ptr(), 1, 1, desc_nband_nband.desc);
                             }
-                            if (this->output_sigc_ks_mat_kf)
+                            if (keep_full)
                             {
                                 ScalapackConnector::pgemr2d_f(n_bands, n_bands,
                                                               sigc_nband_nband.ptr(), 1, 1, desc_nband_nband.desc,
@@ -3481,13 +3482,13 @@ void G0W0::build_sigc_matrix_KS_band(const std::map<int, std::map<int, std::map<
 }
 
 void G0W0::build_sigc_matrix_KS_kgrid_blacs(const BlacsCtxtHandler &blacs_ctxt_h,
-                                                   const bool use_gpu_replace_scalapack)
+                                                   const bool use_gpu_replace_scalapack, SigmaRetention retention)
 {
     comm_h.barrier();
     global::ofs_myid << "build_sigc_matrix_KS_kgrid: constructing self-energy matrix for SCF k-grid with BLACS" << std::endl;
     this->build_sigc_matrix_KS_blacs(this->mf.get_eigenvectors(), this->pbc.kfrac_list,
                                      {}, blacs_ctxt_h, use_gpu_replace_scalapack,
-                                     "kgrid");
+                                     "kgrid", retention);
     if (this->output_sigc_ks_kf)
     {
         const auto fn = path_as_directory(this->output_dir) + "self_energy_omega.dat";
@@ -3502,7 +3503,7 @@ void G0W0::build_sigc_matrix_KS_band_blacs(
     const AtomPairBvKRemap<atom_t> &bvk_remap,
     const BlacsCtxtHandler &blacs_ctxt_h,
     const bool use_gpu_replace_scalapack,
-    const std::vector<int> *output_iks)
+    const std::vector<int> *output_iks, SigmaRetention retention)
 {
     comm_h.barrier();
     if (comm_h.myid == 0)
@@ -3512,7 +3513,7 @@ void G0W0::build_sigc_matrix_KS_band_blacs(
     const int output_band_index = output_sigc_ks_kf_band_index_;
     this->build_sigc_matrix_KS_blacs(wfc, kfrac_band, bvk_remap, blacs_ctxt_h,
                                      use_gpu_replace_scalapack,
-                                     "band_" + std::to_string(output_band_index));
+                                     "band_" + std::to_string(output_band_index), retention);
     if (this->output_sigc_ks_kf)
     {
         const int n_bands = is_eigvec_k_distributed_

@@ -94,24 +94,6 @@ void broadcast_localized(LocalizedMatrix& matrices, const MpiCommHandler& comm, 
         if (!comm.is_root()) matrices[{r[0], r[1], r[2]}] = std::move(block);
     }
 }
-class ScopedSigmaMatrixRetention
-{
-public:
-    explicit ScopedSigmaMatrixRetention(bool& flag) : flag_(flag), original_(flag_)
-    {
-        flag_ = true;
-    }
-
-    ~ScopedSigmaMatrixRetention() noexcept { flag_ = original_; }
-
-    ScopedSigmaMatrixRetention(const ScopedSigmaMatrixRetention&) = delete;
-    ScopedSigmaMatrixRetention& operator=(const ScopedSigmaMatrixRetention&) = delete;
-
-private:
-    bool& flag_;
-    bool original_;
-};
-
 class ScopedLegacyHeadOccupations
 {
 public:
@@ -1287,7 +1269,9 @@ void Task::run()
         const EigenvalueSnapshot previous = eigenvalue_snapshot(dataset->mf);
         report_hartree(iteration - 1, "entering");
         dataset->invalidate_compute_objects();
+        profiler.start("qsgw_prepare_optical");
         prepare_optical_state(iteration, true);
+        profiler.stop("qsgw_prepare_optical");
         const int entering_state = iteration - 1;
         ResponseObserver response;
         if (extension_ && extension_->wants_response(entering_state))
@@ -1301,16 +1285,11 @@ void Task::run()
                 "QSGW head-only object was not rebuilt on the live frequency grid");
 
         {
-            // The upstream projection path uses the output flag as its
-            // full-matrix retention gate. Restore it before leaving this
-            // scope so QSGW does not change the user-facing output setting.
-            ScopedSigmaMatrixRetention retain_sigma_matrices(
-                dataset->p_g0w0->output_sigc_ks_mat_kf);
             ScopedReferenceEigenvectors fixed_basis_projection(dataset->mf, reference);
             dataset->p_exx->build_KS_kgrid_blacs(
                 dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
             dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON, SigmaRetention::Full);
         }
         const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
         const SigmaMatrixMap sigma =
@@ -1329,14 +1308,12 @@ void Task::run()
             const auto bvk_remap = build_qsgw_band_bvk_remap(dataset->atoms, dataset->pbc,
                                                                     opts.option_bvk_remap);
             {
-                ScopedSigmaMatrixRetention retain_sigma_matrices(
-                    dataset->p_g0w0->output_sigc_ks_mat_kf);
                 dataset->p_exx->build_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
                     dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
                 dataset->p_g0w0->build_sigc_matrix_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON, nullptr, SigmaRetention::Full);
             }
             sigma_band =
                 collect_sigma_root(*dataset->p_g0w0, *band_reference, frequencies, dataset->comm_h);
@@ -1376,6 +1353,7 @@ void Task::run()
         double residual_l2 = 0.0;
         double residual_max = 0.0;
         std::string matrix_rows;
+        profiler.start("qsgw_static_update");
         collective_root_stage(
             dataset->comm_h, "QSGW Hamiltonian update",
             [&]
@@ -1445,6 +1423,7 @@ void Task::run()
                 }
             });
 
+        profiler.stop("qsgw_static_update");
         // Freeze the mixed XC and the entering active window for this solve.
         // Only the SCF mesh contributes to occupations and charge.
         const auto fixed = mixed_hamiltonian;

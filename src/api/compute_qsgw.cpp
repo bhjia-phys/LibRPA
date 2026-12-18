@@ -2,7 +2,6 @@
 #include <cmath>
 #include <memory>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -25,66 +24,6 @@ namespace
 {
 using namespace librpa_int;
 using namespace librpa_int::qsgw;
-
-// QSGW keeps complete, mutable eigenvectors for the iteration. The GW kernels
-// share the same MeanField by reference, but expect only their local blocks.
-// Extract those blocks directly from each replica, with no all-to-all transfer.
-class ScopedQsgwKBlocks
-{
-    Dataset& ds;
-    std::decay_t<decltype(ds.mf.get_eigenvectors())> saved;
-
-public:
-    explicit ScopedQsgwKBlocks(Dataset& dataset) : ds(dataset)
-    {
-        const auto& mf = ds.mf;
-        const auto& grid = ds.scfk_blacs_ctxt;
-        const auto& desc = ds.desc_wfc_kb;
-        collective_all_stage(ds.comm_h, "QSGW local wavefunction blocks", [&]
-        {
-            if (ds.eigvecs_kpara_ready() || !grid.is_initialized() || !desc.is_initialized() ||
-                grid.n_kpoints() != mf.get_n_kpoints() || desc.ictxt() != grid.blacs_h.ictxt ||
-                desc.m() != mf.get_n_aos() || desc.n() != mf.get_n_states())
-                throw LIBRPA_RUNTIME_ERROR("QSGW has an inconsistent SCF k-BLACS layout");
-            for (int spin = 0; spin < mf.get_n_spins(); ++spin)
-                for (int component = 0; component < mf.get_n_spinor(); ++component)
-                    for (int k : grid.kpoints_local())
-                    {
-                        const auto* src = mf.find_wfc(spin, component, k);
-                        if (!src || !src->c || src->nr != desc.n() || src->nc != desc.m())
-                            throw LIBRPA_RUNTIME_ERROR("QSGW requires complete live eigenvectors");
-                        auto& block = saved[spin][component][k];
-                        if (grid.comm_blacs_h.nprocs == 1)
-                        {
-                            block = *src;
-                            continue;
-                        }
-                        // Row-major [state, AO] is column-major [AO, state] for BLACS.
-                        block.create(desc.n_loc(), desc.m_loc(), false);
-                        for (int i = 0; i < desc.n_loc(); ++i)
-                            for (int j = 0; j < desc.m_loc(); ++j)
-                                block(i, j) = (*src)(desc.indx_l2g_c(i), desc.indx_l2g_r(j));
-                    }
-            global::ofs_myid << "QSGW k-BLACS GW build: " << grid.kpoints_local().size()
-                              << "/" << mf.get_n_kpoints() << " local k points, group size "
-                              << grid.comm_blacs_h.nprocs << std::endl;
-        });
-        ds.mf.get_eigenvectors().swap(saved);
-        ds.mark_eigvecs_kpara_2d_ready();
-    }
-
-    ScopedQsgwKBlocks(const ScopedQsgwKBlocks&) = delete;
-    ScopedQsgwKBlocks& operator=(const ScopedQsgwKBlocks&) = delete;
-    ~ScopedQsgwKBlocks()
-    {
-        ds.mf.get_eigenvectors().swap(saved);
-        ds.reset_scf_eigvecs_kpara_state();
-        ds.p_chi0.reset();
-        // Fixed-reference projection and collection use the world BLACS grid.
-        if (ds.p_exx) ds.p_exx->use_replicated_eigenvectors();
-        if (ds.p_g0w0) ds.p_g0w0->use_replicated_eigenvectors();
-    }
-};
 
 std::string copied(const char* text, const char* fallback) { return text ? text : fallback; }
 Matz decode_matrix(const LibrpaQsgwMatrix& source)
@@ -319,12 +258,8 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
         },
         [ds](const LibrpaOptions& opts, const ResponseObserver& response)
         {
-            if (opts.use_kpara_scf_eigvec != LIBRPA_SWITCH_ON)
-                return api::build_gw_sigma_for_task(*ds, opts, response);
-            if (response)
-                throw LIBRPA_INVALID_ARGUMENT("QSGW/cRPA requires replicated KS states");
-            ScopedQsgwKBlocks local(*ds);
-            api::build_gw_sigma_for_task(*ds, opts, response);
+            api::build_gw_sigma_for_task(*ds, opts, response, false,
+                                         api::GWInputLayout::KeepReplicated);
         }});
     result->task = std::make_unique<Task>(std::move(context), normalized, std::move(input));
     return result.release();

@@ -111,6 +111,7 @@ list(APPEND lib_sources
         api/compute_crpa.cpp
         api/compute_orbital.cpp
         api/compute_helper.cpp
+        api/gw_compute.cpp
         api/compute_g0w0.cpp
         api/compute_qsgw.cpp
         core/qsgw/task.cpp
