@@ -29,7 +29,9 @@ constexpr double two_pi = 6.283185307179586476925286766559;
 
 bool finite(const cplxdb& z) { return std::isfinite(z.real()) && std::isfinite(z.imag()); }
 
-void check_matrix(const Matz& a, int n, const char* label)
+}  // namespace
+
+void check_hartree_matrix(const Matz& a, int n, const char* label)
 {
     if (a.nr() != n || a.nc() != n)
         throw std::invalid_argument(std::string(label) + " has an incompatible basis size");
@@ -46,6 +48,8 @@ void check_matrix(const Matz& a, int n, const char* label)
         throw std::invalid_argument(std::string(label) + " is not Hermitian");
 }
 
+namespace
+{
 void allreduce_matrix_in_place(Matz& a, const MpiCommHandler& comm)
 {
     // Keep MPI counts bounded independently of the global AO dimension.
@@ -55,6 +59,86 @@ void allreduce_matrix_in_place(Matz& a, const MpiCommHandler& comm)
                        static_cast<int>(std::min(chunk, a.size() - begin)), MPI_SUM);
 }
 }  // namespace
+
+// Evaluate a validated regular mesh on an arbitrary band path, preserving
+// the atom-pair Born-von Karman image convention.
+std::map<int, Matz> interpolate_hartree(const AtomicBasis& ao, const PeriodicBoundaryData& pbc,
+                                        const std::map<int, Matz>& grid,
+                                        const std::vector<Vector3_Order<double>>& path,
+                                        const AtomPairBvKRemap<atom_t>& remap)
+{
+    if (grid.empty() || grid.size() != pbc.kfrac_list.size() || path.empty() ||
+        grid.size() > std::numeric_limits<int>::max() ||
+        path.size() > std::numeric_limits<int>::max() || pbc.Rlist.size() != grid.size())
+        throw std::invalid_argument("Inconsistent Hartree interpolation mesh");
+    const int nk = static_cast<int>(grid.size()), np = static_cast<int>(path.size());
+    const int nao = static_cast<int>(ao.nb_total);
+    std::map<int, Matz> output;
+    for (int k = 0; k < np; ++k) output.emplace(k, Matz(nao, nao, MAJOR::COL));
+    const auto& origin = pbc.kfrac_list.front();
+    Matz inverse(nk, nk, MAJOR::COL);
+    for (int k = 0; k < nk; ++k)
+    {
+        const auto& q = pbc.kfrac_list[k];
+        const auto reduced = [](double d, int p) { return std::round(d * p) / p; };
+        for (int l = 0; l < nk; ++l)
+        {
+            const auto& r = pbc.Rlist[l];
+            const double phase = reduced(q.x - origin.x, pbc.period_array[0]) * r.x +
+                                 reduced(q.y - origin.y, pbc.period_array[1]) * r.y +
+                                 reduced(q.z - origin.z, pbc.period_array[2]) * r.z;
+            inverse(k, l) = std::polar(1.0 / nk, -two_pi * phase);
+        }
+    }
+    // Batch all AO elements of an atom pair. Image averaging must precede
+    // the forward transform and can differ between ordered pairs.
+    for (int i = 0; i < static_cast<int>(ao.n_atoms); ++i)
+        for (int j = 0; j < static_cast<int>(ao.n_atoms); ++j)
+        {
+            const int p = ao.get_atom_nb(i), q = ao.get_atom_nb(j);
+            if (p > std::numeric_limits<int>::max() / q)
+                throw std::overflow_error("Hartree AO pair exceeds BLAS dimensions");
+            const int x = ao.get_global_index(i, 0), y = ao.get_global_index(j, 0);
+            Matz block(p * q, nk, MAJOR::COL), forward(nk, np, MAJOR::COL);
+            for (int k = 0; k < nk; ++k)
+            {
+                const auto& h = grid.at(k);
+                for (int a = 0; a < p; ++a)
+                    for (int b = 0; b < q; ++b) block(a * q + b, k) = h(x + a, y + b);
+            }
+            for (int l = 0; l < nk; ++l)
+            {
+                const auto& r = pbc.Rlist[l];
+                const auto* images = remap.find_R_bvk({i, j}, r);
+                for (int k = 0; k < np; ++k)
+                {
+                    const auto& t = path[k];
+                    const auto phase = [&](const auto& image)
+                    {
+                        return std::polar(
+                            1.0, two_pi * ((t.x - origin.x) * image.x + (t.y - origin.y) * image.y +
+                                           (t.z - origin.z) * image.z));
+                    };
+                    if (images && !images->empty())
+                    {
+                        for (const auto& image : *images) forward(l, k) += phase(image);
+                        forward(l, k) /= static_cast<double>(images->size());
+                    }
+                    else
+                        forward(l, k) = phase(r);
+                }
+            }
+            const auto bands = (block * inverse) * forward;
+            for (int k = 0; k < np; ++k)
+            {
+                auto& h = output.at(k);
+                for (int a = 0; a < p; ++a)
+                    for (int b = 0; b < q; ++b) h(x + a, y + b) = bands(a * q + b, k);
+            }
+        }
+    for (const auto& item : output) check_hartree_matrix(item.second, nao, "Hartree band operator");
+    return output;
+}
 
 std::map<int, Matz> compute_hartree_ao_k(
     const AtomicBasis& basis_wfc, const AtomicBasis& basis_aux, const Cs_LRI& cs,
@@ -135,9 +219,9 @@ std::map<int, Matz> compute_hartree_ao_k(
                     throw std::invalid_argument(
                         "Hartree full-BZ mesh contains equivalent duplicate k points");
                 reduced_k.push_back(reduced);
-                check_matrix(weighted_density_k[k], nao, "Hartree weighted density");
+                check_hartree_matrix(weighted_density_k[k], nao, "Hartree weighted density");
             }
-            check_matrix(coulomb_q0, static_cast<int>(basis_aux.nb_total), "Hartree q0 metric");
+            check_hartree_matrix(coulomb_q0, static_cast<int>(basis_aux.nb_total), "Hartree q0 metric");
             if (evaluation_kpoints)
             {
                 if (evaluation_kpoints->empty())
@@ -350,59 +434,14 @@ std::map<int, Matz> compute_hartree_ao_k(
 #endif
     }
     if (evaluation_kpoints)
-    {
-        std::map<int, Matz> interpolated;
-        for (std::size_t k = 0; k != evaluation_kpoints->size(); ++k)
-            interpolated.emplace(static_cast<int>(k), Matz(nao, nao, MAJOR::COL));
-        for (const auto& r : pbc.Rlist)
-        {
-            Matz hr(nao, nao, MAJOR::COL);
-            for (int k = 0; k != nk; ++k)
-            {
-                const auto& q = reduced_k[k];
-                const auto phase =
-                    std::polar(1.0 / nk, -two_pi * (q[0] * r.x + q[1] * r.y + q[2] * r.z));
-                for (int a = 0; a != nao; ++a)
-                    for (int b = 0; b != nao; ++b) hr(a, b) += phase * output.at(k)(a, b);
-            }
-            for (int i = 0; i != nat; ++i)
-                for (int j = 0; j != nat; ++j)
-                {
-                    const auto* images = bvk_remap.find_R_bvk({i, j}, r);
-                    for (std::size_t k = 0; k != evaluation_kpoints->size(); ++k)
-                    {
-                        const auto& q = evaluation_kpoints->at(k);
-                        const auto phase_at = [&](const Vector3_Order<int>& image)
-                        {
-                            return std::polar(1.0, two_pi * ((q.x - shift[0]) * image.x +
-                                                             (q.y - shift[1]) * image.y +
-                                                             (q.z - shift[2]) * image.z));
-                        };
-                        cplxdb phase{};
-                        if (images && !images->empty())
-                        {
-                            for (const auto& image : *images) phase += phase_at(image);
-                            phase /= static_cast<double>(images->size());
-                        }
-                        else
-                            phase = phase_at(r);
-                        for (std::size_t a = 0; a != basis_wfc.get_atom_nb(i); ++a)
-                            for (std::size_t b = 0; b != basis_wfc.get_atom_nb(j); ++b)
-                            {
-                                const auto ia = basis_wfc.get_global_index(i, a);
-                                const auto jb = basis_wfc.get_global_index(j, b);
-                                interpolated.at(static_cast<int>(k))(ia, jb) += phase * hr(ia, jb);
-                            }
-                    }
-                }
-        }
-        output = std::move(interpolated);
-    }
+        collective_all_stage(comm_h, "Hartree interpolation", [&] {
+            output = interpolate_hartree(basis_wfc, pbc, output, *evaluation_kpoints, bvk_remap);
+        });
     collective_all_stage(comm_h, "Hartree result validation",
                          [&]
                          {
                              for (const auto& k : output)
-                                 check_matrix(k.second, nao, "Hartree AO operator");
+                                 check_hartree_matrix(k.second, nao, "Hartree AO operator");
                          });
     return output;
 #endif

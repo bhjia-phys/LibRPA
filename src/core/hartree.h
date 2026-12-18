@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -11,6 +12,21 @@
 
 namespace librpa_int
 {
+
+// Evaluate a validated regular mesh on an arbitrary band path, preserving
+// the atom-pair Born-von Karman image convention.
+std::map<int, Matz> interpolate_hartree(
+    const AtomicBasis& ao, const PeriodicBoundaryData& pbc, const std::map<int, Matz>& grid,
+    const std::vector<Vector3_Order<double>>& path, const AtomPairBvKRemap<atom_t>& remap);
+
+// For repeated QSGW solves on a validated unshifted mesh. Each rank sees
+// the same complete raw Cs. An empty kernel requests the standard backend.
+using HartreeKernel = std::function<std::map<int, Matz>(const std::vector<Matz>&)>;
+HartreeKernel prepare_qsgw_hartree(const AtomicBasis& ao, const AtomicBasis& aux,
+                                  const Cs_LRI& replicated, const Matz& metric,
+                                  const PeriodicBoundaryData& pbc, const MpiCommHandler& comm,
+                                  bool gpu);
+void check_hartree_matrix(const Matz&, int, const char*);
 
 // Uses the selected Hartree kernel on a complete regular BvK mesh.
 // Cs blocks have unique MPI ownership and shape {naux_I,nao_I,nao_J}.

@@ -150,6 +150,7 @@ list(APPEND lib_sources
         core/epsilon.cpp
         core/exx.cpp
         core/hartree.cpp
+        core/qsgw/hartree_kernel.cpp
         api/hartree_input.cpp
         core/geometry.cpp
         core/gw.cpp
@@ -169,6 +170,7 @@ list(APPEND lib_sources
         core/qsgw/fixed_basis.cpp
         core/qsgw/headwing_velocity.cpp
         core/qsgw/hamiltonian_cut.cpp
+        core/qsgw/hartree_scf.cpp
         core/qsgw/hamiltonian_mixing.cpp
         core/qsgw/occupation.cpp
         core/qsgw/projection_target.cpp

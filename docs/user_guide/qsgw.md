@@ -36,13 +36,41 @@ prefix_lri_coeff_hartree = v1_Cs_hartree_shrinked_data
 use_shrink_abfs = true
 ```
 
-The target Hamiltonian becomes
-`H_DFT - Vxc_DFT + V_H[D_t-D_DFT] + Sigma_x,t + Vc,t`. The density is rebuilt
-from the entering eigenvectors and their physical k-weighted occupations,
-summing spin channels and diagonal spinor components. The Hartree difference
-is the same scalar spatial AO operator for both collinear spin channels. The
-initial DFT state has zero density difference. This adds feedback between QSGW
-updates; it does not add an inner Hartree SCF loop or change the mixing/cut rules.
+Each outer update constructs exchange and the static correlation potential
+once. The default then solves a fixed-XC Hartree problem even for
+`qsgw_max_iter = 1`. The QP diagnostic still refers to the entering state.
+
+```ini
+qsgw_hartree_inner = true
+qsgw_hartree_max_iter = 80
+qsgw_hartree_tol_ev = 1.0e-9
+```
+
+The initial DFT state has zero density difference. Each inner trial
+diagonalizes the grid Hamiltonian, refills the global occupations, sums the
+spin-diagonal densities with their physical k weights and builds
+`V_H[D_trial - D_DFT]`. This scalar spatial operator is projected into the
+original KS basis. The entering active window stays fixed throughout the
+solve. Only the mesh enters the density. Band eigenvalues are computed once
+at the accepted field. The [Hartree guide](hartree.md) describes the inputs.
+
+The log reports one line per trial. The maximum absolute unmixed potential
+residual in eV is checked first on the AO grid. If that passes, the check
+includes all fixed KS entries on the grid and both representations on the
+loaded path. The trial is accepted only when every check passes. The
+inner solver uses a 0.20 damped update and up to six AO residuals for
+DIIS. The outer mixer and outer eigenvalue stopping test remain separate.
+Exhausting the inner iteration limit stops the update before HR or checkpoint
+publication. Tighten the tolerance or increase the limit independently of
+the outer controls.
+
+Set `qsgw_hartree_inner = false` to use the previous lagged update with
+the entering field. Set `qsgw_update_hartree = false` to disable both
+feedback modes. In matrix traces, `raw_h` retains the outer candidate with
+the entering field. `mixed_h` is the actual diagonalized Hamiltonian.
+The outer Hamiltonian residual compares the raw candidate to the previous
+Hamiltonian. The Hartree CSV reports the output-density field, which agrees
+with the accepted trial within the inner tolerance.
 
 `prefix_coul_hartree` must contain the matched **bare three-dimensional q=0
 auxiliary metric with G=0 set to zero**, in Hartree. Its zero mode fixes the
@@ -663,8 +691,8 @@ of 3 computes updates 2 and 3. The maximum must exceed the saved iteration;
 the minimum and stopping tolerance may also change. New traces begin at the
 restored boundary, so a separate output directory preserves earlier traces.
 
-With `qsgw_update_hartree=true`, the format adds 200 to the corresponding
-checkpoint version and checks the dedicated bare q=0 metric, unwrapped
+With Hartree feedback the format adds 300 for the inner solve or 200 for
+lagged feedback. A restart requires the same mode. The reader checks the dedicated bare q=0 metric, unwrapped
 LRI coefficients, BvK convention and actual atom-pair image mapping. A restart
 cannot switch Hartree feedback on or off. Earlier +100 checkpoints used the
 direct-R Hartree path and require a fresh start. The initial DFT density remains

@@ -154,8 +154,19 @@ and `bloch_ratom=0`. Disabled behavior retains its previous requirements.
 `qsgw_hartree.csv` reports the entering and post-update density differences,
 AO/fixed-initial-KS matrix norms and grid matrices; path output contains KS
 diagonals. A fresh DFT entering state has zero correction by definition. After
-one QSGW update, the reported updated-state value is the correction for the
-next Hamiltonian; its evaluation does not perform a second GW build.
+one QSGW update, the default [inner solve](qsgw.md#hartree-density-feedback)
+already includes this field to within the unmixed residual tolerance. With
+`qsgw_hartree_inner = false` the value supplies the next update instead.
+Both modes use one GW build per outer iteration.
+
+For the inner loop, the LibGDLA route partitions the replicated directed
+coefficients by size, packs each rank's blocks by auxiliary center and reuses
+the panels and real metric. GPU builds with `use_gpu=true` retain these
+matrices on the device for the solve. Charge uses an all-reduction and the
+mesh operator is reduced to the root for projection. A projected panel and
+metric footprint above 1 GiB per rank selects the streamed kernel. This
+limit excludes scratch and other application data. Phase accumulation,
+mixing, interpolation and diagonalization still run on the host.
 
 The immutable original DFT density remains the reference across restart.
 Checkpoints reject changes in the enabled flag, reference, metric or raw C
