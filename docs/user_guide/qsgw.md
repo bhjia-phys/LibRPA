@@ -36,6 +36,15 @@ Fixed-basis projections, live-state updates, optical preparation and checkpoints
 retain the replicated layout. Budget for a complete reference and current
 wavefunctions on each rank even with k-point parallelism enabled.
 
+A parallel iteration prints `GW build: wavefunctions=temporary-kBLACS`.
+The `replicated` route provides a control with the same physical inputs.
+Both routes build exchange, screening and correlation through the same
+internal entry point as single-shot GW. The k-point switch does not change
+Green function screening thresholds or enable time-reversal reuse.
+To check the trajectories on a CPU build, run
+`python regression_tests/verification/verify_qsgw_kpara.py BINARY NEW_DIRECTORY --backend libgdla`
+from the project root. Repeat with `--backend libri` in a separate directory.
+
 ## Hartree density feedback
 
 `qsgw_update_hartree` defaults to `true`. Every update includes the change in

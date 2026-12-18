@@ -29,7 +29,7 @@ def main():
         with tarfile.open(cases / case / "dataset.tar.gz") as archive:
             archive.extractall(home, filter="data")
 
-        def execute(name, kpara, ranks, end=2, restart="none"):
+        def execute(name, kpara, ranks, end=2, restart="none", inner=False):
             directory = home / name
             controls = dict(output_dir="librpa.d", parallel_routing=args.backend, use_gpu="false",
                             use_symmetry="false" if "band_" in case else "true",
@@ -38,11 +38,22 @@ def main():
                             qsgw_min_iter=end, qsgw_max_iter=end,
                             qsgw_checkpoint_file="qsgw_checkpoint.bin",
                             qsgw_restart_file=restart)
+            if inner:
+                controls.update(qsgw_update_hartree="true", qsgw_hartree_inner="true")
             stage_input(cases / case / "librpa/librpa.in", home / "dataset",
                         directory, controls)
             run(args.binary.resolve(), args.mpiexec, ranks, directory)
             log = (directory / "run.log").read_text()
             assert "libRPA finished successfully" in log
+            layout = "temporary-kBLACS" if kpara else "replicated"
+            builds = end if restart == "none" else end - 1
+            assert log.count(f"GW build: wavefunctions={layout} ") == builds
+            if inner:
+                accepted = [line for line in log.splitlines()
+                            if "QSGW Hartree outer=" in line and "accepted=1" in line]
+                assert len(accepted) == end
+                for iteration, line in enumerate(accepted, 1):
+                    assert f"outer={iteration} " in line
             # Fewer k points than ranks may form a single BLACS group.
             if "Si_k333" in case:
                 assert ("W q parallelism:" in log) == kpara
@@ -56,6 +67,12 @@ def main():
         reference = execute("replicated", False, args.ranks)
         parallel = execute("parallel", True, args.ranks)
         report[case] = {"trajectory": compare(reference, parallel, 1, 2)}
+        if case == "qsgw_abacus_H2_hartree":
+            # Also exercise the converged feedback loop without altering the
+            # lagged-feedback fixture used above.
+            inner_ref = execute("inner_replicated", False, args.ranks, inner=True)
+            inner_parallel = execute("inner_parallel", True, args.ranks, inner=True)
+            report[case]["inner_trajectory"] = compare(inner_ref, inner_parallel, 1, 2)
         if "Si_k333" in case:
             initial = execute("initial", True, args.ranks, end=1)
             checkpoint = initial / "librpa.d/qsgw_checkpoint.bin"
