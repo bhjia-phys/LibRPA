@@ -61,8 +61,8 @@ loaded path. The trial is accepted only when every check passes. The
 inner solver uses a 0.20 damped update and up to six AO residuals for
 DIIS. The outer mixer and outer eigenvalue stopping test remain separate.
 Exhausting the inner iteration limit stops the update before HR or checkpoint
-publication. Tighten the tolerance or increase the limit independently of
-the outer controls.
+publication for that step. Inspect the residual history before increasing
+the inner limit. Reducing the tolerance makes acceptance stricter.
 
 Set `qsgw_hartree_inner = false` to use the previous lagged update with
 the entering field. Set `qsgw_update_hartree = false` to disable both
@@ -248,7 +248,7 @@ reference basis remain complete.
 
 The selected cut applies when assembling the SCF-grid update and again after
 mixing; an optional band-path update uses the same rule. The HR exporter
-serializes this actual post-cut operator immediately before diagonalization.
+serializes the post-cut operator used for the accepted diagonalization.
 To select the shifted-cut HR requested for topology, use:
 
 ```ini
@@ -622,13 +622,13 @@ union; S/r are neither trimmed nor folded into the BvK mesh. Each complete
 CSR file is published through a temporary-file rename. Iteration 0 is the
 original DFT operator; iteration N enters the screening for update N+1.
 
-HR N is an operator snapshot written before diagonalization. If a later
-diagonalization or occupation update fails, this file can exist without a
-completed iteration N checkpoint. Successful iterations continue to write
-the normal checkpoint after occupations update; its default filename still
-retains only the latest completed iteration. Per-iteration HR output does
-not create per-iteration checkpoint archives or replace the native input
-required for continuation.
+The starting HR represents the DFT or restored state. For each subsequent
+update the driver writes HR after the grid occupations and any band
+diagonalization have succeeded. With the inner loop enabled, only the
+accepted trial is exported. The checkpoint is written later, so an HR
+file alone does not establish that the checkpoint was saved. The default
+checkpoint filename retains only the latest completed iteration. Restart
+still requires the native input.
 
 `utilities/pyatb_qsgw.py` supplies `load_qsgw_model`: `nspin=1` loads a scalar
 model or a selected collinear channel, and `nspin=4` loads the complete SOC
