@@ -1,7 +1,9 @@
 #include "headwing_velocity.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -9,6 +11,7 @@
 #include <string>
 
 #include "../../utils/constants.h"
+#include "../pbc.h"
 
 namespace librpa_int::qsgw
 {
@@ -143,7 +146,8 @@ LocalizedVelocityResult solve_localized_velocity(const LocalizedMatrix& hamilton
 HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
     const MeanField& reference, const SpinKMatrixMap& current_hamiltonian,
     const HeadwingAoOperators& operators, const std::vector<Vector3_Order<double>>& kpoints,
-    const Vector3_Order<int>& period, const Matrix3& lattice)
+    const Vector3_Order<int>& period, const Matrix3& lattice,
+    const std::vector<Vector3_Order<double>>& centers_fractional)
 {
     const int n = reference.get_n_bands();
     const int nk = reference.get_n_kpoints();
@@ -154,6 +158,20 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
     if (operators.dimension != n || operators.overlap.empty())
         throw std::invalid_argument(
             "QSGW Hamiltonian reconstruction has inconsistent AO/reference dimensions");
+    if (!centers_fractional.empty() && static_cast<int>(centers_fractional.size()) != n)
+        throw std::invalid_argument("QSGW Hamiltonian reconstruction needs one center per AO row");
+    // All orbitals and spin components on one center must share image weights.
+    // Grouping avoids a geometric search for every individual matrix element.
+    // Vector3_Order<double> uses a tolerance comparator, unsuitable for exact
+    // grouping (and not a strict weak ordering for chains of near centers).
+    std::map<std::array<double, 3>, std::vector<int>> center_rows;
+    for (int row = 0; row < static_cast<int>(centers_fractional.size()); ++row)
+    {
+        const auto& center = centers_fractional[row];
+        if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
+            throw std::invalid_argument("QSGW AO centers must be finite");
+        center_rows[{center.x, center.y, center.z}].push_back(row);
+    }
     const bool preserve_native = !operators.native_dft_hamiltonian.empty();
     if (preserve_native &&
         static_cast<int>(operators.native_dft_hamiltonian.size()) != reference.get_n_spins())
@@ -263,6 +281,26 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
                             std::conj(phase(kpoints[ik], residue)) / static_cast<double>(nk);
                         for (std::size_t j = 0; j < block.size(); ++j)
                             block.ptr()[j] += weight * samples[ik].ptr()[j];
+                    }
+                    if (!center_rows.empty())
+                    {
+                        for (const auto& [from, rows] : center_rows)
+                            for (const auto& [to, cols] : center_rows)
+                            {
+                                const auto images = find_nearest_bvk_cells(
+                                    {from[0], from[1], from[2]}, {to[0], to[1], to[2]},
+                                    residue, period, lattice);
+                                const double weight = 1.0 / images.size();
+                                for (const auto& r : images)
+                                {
+                                    auto found = hr.find(r);
+                                    if (found == hr.end()) found = hr.emplace(r, zero_matrix(n)).first;
+                                    for (const int row : rows)
+                                        for (const int col : cols)
+                                            found->second(row, col) += weight * block(row, col);
+                                }
+                            }
+                        continue;
                     }
                     for (const int x : xs)
                         for (const int y : ys)

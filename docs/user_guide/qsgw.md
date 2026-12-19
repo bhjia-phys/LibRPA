@@ -400,7 +400,8 @@ with the dual reference frame defined below, preserves the original DFT H(R),
 and inverse-transforms
 only `H_AO - H_DFT_native` on the input mesh. It differentiates this same
 native-baseline reconstruction used by formal HR export, in the already
-selected current E/C frame. Correction Nyquist images have equal weights.
+selected current E/C frame. By default, correction Nyquist images have
+equal weights. The shortest-pair alternative is described below.
 A fresh first update uses the actual entering PBE operator; subsequent
 updates use the preceding completed mixed/postcut operator. No independent
 velocity file is used. The native DFT H must match the immutable reference
@@ -597,6 +598,16 @@ original real-space support. The exporter requires a complete square AO
 reference and a full, unshifted uniform SCF mesh. Shifted-mesh export
 is rejected before the first GW update; paired IBZ input uses the expansion above; the old
 `qsgw_hr_export_full_mp_rgrid` selector is not needed or supported.
+
+The optional `qsgw_hr_atom_pair_images = true` selects the shortest images
+of each orbital pair in the lattice metric. Equidistant images share the
+finite-mesh correction equally. Fractional atomic coordinates are required.
+Both spinor components of an orbital use the same center. The native DFT
+Hamiltonian keeps its original support. This preserves sampled H(k), while
+off-grid bands and derivatives can change. The `current_hr` velocity uses
+the derivative of this same exported H(R). A live `current_hr` restart
+must retain the same choice and centers. The default is false. The band
+and Hartree interpolation setting `option_bvk_remap` remains independent.
 
 After mixing and the cut actually selected by the task, but **before
 diagonalization**, the driver writes

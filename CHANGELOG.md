@@ -35,6 +35,11 @@
 
 ### Added
 
+- QSGW can use shortest atom-pair images for the sampled correction
+  in H(R) export and live velocities with `qsgw_hr_atom_pair_images`.
+  The default preserves the original cell-based interpolation. Live
+  current-HR checkpoints bind the image choice and fractional centers.
+
 - An internal full-grid spinor response builder retains both time parities
   and ordered atom pairs. This fixes the response in nonreciprocal models
   when called directly. The existing GW and QSGW screening path still

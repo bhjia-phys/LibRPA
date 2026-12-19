@@ -590,6 +590,15 @@ struct DriverParams
     //! @since Unreleased
     bool qsgw_output_qp;
 
+    //! Split the finite-mesh correction over shortest atom-pair images in
+    //! exported H(R) and current_hr velocities. Requires fractional centers.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool qsgw_hr_atom_pair_images;
+
     //! Export the complete SCF-grid Hamiltonian before each QSGW diagonalization.
     //! Writes full complex Ry CSR as hrsS_nao_qsgw_iter_NNNN.csr, with H padded
     //! to the actual H/S/r support union. Preserves native DFT hrs1_nao.csr

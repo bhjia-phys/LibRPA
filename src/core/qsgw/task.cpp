@@ -609,6 +609,12 @@ void Task::set_input(TaskInput input)
     }
     input_set_ = true;
 }
+void Task::set_hr_atom_pair_images(bool enabled)
+{
+    if (prepared_ || ran_)
+        throw LIBRPA_RUNTIME_ERROR("Set QSGW HR image convention before preparation");
+    hr_atom_pair_images_ = enabled;
+}
 void Task::set_output(std::function<void(const TaskOutput&)> sink) { sink_ = std::move(sink); }
 void Task::set_extension(std::shared_ptr<TaskExtension> extension)
 {
@@ -800,6 +806,27 @@ void Task::run()
 
     VelocityMatrix reference_velocity;
     const auto& ao_operators = input_.ao_operators;
+    std::vector<Vector3_Order<double>> ao_centers_fractional;
+    collective_all_stage(
+        dataset->comm_h, "QSGW localized AO centers",
+        [&]
+        {
+            const bool reconstruct_hr = controls_.qsgw_export_hamiltonian_for_pyatb ||
+                                        (update_head &&
+                                         controls_.qsgw_headwing_velocity == "current_hr");
+            if (!hr_atom_pair_images_ || !reconstruct_hr) return;
+            if (!dataset->atoms.is_frac_set() ||
+                dataset->basis_wfc.nb_total != reference.get_n_aos())
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "QSGW HR reconstruction needs matching fractional atomic centers");
+            for (int ao = 0; ao < reference.get_n_aos(); ++ao)
+            {
+                const auto& center =
+                    dataset->atoms.coords_frac.at(dataset->basis_wfc.get_i_atom(ao));
+                for (int spinor = 0; spinor < reference.get_n_spinor(); ++spinor)
+                    ao_centers_fractional.emplace_back(center.x, center.y, center.z);
+            }
+        });
     if (update_head && controls_.qsgw_headwing_velocity != "current_hr")
     {
         reference_velocity = dataset->velocity_matrix;
@@ -896,7 +923,8 @@ void Task::run()
         controls_.qsgw_update_hartree ? &*input_.hartree_coulomb_q0 : nullptr,
         controls_.qsgw_update_hartree ? &*input_.hartree_cs_raw : nullptr,
         opts.option_bvk_remap, controls_.qsgw_update_hartree ? &hartree_remap : nullptr,
-        controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner};
+        controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner,
+        ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional};
     int starting_iteration = 0;
     IterationSummary starting_summary;
     starting_summary.fermi_energy_ev = reference.get_efermi() * HA2EV;
@@ -1174,7 +1202,7 @@ void Task::run()
             {
                 auto exported = reconstruct_qsgw_hamiltonian(
                     reference, hamiltonian, *ao_operators, dataset->pbc.kfrac_list,
-                    dataset->pbc.period, dataset->pbc.latvec);
+                    dataset->pbc.period, dataset->pbc.latvec, ao_centers_fractional);
                 for (int spin = 0; spin < reference.get_n_spins(); ++spin)
                 {
                     output_hamiltonian(OutputKind::Hamiltonian, exported.hamiltonian.at(spin),
@@ -1271,7 +1299,7 @@ void Task::run()
                     else
                         hr = reconstruct_qsgw_hamiltonian(reference, entering, *ao_operators,
                                                          dataset->pbc.kfrac_list, dataset->pbc.period,
-                                                         dataset->pbc.latvec);
+                                                         dataset->pbc.latvec, ao_centers_fractional);
                     exported_hr.reset();
                 });
                 for (auto& blocks : hr.hamiltonian)

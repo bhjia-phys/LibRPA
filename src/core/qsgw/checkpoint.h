@@ -34,6 +34,8 @@ struct CheckpointContext
     int hartree_bvk_remap = 0;
     const AtomPairBvKRemap<atom_t>* hartree_remap = nullptr;
     bool hartree_inner = false;
+    // Set for the optional shortest-pair velocity reconstruction.
+    const std::vector<Vector3_Order<double>>* velocity_centers = nullptr;
 };
 
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,

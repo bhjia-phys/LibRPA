@@ -17,6 +17,7 @@ constexpr std::uint32_t CHECKPOINT_BYTE_ORDER = 0x01020304;
 // ASCII format tags, not content hashes. Preserve the existing checkpoint bytes.
 constexpr std::uint32_t REFERENCE_VELOCITY_TAG = 0x48575631;  // HWV1
 constexpr std::uint32_t NATIVE_VELOCITY_TAG = 0x48575632;     // HWV2
+constexpr std::uint32_t PAIR_VELOCITY_TAG = 0x48575633;       // HWV3
 constexpr std::uint32_t HARTREE_TAG = 0x48525431;             // HRT1
 
 template <typename T>
@@ -201,6 +202,9 @@ void require_native_velocity_context(const CheckpointContext& context)
     if (!context.ao_operators || !context.velocity_period || !context.velocity_lattice)
         throw std::runtime_error("Missing current-HR checkpoint operators or geometry");
     const auto& operators = *context.ao_operators;
+    if (context.velocity_centers &&
+        context.velocity_centers->size() != static_cast<std::size_t>(operators.dimension))
+        throw std::runtime_error("Current-HR checkpoint requires one fractional center per row");
     if (operators.dimension != context.reference.get_n_aos() * context.reference.get_n_spinor() ||
         operators.native_dft_hamiltonian.size() !=
             static_cast<std::size_t>(context.reference.get_n_spins()))
@@ -223,6 +227,12 @@ void require_native_velocity_context(const CheckpointContext& context)
     }
 }
 
+std::uint32_t velocity_tag(const CheckpointContext& context)
+{
+    if (context.velocity_mode != "current_hr") return REFERENCE_VELOCITY_TAG;
+    return context.velocity_centers ? PAIR_VELOCITY_TAG : NATIVE_VELOCITY_TAG;
+}
+
 // Save the immutable numerical operators, not their filenames. A resumed run
 // must use the same map even if files move or keep their names but change.
 void write_velocity_context(std::ostream& output, const CheckpointContext& context)
@@ -230,7 +240,7 @@ void write_velocity_context(std::ostream& output, const CheckpointContext& conte
     const int mode = velocity_mode_code(context);
     // HWV2 binds current-HR velocities to the method-2 native DFT baseline.
     // Reference rotation retains its existing HWV1 numerical contract.
-    put(output, mode == 1 ? NATIVE_VELOCITY_TAG : REFERENCE_VELOCITY_TAG);
+    put(output, velocity_tag(context));
     put(output, std::int32_t(mode));
     if (mode == 1)
     {
@@ -242,6 +252,9 @@ void write_velocity_context(std::ostream& output, const CheckpointContext& conte
                              lattice.e23, lattice.e31, lattice.e32, lattice.e33})
             put(output, value);
         put(output, std::int32_t(context.ao_operators->dimension));
+        if (context.velocity_centers)
+            for (const auto& center : *context.velocity_centers)
+                for (double value : {center.x, center.y, center.z}) put(output, value);
         const auto write_localized = [&](const LocalizedMatrix& blocks)
         {
             put(output, std::uint64_t(blocks.size()));
@@ -272,7 +285,7 @@ void write_velocity_context(std::ostream& output, const CheckpointContext& conte
 void check_velocity_context(std::istream& input, const CheckpointContext& context)
 {
     const int mode = velocity_mode_code(context);
-    const auto expected_marker = mode == 1 ? NATIVE_VELOCITY_TAG : REFERENCE_VELOCITY_TAG;
+    const auto expected_marker = velocity_tag(context);
     if (get<std::uint32_t>(input) != expected_marker || get<std::int32_t>(input) != mode)
         throw std::runtime_error(
             "QSGW checkpoint head/wing velocity convention differs from the input");
@@ -288,6 +301,10 @@ void check_velocity_context(std::istream& input, const CheckpointContext& contex
             require_equal(get_real(input), value);
         const int n = context.ao_operators->dimension;
         require_equal(get<std::int32_t>(input), n);
+        if (context.velocity_centers)
+            for (const auto& center : *context.velocity_centers)
+                for (double value : {center.x, center.y, center.z})
+                    require_equal(get_real(input), value);
         const auto check_localized = [&](const LocalizedMatrix& blocks)
         {
             if (get<std::uint64_t>(input) != blocks.size())
