@@ -267,6 +267,15 @@ int main()
         test_legacy_and_strict_numerical_frames();
         test_legacy_frame_validation_is_not_skipped();
         test_collinear_product_reuse();
+        const InversionModel model;
+        auto ctx = model.explicit_spin_symmetry();
+        const auto spinor = model.meanfield(0.0, 2);
+        require(!qsgw::has_spinor_pt(spinor, ctx), "unitary inversion is not PT");
+        ctx.spin_operations[1].antiunitary = true;
+        require(qsgw::has_spinor_pt(spinor, ctx), "shifted inversion times T must pair spinors");
+        require(!qsgw::has_spinor_pt(model.meanfield(0.0), ctx), "scalar storage has no Kramers pair");
+        ctx.spin_operations[1].spin_u = {0., 1., -1., 0.};
+        require(!qsgw::has_spinor_pt(spinor, ctx), "additional spin flip cancels Kramers pairing");
     }
     catch (const std::exception& error)
     {

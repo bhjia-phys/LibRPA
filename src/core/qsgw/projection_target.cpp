@@ -10,6 +10,21 @@ namespace librpa_int
 namespace qsgw
 {
 
+bool has_spinor_pt(const MeanField& mf, const SymmetryContext& symmetry)
+{
+    if (!symmetry.available || !symmetry.has_explicit_spin_operations ||
+        mf.get_n_spinor() != 2 || mf.get_n_spins() != 1)
+        return false;
+    // {inversion|t} Theta fixes every k. The translation cancels on
+    // squaring and the spinful action squares to -1 for U_s = +/-I.
+    const Matrix3 inversion(-1, 0, 0, 0, -1, 0, 0, 0, -1);
+    for (const auto& op : symmetry.spin_operations)
+        if (op.antiunitary && symmetry.rspace_operations.at(op.spatial_id).rotation == inversion &&
+            symmetry_spin_u_equal(op.spin_u, {1.0, 0.0, 0.0, 1.0}))
+            return true;
+    return false;
+}
+
 void validate_projection_target(const MeanField& reference,
                                 const std::vector<Vector3_Order<double>>& kpoints,
                                 const int expected_n_spins, const int expected_n_spinors,

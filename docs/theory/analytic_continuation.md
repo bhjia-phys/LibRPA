@@ -60,12 +60,10 @@ same units and energy reference. Optional imaginary-grid resampling fits the
 source grid, evaluates the intermediate grid, and fits the intermediate samples
 with the same selected method. Spectral functions use the selected fit as well.
 
-QSGW keeps its fixed-reference construction: diagonal elements are evaluated
-at reference energies relative to the Fermi energy. Mode B off-diagonal terms
-use zero relative frequency, then combine forward and conjugate reverse ordered
-elements to form a Hermitian matrix. Mode A uses the two endpoint energies.
-Each ordered element is fitted independently. Method selection changes neither
-this staticization convention nor diagonalization, cut policy or mixing.
+QSGW works in the fixed reference frame. Mode B evaluates each level block
+at its current energy relative to the Fermi energy and interlevel blocks at
+zero. Mode A uses both endpoint energies. Multiplets use scalar continuation
+in the span of the block samples. See [QSGW staticization](qsgw/staticization.md).
 
 The standalone QSGW task keeps its existing static-update behavior: it fits
 correlation matrices directly on the source frequency grid. `anacon_nfreq`

@@ -3,12 +3,27 @@
 Use `task = qsgw` for both molecular and periodic calculations. The library task
 constructs self-energies in the immutable initial KS basis and updates the
 eigenvalues and wavefunctions each iteration.
-Its selected Mode B staticization evaluates the fixed-reference diagonal
-entries at the current state energies and the off-diagonal entries at the
-current Fermi energy; see the source-only note `docs/theory/qsgw/staticization.md`.
+Mode B evaluates whole degenerate blocks at their current level energies
+and interlevel entries at the Fermi energy. See the source-only note
+`docs/theory/qsgw/staticization.md`. For singleton levels this gives the
+usual diagonal and off-diagonal prescription.
 This fixed-reference prescription is retained throughout iteration and restart.
 It is distinct from applying Mode B in the current eigenbasis and rotating the
 result back, even with exact analytic continuation.
+The staticization rule changed for multiplets. Start a fresh trajectory
+when comparing with older builds. The binary checkpoint layout alone
+cannot identify a change of continuation algorithm.
+
+The generic equality test allows 64 double-precision epsilons on the
+Hartree scale, scaled up for energies larger than 1 Ha in magnitude.
+An explicit antiunitary inversion with spin factor +I or -I also enables
+an isolated doublet check in spinor calculations. For consecutive pairs
+in energy order the allowed splitting is at most 1e-10 Ha and each external
+gap must exceed twice the splitting. These pairs use the mean energy.
+The test does not assume that all spinors are time-reversal invariant.
+The magnetic state check uses its original tolerance on entry and on
+every updated state before Hamiltonian export and checkpoint writing.
+
 The effective Hamiltonian replaces the initial DFT exchange-correlation
 potential with exchange and a Hermitian correlation potential. Hartree
 density feedback is enabled by default and described below. Same-grid analytic head and wing updates are supported
@@ -269,6 +284,12 @@ is the current occupied-state count plus `qsgw_unoccupied_keep`
 is restored to its initial DFT energy plus `qsgw_cut_shift_ha`
 (default 2 eV, converted to about 0.07349864435131 Ha); all other off-diagonal entries are zero. The matrix and
 reference basis remain complete.
+
+Splitting a degenerate reference level or leaving an odd active rank under
+spinor PT is an error. Choose a window that retains complete multiplets.
+Without a full matrix trace the code validates every self-energy element
+but skips the continuation outside this window. A requested full trace
+still includes the complete correlation potential.
 
 The selected cut applies when assembling the SCF-grid update and again after
 mixing; an optional band-path update uses the same rule. The HR exporter

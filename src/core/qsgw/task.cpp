@@ -321,11 +321,13 @@ SigmaMatrixMap collect_sigma_root(const librpa_int::G0W0& self_energy, const Mea
 SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap& sigma,
                                      const std::vector<double>& frequencies,
                                      const LibrpaOptions& options,
-                                     const librpa_int::qsgw::HamiltonianCutOptions* cut)
+                                     const librpa_int::qsgw::HamiltonianCutOptions* cut,
+                                     bool spinor_pt)
 {
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
     settings.mode = CorrelationPotentialMode::ModeB;
+    settings.spinor_pt = spinor_pt;
     settings.anacon_method = options.anacon_method;
     settings.anacon_ridge_lambda = options.anacon_ridge_lambda;
     settings.anacon_ridge_den_weight = options.anacon_ridge_den_weight;
@@ -1376,6 +1378,11 @@ void Task::run()
         // Invalidation clears the context. The previous update already checked
         // the entering electronic state, except on initial entry or restart.
         check_magnetic_state(true, iteration == starting_iteration + 1);
+        const bool spinor_pt = has_spinor_pt(dataset->mf, dataset->symmetry_context);
+        cut_options.spinor_pt = spinor_pt;
+        if (dataset->comm_h.is_root())
+            lib_printf("QSGW fixed-reference block Mode B, PT doublet check=%s\n",
+                       spinor_pt ? "on" : "off");
         prepare_optical_state(iteration, true);
         profiler.stop("qsgw_prepare_optical");
         const int entering_state = iteration - 1;
@@ -1468,17 +1475,26 @@ void Task::run()
                 const auto* window =
                     apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
                 const SpinKMatrixMap correlation =
-                    build_correlation_map(dataset->mf, sigma, frequencies, opts, window);
+                    build_correlation_map(dataset->mf, sigma, frequencies, opts, window, spinor_pt);
                 SpinKMatrixMap correlation_band;
                 if (compute_band)
                 {
                     correlation_band =
                         build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts,
-                                              window);
+                                              window, spinor_pt);
                 }
+                HermiticityResidual skew;
+                const auto report_skew = [&](const char* channel)
+                {
+                    lib_printf("QSGW %s before upper-triangle completion and cut "
+                               "max|H-H^dagger|=%.9e Ha spin=%d k=%d row=%d col=%d\n",
+                               channel, skew.maximum_ha, skew.spin, skew.kpoint, skew.row,
+                               skew.column);
+                };
                 const SpinKMatrixMap raw_uncut = assemble_effective_hamiltonian(
                     reference_hamiltonian, dft_vxc, exchange, correlation,
-                    controls_.qsgw_update_hartree ? &delta_hartree : nullptr);
+                    controls_.qsgw_update_hartree ? &delta_hartree : nullptr, &skew);
+                report_skew("grid");
                 const SpinKMatrixMap raw =
                     apply_cut ? apply_hamiltonian_cut(raw_uncut, reference_hamiltonian, dataset->mf,
                                                       cut_options)
@@ -1489,7 +1505,8 @@ void Task::run()
                     band_exchange_output = exchange_band;
                     const SpinKMatrixMap raw_band_uncut = assemble_effective_hamiltonian(
                         band_reference_hamiltonian, dft_vxc_band, exchange_band, correlation_band,
-                        controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr);
+                        controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr, &skew);
+                    report_skew("band");
                     raw_band = apply_hamiltonian_cut(raw_band_uncut, band_reference_hamiltonian,
                                                      dataset->mf_band, cut_options);
                 }

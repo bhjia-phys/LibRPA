@@ -1,10 +1,13 @@
 #include "correlation_potential.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 #include "../analycont.h"
+#include "degeneracy.h"
 
 namespace librpa_int
 {
@@ -133,18 +136,10 @@ void validate_contract(
     }
 }
 
-std::unique_ptr<AnalyCont> fit_element(const std::vector<cplxdb>& source_points,
-                                       const std::vector<const Matz*>& source_matrices,
-                                       const int row, const int column,
+std::unique_ptr<AnalyCont> fit_channel(const std::vector<cplxdb>& source_points,
+                                       const std::vector<cplxdb>& source_data,
                                        const CorrelationPotentialSettings& settings)
 {
-    std::vector<cplxdb> source_data;
-    source_data.reserve(source_matrices.size());
-    for (const Matz* matrix : source_matrices)
-    {
-        source_data.push_back((*matrix)(row, column));
-    }
-
     if (settings.resample_imagfreqs.empty())
     {
         return make_analycont(settings.anacon_method, settings.n_params_anacon, source_points,
@@ -173,6 +168,21 @@ std::unique_ptr<AnalyCont> fit_element(const std::vector<cplxdb>& source_points,
                           settings.anacon_ridge_den_weight, settings.anacon_aaa_tolerance);
 }
 
+std::unique_ptr<AnalyCont> fit_element(const std::vector<cplxdb>& source_points,
+                                       const std::vector<const Matz*>& source_matrices,
+                                       const int row, const int column,
+                                       const CorrelationPotentialSettings& settings)
+{
+    std::vector<cplxdb> source_data;
+    source_data.reserve(source_matrices.size());
+    for (const Matz* matrix : source_matrices)
+    {
+        source_data.push_back((*matrix)(row, column));
+    }
+
+    return fit_channel(source_points, source_data, settings);
+}
+
 cplxdb evaluate_element(const AnalyCont& pade, const double target_energy)
 {
     const cplxdb result = pade.get(cplxdb(target_energy, 0.0));
@@ -181,6 +191,116 @@ cplxdb evaluate_element(const AnalyCont& pade, const double target_energy)
         throw std::runtime_error("QSGW analytic continuation produced non-finite data");
     }
     return result;
+}
+
+using Channel = std::vector<cplxdb>;
+using Level = std::vector<int>;
+
+cplxdb inner(const Channel& left, const Channel& right)
+{
+    cplxdb value{};
+    for (std::size_t i = 0; i < left.size(); ++i) value += std::conj(left[i]) * right[i];
+    return value;
+}
+
+// Under an independent unitary change of each level, every sample transforms
+// by the same isometry X -> U^dagger X V. Orthogonalize the samples themselves
+// so scalar continuation only sees invariant Frobenius coordinates.
+std::vector<Channel> block_basis(const std::vector<Channel>& samples)
+{
+    double scale = 0;
+    for (const auto& x : samples)
+    {
+        const double norm = std::sqrt(inner(x, x).real());
+        if (!std::isfinite(norm))
+            throw std::runtime_error("QSGW block norm overflow");
+        scale = std::max(scale, norm);
+    }
+    std::vector<Channel> basis;
+    for (auto x : samples)
+    {
+        for (int pass = 0; pass < 2; ++pass)
+            for (const auto& q : basis)
+            {
+                const auto alpha = inner(q, x);
+                for (std::size_t i = 0; i < x.size(); ++i) x[i] -= q[i] * alpha;
+            }
+        const double norm = std::sqrt(inner(x, x).real());
+        if (norm <= 64 * std::numeric_limits<double>::epsilon() * scale) continue;
+        for (auto& value : x) value /= norm;
+        basis.push_back(std::move(x));
+        if (basis.size() == samples.front().size()) break;
+    }
+    // QR gives zero first samples for every trailing channel. Rotate the
+    // first coordinate onto (1,...,1)/sqrt(rank) to avoid zero Padé pivots.
+    if (basis.size() > 1)
+    {
+        const double a = 1.0 / std::sqrt(double(basis.size()));
+        for (std::size_t i = 0; i < basis.front().size(); ++i)
+        {
+            cplxdb projection = (1.0 - a) * basis[0][i];
+            for (std::size_t j = 1; j < basis.size(); ++j) projection -= a * basis[j][i];
+            basis[0][i] -= projection;
+            for (std::size_t j = 1; j < basis.size(); ++j)
+                basis[j][i] += a / (1.0 - a) * projection;
+        }
+    }
+    return basis;
+}
+
+Channel continue_block(const Level& rows, const Level& cols,
+                       const std::vector<cplxdb>& points, const std::vector<const Matz*>& matrices,
+                       double left, double right, const CorrelationPotentialSettings& settings)
+{
+    const auto size = rows.size() * cols.size();
+    std::vector<Channel> samples(matrices.size(), Channel(size));
+    for (std::size_t f = 0; f < matrices.size(); ++f)
+    {
+        std::size_t index = 0;
+        for (int row : rows)
+            for (int col : cols) samples[f][index++] = (*matrices[f])(row, col);
+    }
+    Channel result(size), data(points.size());
+    for (const auto& q : block_basis(samples))
+    {
+        for (std::size_t f = 0; f < points.size(); ++f) data[f] = inner(q, samples[f]);
+        const auto fit = fit_channel(points, data, settings);
+        auto value = evaluate_element(*fit, left);
+        if (left != right) value = 0.5 * (value + evaluate_element(*fit, right));
+        for (std::size_t i = 0; i < size; ++i) result[i] += value * q[i];
+    }
+    for (auto value : result)
+        if (!finite_complex(value))
+            throw std::runtime_error("QSGW block continuation produced non-finite data");
+    return result;
+}
+
+void fill_multiplets(Matz& result, const std::vector<Level>& levels,
+                     const std::vector<double>& energies, const std::vector<cplxdb>& points,
+                     const std::vector<const Matz*>& matrices,
+                     const CorrelationPotentialSettings& settings)
+{
+    for (std::size_t a = 0; a < levels.size(); ++a)
+        for (std::size_t b = a; b < levels.size(); ++b)
+        {
+            const auto& rows = levels[a];
+            const auto& cols = levels[b];
+            if (rows.size() == 1 && cols.size() == 1) continue;
+            const bool at_zero = a != b && settings.mode == CorrelationPotentialMode::ModeB;
+            const double left = at_zero ? 0.0 : energies[rows.front()];
+            const double right = at_zero ? 0.0 : energies[cols.front()];
+            const auto forward = continue_block(rows, cols, points, matrices, left, right, settings);
+            const auto reverse = a == b ? forward :
+                continue_block(cols, rows, points, matrices, left, right, settings);
+            for (std::size_t i = 0; i < rows.size(); ++i)
+                for (std::size_t j = 0; j < cols.size(); ++j)
+                {
+                    const auto value = 0.5 * (forward[i * cols.size() + j] +
+                                              std::conj(reverse[j * rows.size() + i]));
+                    result(rows[i], cols[j]) = value;
+                    result(cols[j], rows[i]) = std::conj(value);
+                }
+        }
 }
 
 }  // namespace
@@ -221,8 +341,49 @@ Matz build_active_correlation_potential(
 
     Matz result(dimension, dimension, MAJOR::ROW);
     if (active != dimension) result.zero_out();
+    std::vector<Level> levels;
+    std::vector<double> energies(active);
+    std::vector<bool> multiple(active);
+    if (settings.spinor_pt && (active % 2 || dimension % 2 || meanfield.get_n_spinor() != 2))
+        throw std::invalid_argument("QSGW PT doublets require a complete spinor window");
+    for (int i = 0; i < active; ++i)
+    {
+        const double e = meanfield.get_eigenvals()[spin](kpoint, i);
+        energies[i] = e - fermi_energy;
+        // Lift only the energy roundoff of isolated PT doublets in a sorted
+        // spectrum. Do not infer PT from nonmagnetism or a small gap.
+        if (settings.spinor_pt && i % 2 == 1)
+        {
+            const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
+            const double width = std::abs(e - energy(i - 1));
+            if (width <= 1.0e-10 && (i == 1 || energy(i - 1) - energy(i - 2) > 2 * width) &&
+                (i + 1 == dimension || energy(i + 1) - e > 2 * width) &&
+                levels.back().size() == 1 && levels.back().front() == i - 1)
+            {
+                multiple[i] = multiple[i - 1] = true;
+                energies[i - 1] += 0.5 * (e - energy(i - 1));
+                levels.back().push_back(i);
+                continue;
+            }
+        }
+        auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
+        {
+            return same_level(e, meanfield.get_eigenvals()[spin](kpoint, level.front()));
+        });
+        if (it == levels.end())
+            levels.push_back({i});
+        else
+        {
+            multiple[i] = multiple[it->front()] = true;
+            it->push_back(i);
+        }
+    }
+    if (levels.size() < static_cast<std::size_t>(active))
+        fill_multiplets(result, levels, energies, source_points, source_matrices, settings);
+
     for (int row = 0; row < active; ++row)
     {
+        if (multiple[row]) continue;
         const double row_energy = meanfield.get_eigenvals()[spin](kpoint, row) - fermi_energy;
         const auto diagonal_pade = fit_element(source_points, source_matrices, row, row, settings);
         const cplxdb diagonal = evaluate_element(*diagonal_pade, row_energy);
@@ -230,6 +391,7 @@ Matz build_active_correlation_potential(
 
         for (int column = row + 1; column < active; ++column)
         {
+            if (multiple[column]) continue;
             // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
             // Reuse each fit only at the energies required by the static potential.
             const auto forward_pade =

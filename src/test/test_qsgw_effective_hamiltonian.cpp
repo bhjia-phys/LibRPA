@@ -105,7 +105,10 @@ void test_nonhermitian_components_use_the_legacy_upper_triangle()
     exchange.at(0).at(0)(0, 0) += cplxdb(0.0, 4.0e-7);
     exchange.at(0).at(0)(1, 0) += cplxdb(0.0, 2.5e-7);
 
-    const auto result = assemble_effective_hamiltonian(valid, valid, exchange, valid);
+    librpa_int::qsgw::HermiticityResidual skew;
+    const auto result = assemble_effective_hamiltonian(valid, valid, exchange, valid, nullptr, &skew);
+    assert_close(skew.maximum_ha, 8.0e-7);
+    assert(skew.row == 0 && skew.column == 0);
     const auto& matrix = result.at(0).at(0);
     assert_close(matrix(0, 0), cplxdb(0.5, 0.0));
     assert_close(matrix(0, 1), cplxdb(0.05, 0.3));

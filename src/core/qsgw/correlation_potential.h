@@ -28,6 +28,7 @@ struct CorrelationPotentialSettings
     int n_params_anacon = -1;
     int n_params_anacon_resample = -1;
     std::vector<cplxdb> resample_imagfreqs;
+    bool spinor_pt = false;
 };
 
 Matz build_qsgw_correlation_potential(

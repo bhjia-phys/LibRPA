@@ -18,7 +18,7 @@ $$
 H_{ij}(E)=\frac{P_{ij}(E)+P_{ji}(E)^*}{2}.
 $$
 
-The existing two staticization modes are
+For singleton levels the two staticization modes are
 
 $$
 V^{c,A}_{ij}=\frac{H_{ij}(e_i)+H_{ij}(e_j)}2,
@@ -26,13 +26,45 @@ V^{c,A}_{ij}=\frac{H_{ij}(e_i)+H_{ij}(e_j)}2,
 V^{c,B}_{ij}=\begin{cases}H_{ii}(e_i),&i=j,\\H_{ij}(0),&i\ne j.\end{cases}
 $$
 
-This change preserves these equations. It introduces no real projection,
-time-reversal, spatial-symmetry or collinearity assumption, and uses the
-complete supplied state dimension for scalar, magnetic and SOC inputs.
-Correctness of the upstream self-energy and symmetry conventions remains
-an independent requirement.
+## Multiplets
 
-## Pairwise evaluation
+When two states have the same energy, a change of basis can convert an
+on-shell diagonal correction into an off-diagonal entry. Evaluating that
+entry at zero would then change the operator. For each level let $P_a$
+select its whole index block in the fixed frame. The Mode B extension is
+
+$$
+V^{c,B}=H(0)+\sum_a P_a[H(e_a)-H(0)]P_a .
+$$
+
+This formula specifies the required matrix elements. The implementation
+skips unused targets. Mode A uses the mean of the two on-shell values.
+Grouping uses current energies and the original fixed-reference indices.
+The covariance statement applies to rotations inside a common level of
+those labels. Mixing different energies or rotating to a different live
+eigenbasis at every iteration is outside this prescription.
+
+For a block pair, let $X_l$ denote the matrix of samples at $i\omega_l$.
+Independent rotations act by $X_l\mapsto U_a^\dagger X_l U_b$. Scalar
+Padé fits of individual entries generally do not commute with this action.
+The implementation builds an orthonormal basis $Q_j$ of the sample span
+by two-pass Gram-Schmidt in frequency order with Frobenius inner products.
+Directions with residual norm below 64 machine epsilons times the maximum
+sample norm are discarded. A fixed orthogonal reflection spreads the first
+coordinate over all retained channels to avoid structural zero pivots.
+The basis follows the block rotations and the samples
+$c_{jl}=\mathrm{Tr}(Q_j^\dagger X_l)$ are invariant. Continue each scalar
+channel with the selected method, reconstruct the block, then form the
+Hermitian part with the reverse block. A zero block needs no fits.
+Rank decisions and ill-conditioned continuations are sensitive to finite
+precision. Covariance alone does not establish real-axis accuracy.
+
+The tests include separate complex rotations of a doublet and a singleton,
+underresolved and resolved pole counts, and an isolated PT pair with a
+numerical splitting. An anisotropic model residue probes an accidental
+degeneracy. It need not describe a physical, isolated PT pair.
+
+## Singleton evaluation
 
 For a diagonal entry, fit $P_{ii}$ once and return
 $(P_{ii}(e_i)+P_{ii}(e_i)^*)/2$. For each pair $i<j$, fit both ordered entries
@@ -56,7 +88,11 @@ irrelevant pole at such a discarded target cannot abort that mode.
 
 ## Work and memory
 
-Let $N$ be the number of states. Without resampling:
+Let $N$ be the number of fitted states. The counts below assume singletons
+and no resampling. For shifted cuts without a full matrix trace, $N$ is
+the retained count. For a multiplet pair the number of fitted channels is
+bounded by the smaller of the block size in elements and the sample count.
+The block workspace holds samples and basis vectors for one ordered block.
 
 | Work per k point | Original Mode A | Original Mode B | Pairwise Mode A | Pairwise Mode B |
 | --- | ---: | ---: | ---: | ---: |

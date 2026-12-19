@@ -12,6 +12,8 @@ namespace librpa_int
 namespace qsgw
 {
 
+bool has_spinor_pt(const MeanField& mf, const SymmetryContext& symmetry);
+
 void validate_projection_target(const MeanField& reference,
                                 const std::vector<Vector3_Order<double>>& kpoints,
                                 int expected_n_spins, int expected_n_spinors, int expected_n_aos,

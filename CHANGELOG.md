@@ -119,6 +119,13 @@
 
 ### Fixed
 
+- QSGW on the pre-release fixed-frame implementation at b5f6ffaf used
+  different target energies for entries of one degenerate block. A two-level
+  pole model changed by 0.001 Ha under rotation. Use whole level blocks and
+  invariant sample coordinates, protect the shifted cut and report the
+  Hermiticity defect before completing the upper triangle. For affected
+  systems start a new trajectory when comparing old and new results.
+
 - Check the accepted QSGW state against the enabled magnetic symmetries
   before publishing an export or checkpoint, including the last update.
   Previously a failing one-shot state could be detected only at restart.

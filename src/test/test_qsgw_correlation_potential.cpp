@@ -473,8 +473,96 @@ void test_cut_avoids_unused_continuations()
     assert(false);
 }
 
+// Two independent spinor gauges, including a rectangular coupling to a
+// singleton. Two samples deliberately underresolve the two-pole model.
+void test_degenerate_block_covariance()
+{
+    using namespace librpa_int;
+    MeanField mf(1, 1, 4, 2, 2);
+    mf.get_efermi() = 0.0;
+    const double e[] = {-0.5, 0.3, -0.5, 0.9};
+    Matz a(4, 4, MAJOR::ROW), b(4, 4, MAJOR::ROW);
+    for (int i = 0; i < 4; ++i)
+    {
+        mf.get_eigenvals()[0](0, i) = e[i];
+        for (int j = 0; j < 4; ++j)
+        {
+            a(i, j) = cplxdb(0.003 * (i + j + 1), 0.002 * (i - j));
+            b(i, j) = cplxdb(0.001 * (i * j + 2), 0.003 * (j - i));
+        }
+    }
+    for (double angle : {0.21, 0.78, 1.23})
+    {
+        Matz u(4, 4, MAJOR::ROW);
+        u.zero_out();
+        u(0, 0) = u(2, 2) = std::cos(angle);
+        u(0, 2) = std::polar(std::sin(angle), 0.72);
+        u(2, 0) = -std::conj(u(0, 2));
+        u(1, 1) = std::polar(1.0, angle);
+        u(3, 3) = 1.0;
+        for (const auto mode : {CorrelationPotentialMode::ModeB, CorrelationPotentialMode::ModeA})
+            for (int n : {2, 6})
+            {
+                CorrelationPotentialSettings settings;
+                settings.mode = mode;
+                std::vector<double> w{0.1, 0.4, 0.9, 1.3, 2.4, 4.0};
+                w.resize(n);
+                std::map<double, Matz> sigma, rotated;
+                for (double f : w)
+                {
+                    Matz x(4, 4, MAJOR::ROW);
+                    for (int i = 0; i < 4; ++i)
+                        for (int j = 0; j < 4; ++j)
+                            x(i, j) = a(i, j) / cplxdb(-2., f) + b(i, j) / cplxdb(3., f);
+                    sigma[f] = x;
+                    rotated[f] = transpose(u, true) * x * u;
+                }
+                const auto h = build_qsgw_correlation_potential(mf, w, sigma, 0, 0, settings);
+                const auto g = build_qsgw_correlation_potential(mf, w, rotated, 0, 0, settings);
+                const auto expected = transpose(u, true) * h * u;
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        assert_close(g(i, j), expected(i, j), 1e-11);
+                        if (n == 6)
+                        {
+                            const auto exact = [&](double t)
+                            { return a(i, j) / (t - 2.) + b(i, j) / (t + 3.); };
+                            const auto target = (mode == CorrelationPotentialMode::ModeB &&
+                                                 e[i] != e[j]) ? exact(0.0) :
+                                                    0.5 * (exact(e[i]) + exact(e[j]));
+                            assert_close(h(i, j), target, 1e-11);
+                        }
+                    }
+            }
+    }
+}
+
 int main()
 {
+    {
+        MeanField mf(1, 1, 2, 1, 2);
+        mf.get_efermi() = 0;
+        mf.get_eigenvals()[0](0, 0) = -0.5;
+        mf.get_eigenvals()[0](0, 1) = -0.5 + 5e-12;
+        const std::vector<double> w{0.2, 1.0};
+        std::map<double, Matz> sigma;
+        for (double f : w)
+        {
+            Matz x(2, 2);
+            x(0, 0) = x(1, 1) = 0.03 / cplxdb(-2., f);
+            x(0, 1) = x(1, 0) = 0.01 / cplxdb(-2., f);
+            sigma[f] = x;
+        }
+        CorrelationPotentialSettings s;
+        auto vc = [&]() { return build_qsgw_correlation_potential(mf, w, sigma, 0, 0, s)(0, 1); };
+        assert_close(vc(), -0.005);
+        s.spinor_pt = true;
+        assert_close(vc(), 0.01 / (-2.5 + 2.5e-12));
+        mf.get_eigenvals()[0](0, 1) = -0.5 + 1e-8;
+        assert_close(vc(), -0.005);
+    }
+    test_degenerate_block_covariance();
     test_cut_avoids_unused_continuations();
     test_selected_methods_against_rational_matrix();
     test_ridge_selection_with_noisy_samples();
