@@ -14,7 +14,6 @@ namespace librpa_int
 namespace
 {
 using localized_operator::complete_hermitian_upper;
-using localized_operator::fourier;
 using localized_operator::maximum_entry;
 using localized_operator::zero_matrix;
 
@@ -26,38 +25,6 @@ struct FourierVelocityModel
     std::array<Matz, 3> overlap_derivative;
     std::array<Matz, 3> position;
 };
-
-FourierVelocityModel fourier_velocity_model(const LocalizedMatrix& hamiltonian,
-                                            const HeadwingAoOperators& operators,
-                                            const Vector3_Order<double>& k, const Matrix3& lattice)
-{
-    const int n = operators.dimension;
-    if (n <= 0 || hamiltonian.empty() || operators.overlap.empty())
-        throw std::invalid_argument("Localized velocity requires a nonempty square H/S model");
-    const std::array<double, 12> coordinates{k.x,         k.y,         k.z,         lattice.e11,
-                                             lattice.e12, lattice.e13, lattice.e21, lattice.e22,
-                                             lattice.e23, lattice.e31, lattice.e32, lattice.e33};
-    for (const double value : coordinates)
-        if (!std::isfinite(value))
-            throw std::invalid_argument("Localized velocity requires finite k and lattice vectors");
-    FourierVelocityModel result;
-    result.hamiltonian = localized_operator::FourierSum(hamiltonian, n).evaluate(
-        k, lattice, &result.hamiltonian_derivative);
-    result.overlap = complete_hermitian_upper(localized_operator::FourierSum(operators.overlap, n)
-                                                   .evaluate(k, lattice, &result.overlap_derivative));
-    for (int a = 0; a < 3; ++a)
-    {
-        result.overlap_derivative[a] = complete_hermitian_upper(result.overlap_derivative[a]);
-        Matz r = fourier(operators.position[a], k, n, lattice);
-        const Matz raw_r = r.copy();
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j <= i; ++j)
-                r(i, j) =
-                    std::conj(raw_r(j, i) + cplxdb(0.0, 1.0) * result.overlap_derivative[a](j, i));
-        result.position[a] = std::move(r);
-    }
-    return result;
-}
 
 LocalizedVelocityResult project_velocity(const FourierVelocityModel& model,
                                          const std::vector<double>& eigenvalues,
@@ -124,14 +91,81 @@ LocalizedVelocityResult project_velocity(const FourierVelocityModel& model,
 
 }  // namespace
 
+LocalizedVelocityPlan::LocalizedVelocityPlan(const LocalizedMatrix& hamiltonian,
+                                             const HeadwingAoOperators& operators,
+                                             const Matrix3& lattice)
+    : lattice_(lattice), n_(operators.dimension)
+{
+    if (n_ <= 0 || hamiltonian.empty() || operators.overlap.empty())
+        throw std::invalid_argument("Localized velocity requires a nonempty square H/S model");
+    for (const double value : {lattice.e11, lattice.e12, lattice.e13, lattice.e21, lattice.e22,
+                               lattice.e23, lattice.e31, lattice.e32, lattice.e33})
+        if (!std::isfinite(value))
+            throw std::invalid_argument("Localized velocity requires finite k and lattice vectors");
+    for (const auto& [r, block] : hamiltonian)
+    {
+        localized_operator::validate_block(block, n_);
+        support_[r].h = &block;
+    }
+    for (const auto& [r, block] : operators.overlap)
+    {
+        localized_operator::validate_block(block, n_);
+        support_[r].s = &block;
+    }
+    for (int a = 0; a < 3; ++a)
+        for (const auto& [r, block] : operators.position[a])
+        {
+            localized_operator::validate_block(block, n_);
+            support_[r].position[a] = &block;
+        }
+}
+
+LocalizedVelocityResult LocalizedVelocityPlan::project(
+    const Vector3_Order<double>& k, const std::vector<double>& energies, const Matz& ket) const
+{
+    if (!std::isfinite(k.x) || !std::isfinite(k.y) || !std::isfinite(k.z))
+        throw std::invalid_argument("Localized velocity requires finite k and lattice vectors");
+    FourierVelocityModel model;
+    model.hamiltonian = zero_matrix(n_);
+    model.overlap = zero_matrix(n_);
+    for (int a = 0; a < 3; ++a)
+    {
+        model.hamiltonian_derivative[a] = zero_matrix(n_);
+        model.overlap_derivative[a] = zero_matrix(n_);
+        model.position[a] = zero_matrix(n_);
+    }
+    // Walk the ordered union once. This preserves each operator's original
+    // accumulation order and shares the phase and derivative weights.
+    for (const auto& [r, block] : support_)
+    {
+        const localized_operator::FourierWeights w(k, r, lattice_, block.h || block.s);
+        if (block.h) w.add(*block.h, model.hamiltonian, &model.hamiltonian_derivative);
+        if (block.s) w.add(*block.s, model.overlap, &model.overlap_derivative);
+        for (int a = 0; a < 3; ++a)
+            if (block.position[a]) w.add(*block.position[a], model.position[a]);
+    }
+    model.overlap = complete_hermitian_upper(model.overlap);
+    for (int a = 0; a < 3; ++a)
+    {
+        auto& ds = model.overlap_derivative[a];
+        ds = complete_hermitian_upper(ds);
+        auto& r = model.position[a];
+        // Only the upper triangle is read. Each diagonal is read before
+        // its single write, so a second copy of the raw r is unnecessary.
+        for (int i = 0; i < n_; ++i)
+            for (int j = 0; j <= i; ++j)
+                r(i, j) = std::conj(r(j, i) + cplxdb(0.0, 1.0) * ds(j, i));
+    }
+    return project_velocity(model, energies, ket);
+}
+
 LocalizedVelocityResult compute_localized_velocity_in_frame(
     const LocalizedMatrix& hamiltonian, const HeadwingAoOperators& operators,
     const Vector3_Order<double>& kpoint_fractional, const Matrix3& lattice_bohr,
     const std::vector<double>& eigenvalues_ha, const Matz& ket_coefficients)
 {
-    return project_velocity(
-        fourier_velocity_model(hamiltonian, operators, kpoint_fractional, lattice_bohr),
-        eigenvalues_ha, ket_coefficients);
+    return LocalizedVelocityPlan(hamiltonian, operators, lattice_bohr)
+        .project(kpoint_fractional, eigenvalues_ha, ket_coefficients);
 }
 
 }  // namespace librpa_int

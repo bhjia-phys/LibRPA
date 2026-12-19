@@ -2287,6 +2287,9 @@ void G0W0::build_spacetime(
             };
 
             std::array<bool, 2> paired_spin{};
+            // Preserve the actual tested G(+/-tau) on a global TR rejection,
+            // including an empty contribution on a rank without local tiles.
+            std::array<std::optional<std::map<double, ztensor_map>>, 2> fallback;
             for (int ispinor_bra = 0; ispinor_bra < n_spinor; ispinor_bra++)
             {
                 for (int ispinor_ket = 0; ispinor_ket < n_spinor; ispinor_ket++)
@@ -2315,7 +2318,13 @@ void G0W0::build_spacetime(
                                     ispin, bra, ket, this->pbc, this->symmetry_context, use_gf_symmetry,
                                     this->pbc.kfrac_list, taus, Rs_gf, greens);
                             };
-                            build_pair(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
+                            if (ispinor_bra == 1 && fallback[ispinor_ket])
+                            {
+                                tau_gf_libri_cplx.swap(*fallback[ispinor_ket]);
+                                fallback[ispinor_ket].reset();
+                            }
+                            else
+                                build_pair(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
 #ifdef LIBRPA_USE_LIBGDLA
                             if (real_wc && ispinor_bra == 0)
                             {
@@ -2325,6 +2334,8 @@ void G0W0::build_spacetime(
                                 paired_spin[ispinor_ket] = soc_tr::agree(comm_h.comm,
                                     soc_tr::compare(tau_gf_libri_cplx.at(tau), other.at(tau), sign),
                                     soc_tr::compare(tau_gf_libri_cplx.at(-tau), other.at(-tau), sign));
+                                if (!paired_spin[ispinor_ket])
+                                    fallback[1 - ispinor_ket].emplace(std::move(other));
                                 global::ofs_myid << "SOC TR GW tau=" << itau + 1 << " ket=" << ispinor_ket
                                                  << " reuse=" << paired_spin[ispinor_ket] << "\n";
                             }
