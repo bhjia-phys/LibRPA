@@ -119,6 +119,12 @@
 
 ### Fixed
 
+- Check the accepted QSGW state against the enabled magnetic symmetries
+  before publishing an export or checkpoint, including the last update.
+  Previously a failing one-shot state could be detected only at restart.
+  In shifted-cut calculations without a full matrix trace, fit only the
+  retained part of the static correlation potential.
+
 - Reject non-finite magnetic symmetry data and invalid operation flags before
   replacing the active table. Previously, a NaN could pass the unitarity test
   and a failed update could leave partially installed symmetry operations.

@@ -450,8 +450,32 @@ void test_selected_methods_against_rational_matrix()
             }
 }
 
+void test_cut_avoids_unused_continuations()
+{
+    MeanField mf(1, 1, 2, 1, 1);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = -0.2;
+    mf.get_eigenvals()[0](0, 1) = 0.7;
+    const std::vector<double> w{0.15, 0.35, 0.9, 1.8};
+    auto sigma = make_sigma(w);
+    const auto full = build_qsgw_correlation_potential(mf, w, sigma, 0, 0);
+    using librpa_int::qsgw::build_active_correlation_potential;
+    for (int n = 0; n <= 2; ++n)
+    {
+        const auto cut = build_active_correlation_potential(mf, w, sigma, 0, 0, {}, n);
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j)
+                assert(cut(i, j) == (i < n && j < n ? full(i, j) : cplxdb{}));
+    }
+    sigma.begin()->second(1, 1) = std::numeric_limits<double>::quiet_NaN();
+    try { build_active_correlation_potential(mf, w, sigma, 0, 0, {}, 1); }
+    catch (const std::invalid_argument&) { return; }
+    assert(false);
+}
+
 int main()
 {
+    test_cut_avoids_unused_continuations();
     test_selected_methods_against_rational_matrix();
     test_ridge_selection_with_noisy_samples();
     test_mode_a_and_b_match_upstream_pade_without_qsgw_rounding();

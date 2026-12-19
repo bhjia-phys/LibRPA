@@ -320,7 +320,8 @@ SigmaMatrixMap collect_sigma_root(const librpa_int::G0W0& self_energy, const Mea
 
 SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap& sigma,
                                      const std::vector<double>& frequencies,
-                                     const LibrpaOptions& options)
+                                     const LibrpaOptions& options,
+                                     const librpa_int::qsgw::HamiltonianCutOptions* cut)
 {
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
@@ -348,8 +349,10 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
         {
             try
             {
-                blocks[kpoint] = build_qsgw_correlation_potential(
-                    live, frequencies, data.at(kpoint), spin, kpoint, settings);
+                const int active = cut ? active_band_count(live, spin, kpoint, *cut)
+                                       : live.get_n_bands();
+                blocks[kpoint] = build_active_correlation_potential(
+                    live, frequencies, data.at(kpoint), spin, kpoint, settings, active);
             }
             catch (...)
             {
@@ -1222,8 +1225,7 @@ void Task::run()
                                          "head_velocity_" + std::to_string(a), velocities);
         }
     };
-    const auto prepare_optical_state =
-        [&](int iteration, bool write_numerical_trace, bool rebuild_full_optical = true)
+    const auto check_magnetic_state = [&](bool initialize, bool validate)
     {
         if (enabled(opts.use_symmetry_exx) || enabled(opts.use_symmetry_gw) ||
             enabled(opts.use_symmetry_rpa))
@@ -1232,14 +1234,19 @@ void Task::run()
             collective_all_stage(dataset->comm_h, "QSGW live magnetic covariance",
                                  [&]
                                  {
-                                     dataset->initialize_symmetry(true);
-                                     validate_live_symmetry_state(
-                                         dataset->mf, dataset->basis_wfc, dataset->pbc,
-                                         dataset->symmetry_context, expanded_reference_.has_value(),
-                                         &dataset->comm_h);
+                                     if (initialize) dataset->initialize_symmetry(true);
+                                     if (validate)
+                                         validate_live_symmetry_state(
+                                             dataset->mf, dataset->basis_wfc, dataset->pbc,
+                                             dataset->symmetry_context, expanded_reference_.has_value(),
+                                             &dataset->comm_h);
                                  });
             profiler.stop("qsgw_live_symmetry");
         }
+    };
+    const auto prepare_optical_state =
+        [&](int iteration, bool write_numerical_trace, bool rebuild_full_optical = true)
+    {
         if (update_head)
         {
             std::optional<LiveVelocityResult> live_velocity;
@@ -1366,6 +1373,9 @@ void Task::run()
         report_hartree(iteration - 1, "entering");
         dataset->invalidate_compute_objects();
         profiler.start("qsgw_prepare_optical");
+        // Invalidation clears the context. The previous update already checked
+        // the entering electronic state, except on initial entry or restart.
+        check_magnetic_state(true, iteration == starting_iteration + 1);
         prepare_optical_state(iteration, true);
         profiler.stop("qsgw_prepare_optical");
         const int entering_state = iteration - 1;
@@ -1454,13 +1464,17 @@ void Task::run()
             dataset->comm_h, "QSGW Hamiltonian update",
             [&]
             {
+                // The optional trace records the full pre-cut potential.
+                const auto* window =
+                    apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
                 const SpinKMatrixMap correlation =
-                    build_correlation_map(dataset->mf, sigma, frequencies, opts);
+                    build_correlation_map(dataset->mf, sigma, frequencies, opts, window);
                 SpinKMatrixMap correlation_band;
                 if (compute_band)
                 {
                     correlation_band =
-                        build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts);
+                        build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts,
+                                              window);
                 }
                 const SpinKMatrixMap raw_uncut = assemble_effective_hamiltonian(
                     reference_hamiltonian, dft_vxc, exchange, correlation,
@@ -1637,6 +1651,8 @@ void Task::run()
             dataset->mf_band.get_efermi() = occupations.chemical_potential;
             dataset->is_band_calc_done = true;
         }
+        // Cover the final update too, before export, checkpoint and convergence.
+        check_magnetic_state(false, true);
         // Publish only the Hamiltonian actually diagonalized at the accepted trial.
         export_hamiltonian(iteration, current_hamiltonian);
         if (controls_.qsgw_output_qp && dataset->comm_h.is_root())
