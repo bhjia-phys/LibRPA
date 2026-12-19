@@ -344,6 +344,7 @@ LiveVelocityResult compute_live_headwing_velocity(
     for (int spin = 0; spin < reference.get_n_spins(); ++spin)
     {
         const auto& hr = result.hamiltonian[spin];
+        const LocalizedVelocityPlan plan(hr, operators, lattice);
         result.velocity[spin].resize(nk);
         for (int ik = 0; ik < nk; ++ik)
         {
@@ -355,8 +356,7 @@ LiveVelocityResult compute_live_headwing_velocity(
             const Matz u = ket_coefficients(live, spin, ik);
             std::vector<double> eigenvalues(n);
             for (int i = 0; i < n; ++i) eigenvalues[i] = live.get_eigenvals().at(spin)(ik, i);
-            const auto projected = compute_localized_velocity_in_frame(hr, operators, kpoints[ik],
-                                                                       lattice, eigenvalues, u);
+            const auto projected = plan.project(kpoints[ik], eigenvalues, u);
             result.live_metric_residual =
                 std::max(result.live_metric_residual, projected.metric_residual);
             result.hamiltonian_frame_residual_ha = std::max(

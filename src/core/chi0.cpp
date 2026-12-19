@@ -2765,6 +2765,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             std::clock_t cpu_clock_start_isp_tau = clock();
             double wtime_start_isp_tau = omp_get_wtime();
             std::array<bool, 2> paired_spin{};
+            // A failed TR check already built the exact other channel. Keep
+            // its two signs only until the second bra of this spin and tau.
+            // Empty local maps are valid on idle MPI ranks.
+            using Signs = std::pair<Chi0CollectMap<Tdata>, Chi0CollectMap<Tdata>>;
+            std::array<std::optional<Signs>, 2> fallback;
 #ifdef LIBRPA_USE_LIBGDLA
             Chi0CollectMap<Tdata> pending_bubble;
 #endif
@@ -2950,7 +2955,14 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 this->pbc.kfrac_list, Rs_gf, -tau,
                                 neg, this->band_mask);
                         };
-                        build_pair(is1, is2, gf_po_libri, gf_ne_libri);
+                        if (is1 == 1 && fallback[is2])
+                        {
+                            gf_po_libri.swap(fallback[is2]->first);
+                            gf_ne_libri.swap(fallback[is2]->second);
+                            fallback[is2].reset();
+                        }
+                        else
+                            build_pair(is1, is2, gf_po_libri, gf_ne_libri);
 #ifdef LIBRPA_USE_LIBGDLA
                         if constexpr (std::is_same_v<Tdata, std::complex<double>>)
                         {
@@ -2962,6 +2974,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 paired_spin[is2] = soc_tr::agree(comm_h.comm,
                                     soc_tr::compare(gf_po_libri, pos, sign),
                                     soc_tr::compare(gf_ne_libri, neg, sign));
+                                if (!paired_spin[is2])
+                                    fallback[1 - is2].emplace(std::move(pos), std::move(neg));
                                 global::ofs_myid << "SOC TR chi0 tau=" << it + 1 << " ket=" << is2
                                                  << " reuse=" << paired_spin[is2] << "\n";
                             }

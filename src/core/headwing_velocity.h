@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <vector>
 
 #include "../math/localized_operator.h"
@@ -26,6 +27,28 @@ struct LocalizedVelocityResult
     double hamiltonian_frame_residual_ha = 0.0;
     double hamiltonian_hermiticity_residual_ha = 0.0;
     double velocity_upper_diagonal_imaginary_ha_bohr = 0.0;
+};
+
+// A single spin and entering state. Borrow immutable blocks only for the
+// duration of the k loop. A missing translation in one operator contributes
+// nothing even when that translation occurs in another operator.
+class LocalizedVelocityPlan
+{
+    struct Blocks
+    {
+        const Matz* h = nullptr;
+        const Matz* s = nullptr;
+        std::array<const Matz*, 3> position{};
+    };
+    std::map<Vector3_Order<int>, Blocks> support_;
+    Matrix3 lattice_;
+    int n_;
+
+public:
+    LocalizedVelocityPlan(const LocalizedMatrix& hamiltonian, const HeadwingAoOperators& operators,
+                          const Matrix3& lattice);
+    LocalizedVelocityResult project(const Vector3_Order<double>& k,
+                                    const std::vector<double>& energies, const Matz& ket) const;
 };
 
 // Native localized-orbital velocity. H is in Ha, S is dimensionless, r and the row
