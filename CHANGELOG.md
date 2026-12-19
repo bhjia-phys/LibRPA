@@ -35,6 +35,12 @@
 
 ### Added
 
+- An internal full-grid spinor response builder retains both time parities
+  and ordered atom pairs. This fixes the response in nonreciprocal models
+  when called directly. The existing GW and QSGW screening path still
+  assumes reciprocity and reports the imaginary part of the real-space
+  charge response. General nonreciprocal screening is unsupported.
+
 - QSGW supports three-dimensional analytic head and wing option 53 with
   `current_hr` or `rotate_reference`. The s-subspace and Wc requirements
   are the same as for G0W0. Existing input defaults are unchanged.

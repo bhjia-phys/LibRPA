@@ -22,6 +22,7 @@ remain in the built documentation sections.
 ## RPA
 
 - [Conventional k-space RPA](rpa/conventional.md)
+- [Ordered spinor charge response](rpa/ordered_soc.md)
 
 ## QSGW
 

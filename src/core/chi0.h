@@ -78,6 +78,12 @@ private:
     // Free the intermeidate Green's functions
     void free_gf_Rt();
 
+    void build_impl(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LRI &Cs,
+                    const std::vector<atpair_t> &pairs, const AtomicBasis &abf_Cs,
+                    std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                    const BlacsCtxtHandler &blacs, bool use_gpu, bool store_real_gamma,
+                    bool ordered);
+
     //! Internal procedure to compute chi0_q by space-time method
     /*
      * @todo add threshold parameter. Maybe in the class level?
@@ -100,7 +106,7 @@ private:
                                                const AtomicBasis &abf_Cs,
                                                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
                                                const BlacsCtxtHandler &blacs_ctxt_h, bool request_gdla,
-                                               bool use_gpu, bool store_real_gamma);
+                                               bool use_gpu, bool store_real_gamma, bool ordered = false);
 
     //! Internal procedure to compute chi0_q in the conventional method, i.e. in frequency domain and reciprocal space
     void build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI &Cs,
@@ -169,6 +175,13 @@ public:
                std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
                const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu = false,
                bool store_real_gamma = false);
+    // Full-grid spinor response with independent IJ and JI. Return the data
+    // separately so that a Hermitian W solver cannot consume it by mistake.
+    Chi0QMap build_ordered_soc(LibrpaParallelRouting routing, const Cs_LRI &Cs,
+                               const AtomicBasis &abf_Cs,
+                               std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                               const BlacsCtxtHandler &blacs, bool use_gpu = false);
+
     //! The optional real Gamma storage is for a consuming Wc calculation.
     //! Other builds keep the complex map contract used by RPA and cRPA.
     const Chi0QMap &get_chi0_q() const { return chi0_q; }
