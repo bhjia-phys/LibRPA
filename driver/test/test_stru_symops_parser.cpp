@@ -210,6 +210,11 @@ int main()
     test_garbage_after_symops_throws();
     test_garbage_after_spin_block_throws();
     test_bad_source_throws();
+    const std::string identity = "1 row 1 0 0 0 1 0 0 0 1 0 0 ";
+    assert(throws_runtime(tokenize(identity + "nan spin_symmetry 1 2 0")));
+    assert(throws_runtime(tokenize(identity + "0 spin_symmetry -1 2 0")));
+    assert(throws_runtime(tokenize(identity + "0 spin_symmetry 1 2 2")));
+    assert(throws_runtime(tokenize(identity + "0 spin_symmetry 0 1 0 1 0 0 inf 0 0 1 0")));
     test_truncated_spin_block_throws();
     test_trailing_data_without_header_throws();
     test_legacy_kpoint_section_then_spin_tail();

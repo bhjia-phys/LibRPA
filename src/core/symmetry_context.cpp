@@ -862,7 +862,7 @@ void validate_symmetry_spin_operations(
         const std::array<std::complex<double>, 4> identity{1.0, 0.0, 0.0, 1.0};
         for (std::size_t i = 0; i != 4; ++i)
         {
-            if (std::abs(u_dagger_u[i] - identity[i]) >= unitary_tol)
+            if (!(std::abs(u_dagger_u[i] - identity[i]) < unitary_tol))
             {
                 throw LIBRPA_INVALID_ARGUMENT(
                     "spin operation " + std::to_string(iop)

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <exception>
 
 namespace
@@ -45,7 +46,7 @@ double parse_stru_double_token(const std::string &token, const std::string &cont
     {
         std::size_t used = 0;
         const double value = std::stod(token, &used);
-        if (used == token.size())
+        if (used == token.size() && std::isfinite(value))
         {
             return value;
         }
@@ -175,6 +176,8 @@ std::size_t read_stru_spin_block_from_tokens(const std::vector<std::string> &tok
                                   + ": " + tokens[pos]);
     }
     tail.grey_group = parse_stru_int_token(tokens[pos + 1], file_path);
+    if (tail.grey_group != 0 && tail.grey_group != 1)
+        throw LIBRPA_RUNTIME_ERROR("grey_group must be 0 or 1 in " + file_path);
     tail.spin_source = parse_stru_int_token(tokens[pos + 2], file_path);
     if (tail.spin_source < 0 || tail.spin_source > 2)
     {
@@ -193,6 +196,8 @@ std::size_t read_stru_spin_block_from_tokens(const std::vector<std::string> &tok
         require_stru_tail_tokens(tokens, pos, static_cast<std::size_t>(1 + n_spin_u),
                                  "spin symmetry operation");
         tail.antiunitary.push_back(parse_stru_int_token(tokens[pos], file_path));
+        if (tail.antiunitary.back() != 0 && tail.antiunitary.back() != 1)
+            throw LIBRPA_RUNTIME_ERROR("antiunitary must be 0 or 1 in " + file_path);
         pos += 1;
         for (int i = 0; i != n_spin_u; ++i)
         {

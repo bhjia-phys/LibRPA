@@ -119,6 +119,10 @@
 
 ### Fixed
 
+- Reject non-finite magnetic symmetry data and invalid operation flags before
+  replacing the active table. Previously, a NaN could pass the unitarity test
+  and a failed update could leave partially installed symmetry operations.
+
 - Fixed Gamma screening of Hermitian complex Coulomb matrices and complex
   macroscopic head values in the internal Wc interface. Before this fix,
   the Gamma square roots dropped imaginary Coulomb entries, and Cholesky
