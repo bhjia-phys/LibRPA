@@ -125,6 +125,10 @@
 
 ### Fixed
 
+- Shortest-image BvK remapping (option 1) could lose the true nearest
+  atom pair in a skew cell. Bound the search in the lattice metric and
+  select ties relative to the final minimum in both directions.
+
 - QSGW on the pre-release fixed-frame implementation at b5f6ffaf used
   different target energies for entries of one degenerate block. A two-level
   pole model changed by 0.001 Ha under rotation. Use whole level blocks and

@@ -446,8 +446,37 @@ static void test_band_remap_api_preserves_displaced_atom_adjoint_and_mesh()
     }
 }
 
+static void test_images_in_skew_cell()
+{
+    const Matrix3 lattice(1., 0., 0., 7.2, 0.3, 0., 0., 0., 2.);
+    const Vector3<double> a{0., 0., 0.}, b{0., 0.49, 0.};
+    const Vector3_Order<int> zero{0, 0, 0}, period{1, 1, 1};
+    const auto images = find_nearest_bvk_cells(a, b, zero, period, lattice);
+    const auto reverse = find_nearest_bvk_cells(b, a, zero, period, lattice);
+    // Independent exhaustive check. The y component alone excludes |j| > 4.
+    double best = 1.e10;
+    for (int i = -40; i <= 40; ++i)
+        for (int j = -4; j <= 4; ++j)
+        {
+            const double dx = i + 7.2 * (j + 0.49);
+            const double dy = 0.3 * (j + 0.49);
+            best = std::min(best, dx * dx + dy * dy);
+        }
+    assert(images.size() == 1 && reverse.size() == 1);
+    const auto r = images.front();
+    assert(std::abs(r.x) > 1 && reverse.front() == -r && r.z == 0);
+    assert(std::abs((Vector3<double>(r.x, r.y + 0.49, r.z) * lattice).norm2() - best) < 1.e-12);
+    // Different residue representatives give the same image set.
+    assert(images == find_nearest_bvk_cells(a, b, {3, -2, 1}, period, lattice));
+    const auto ties = find_nearest_bvk_cells(a, a, {1, 1, 1}, {2, 2, 2}, Matrix3::IDENTITY);
+    assert(ties.size() == 8);
+    for (const auto &x : ties)
+        assert(std::find(ties.begin(), ties.end(), -x) != ties.end());
+}
+
 int main(int argc, char *argv[])
 {
+    test_images_in_skew_cell();
     test_is_gamma_point();
     test_get_R_index();
     test_periodic_boundary_data();
