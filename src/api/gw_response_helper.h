@@ -2,7 +2,6 @@
 
 #include "dataset.h"
 #include "../core/chi0.h"
-#include "../utils/gw_options.h"
 
 namespace librpa_int::api
 {
@@ -12,6 +11,5 @@ namespace librpa_int::api
 //! and therefore never export it.
 void build_gw_sigma_for_task(Dataset& dataset, const LibrpaOptions& options,
                              const ResponseObserver& on_response = {},
-                             bool export_bare_chi0 = false,
-                             GWInputLayout layout = GWInputLayout::Native);
+                             bool export_bare_chi0 = false);
 }  // namespace librpa_int::api

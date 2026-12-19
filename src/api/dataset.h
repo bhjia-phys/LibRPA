@@ -36,6 +36,7 @@ private:
     bool coul_blacs2ap_redistributed_;
     bool eigvecs_kpara_redistributed_;
     bool eigvecs_kpara_2d_redistributed_;
+    bool eigvecs_kpara_temporary_ = false;
     bool band_eigvecs_kpara_2d_redistributed_;
 public:
     /* Member variables */
@@ -175,8 +176,9 @@ public:
     void redistribute_eigvecs_kpara_2d();
     void redistribute_band_eigvecs_kpara_2d();
     void initialize_band_kblacs_wfc_layout();
-    void mark_eigvecs_kpara_2d_ready()
+    void mark_eigvecs_kpara_2d_ready(bool temporary = false)
     {
+        eigvecs_kpara_temporary_ = temporary;
         eigvecs_kpara_redistributed_ = true;
         eigvecs_kpara_2d_redistributed_ = true;
     }
@@ -186,8 +188,14 @@ public:
     }
     bool eigvecs_kpara_2d_ready() const { return eigvecs_kpara_2d_redistributed_; }
     bool eigvecs_kpara_ready() const { return eigvecs_kpara_redistributed_; }
+    const char* scf_wavefunction_layout() const
+    {
+        if (eigvecs_kpara_temporary_) return "temporary-kBLACS";
+        return eigvecs_kpara_ready() ? "distributed" : "replicated";
+    }
     void reset_scf_eigvecs_kpara_state()
     {
+        eigvecs_kpara_temporary_ = false;
         eigvecs_kpara_redistributed_ = false;
         eigvecs_kpara_2d_redistributed_ = false;
     }

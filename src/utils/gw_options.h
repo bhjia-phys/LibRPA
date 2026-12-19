@@ -6,16 +6,11 @@
 
 namespace librpa_int
 {
-// Input ownership outlives the GW build. A fixed reference can only lend
-// temporary k-BLACS blocks, and Hartree requires complete directed RI pairs.
-enum class GWInputLayout { Native, KeepReplicated };
-
-inline LibrpaParallelRouting gw_input_routing(const LibrpaOptions& opts, GWInputLayout layout,
-                                             bool hartree)
+// A fixed reference can only lend k-BLACS blocks. Hartree needs directed RI pairs.
+inline LibrpaParallelRouting fixed_basis_routing(const LibrpaOptions& opts, bool hartree)
 {
-    const bool temporary = layout == GWInputLayout::KeepReplicated &&
-                           opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON;
-    if (opts.parallel_routing == LIBRPA_ROUTING_AUTO && (temporary || hartree))
+    if (opts.parallel_routing == LIBRPA_ROUTING_AUTO &&
+        (hartree || opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON))
         return LIBRPA_ROUTING_LIBRI;
     return opts.parallel_routing;
 }
