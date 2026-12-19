@@ -115,7 +115,8 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
 void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basis,
                                     const PeriodicBoundaryData &pbc,
                                     const SymmetryContext &symmetry,
-                                    const std::vector<std::vector<std::vector<double>>> &weights)
+                                    const std::vector<std::vector<std::vector<double>>> &weights,
+                                    const MpiCommHandler *owners)
 {
     const int bands = mf.get_n_bands(), naos = mf.get_n_aos();
     const int components = mf.get_n_spinor();
@@ -128,7 +129,7 @@ void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basi
         full_pbc.klist = pbc.klist_full;
         full_pbc.kfrac_list = pbc.kfrac_list_full;
         full_pbc.weight_k.assign(pbc.get_n_cells_bvk(), 1.0 / pbc.get_n_cells_bvk());
-        validate_symmetry_band_weights(expanded.meanfield, basis, full_pbc, symmetry);
+        validate_symmetry_band_weights(expanded.meanfield, basis, full_pbc, symmetry, {}, owners);
         return;
     }
     const int dimension = naos * components;
@@ -184,7 +185,10 @@ void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basi
         }
         return result;
     };
-    for (int target = 0; target < mf.get_n_kpoints(); ++target)
+    const int stride = owners ? owners->nprocs : 1;
+    if (stride <= 0 || (owners && (owners->myid < 0 || owners->myid >= stride)))
+        throw LIBRPA_RUNTIME_ERROR("Invalid magnetic covariance owner communicator");
+    for (int target = owners ? owners->myid : 0; target < mf.get_n_kpoints(); target += stride)
     {
         std::vector<ComplexMatrix> inverse;
         for (int spin = 0; spin < mf.get_n_spins(); ++spin)

@@ -25,6 +25,7 @@ inline bool requested(MPI_Comm comm, bool eligible)
 // partner on any rank invalidates the reuse for this pair of channels.
 struct Residual
 {
+    static constexpr double absolute_limit = 1e-10;
     double error = 0;
     double scale = 0;
 
@@ -38,7 +39,7 @@ struct Residual
 
     bool fits() const
     {
-        return std::isfinite(scale) && error <= 1e-10 && error <= 1e-8 * scale;
+        return std::isfinite(scale) && error <= absolute_limit && error <= 1e-8 * scale;
     }
 };
 
@@ -60,7 +61,10 @@ Residual compare(const Blocks &upper, const Blocks &lower, double sign)
                 !std::equal(a.shape.begin(), a.shape.end(), b.shape.begin()) ||
                 !a.data || !b.data || a.data->size() != b.data->size()) return {1, 0};
             for (std::size_t k = 0; k < a.data->size(); ++k)
+            {
                 r.add((*b.data)[k], sign * std::conj((*a.data)[k]));
+                if (r.error > Residual::absolute_limit) return r;
+            }
         }
     }
     return r;
@@ -83,8 +87,18 @@ bool real_interaction(MPI_Comm comm, const Blocks &w)
         for (const auto &item : row.second)
         {
             const auto &tile = item.second;
-            if (!tile.data) r.error = 1;
-            else for (const auto &v : *tile.data) r.add(v, v.real());
+            // An absolute failure is final. Relative failures must wait for
+            // the global scale, including tiles on other ranks. In both cases
+            // every rank takes part in exactly one agreement collective.
+            if (!tile.data) return agree(comm, {1, 0});
+            for (const auto &v : *tile.data)
+            {
+                if (!std::isfinite(v.real()) || !std::isfinite(v.imag()) ||
+                    std::abs(v.imag()) > Residual::absolute_limit)
+                    return agree(comm, {1, 0});
+                r.error = std::max(r.error, std::abs(v.imag()));
+                r.scale = std::max(r.scale, std::abs(v));
+            }
         }
     return agree(comm, r);
 }

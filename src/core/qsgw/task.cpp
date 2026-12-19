@@ -75,24 +75,54 @@ void broadcast_localized(LocalizedMatrix& matrices, const MpiCommHandler& comm, 
 {
     int count = matrices.size();
     comm.bcast(&count, 1, 0);
-    auto source = matrices.begin();
-    for (int i = 0; i < count; ++i)
+    if (comm.nprocs == 1) return;
+    std::vector<int> keys;
+    collective_all_stage(comm, "QSGW localized operator support", [&]
     {
-        int r[3]{};
-        Matz block(dimension, dimension, MAJOR::ROW);
-        if (comm.is_root())
+        keys.resize(3ull * count);
+        if (!comm.is_root()) return;
+        std::size_t offset = 0;
+        for (const auto& [r, block] : matrices)
         {
-            r[0] = source->first.x;
-            r[1] = source->first.y;
-            r[2] = source->first.z;
-            for (int row = 0; row < dimension; ++row)
-                for (int col = 0; col < dimension; ++col)
-                    block(row, col) = source->second(row, col);
-            ++source;
+            if (block.nr() != dimension || block.nc() != dimension)
+                throw LIBRPA_INVALID_ARGUMENT("QSGW localized operator dimension mismatch");
+            keys[offset++] = r.x;
+            keys[offset++] = r.y;
+            keys[offset++] = r.z;
         }
-        comm.bcast(r, 3, 0);
-        comm.bcast(block.ptr(), block.size(), 0);
-        if (!comm.is_root()) matrices[{r[0], r[1], r[2]}] = std::move(block);
+    });
+    if (!count)
+    {
+        matrices.clear();
+        return;
+    }
+    comm.bcast_large(keys.data(), keys.size(), 0);
+    Matz scratch;
+    collective_all_stage(comm, "QSGW localized operator storage", [&]
+    {
+        if (comm.is_root())
+            scratch = Matz(dimension, dimension, MAJOR::ROW);
+        else
+        {
+            matrices.clear();
+            for (std::size_t i = 0; i < keys.size(); i += 3)
+                matrices[{keys[i], keys[i + 1], keys[i + 2]}] =
+                    Matz(dimension, dimension, MAJOR::ROW);
+        }
+    });
+    // On every rank the ordered map now has the same support. Transfer
+    // row-major blocks directly, leaving the original root storage intact.
+    for (auto& item : matrices)
+    {
+        auto& block = item.second;
+        if (block.is_row_major())
+            comm.bcast_large(block.ptr(), block.size(), 0);
+        else
+        {
+            for (int i = 0; i < dimension; ++i)
+                for (int j = 0; j < dimension; ++j) scratch(i, j) = block(i, j);
+            comm.bcast_large(scratch.ptr(), scratch.size(), 0);
+        }
     }
 }
 class ScopedLegacyHeadOccupations
@@ -305,12 +335,31 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
                                             : options.n_params_anacon_resample;
 
     SpinKMatrixMap result;
+    const int nk = live.get_n_kpoints();
     for (int spin = 0; spin < live.get_n_spins(); ++spin)
     {
-        for (int kpoint = 0; kpoint < live.get_n_kpoints(); ++kpoint)
+        const auto& data = sigma.at(spin);
+        std::vector<Matz> blocks(nk);
+        std::vector<std::exception_ptr> errors(nk);
+        // Keep independent continuation fits local. Do not modify a shared map or unwind
+        // through the OpenMP region. The enclosing root stage propagates failures.
+#pragma omp parallel for schedule(static) if(nk > 1)
+        for (int kpoint = 0; kpoint < nk; ++kpoint)
         {
-            result[spin][kpoint] = build_qsgw_correlation_potential(
-                live, frequencies, sigma.at(spin).at(kpoint), spin, kpoint, settings);
+            try
+            {
+                blocks[kpoint] = build_qsgw_correlation_potential(
+                    live, frequencies, data.at(kpoint), spin, kpoint, settings);
+            }
+            catch (...)
+            {
+                errors[kpoint] = std::current_exception();
+            }
+        }
+        for (int kpoint = 0; kpoint < nk; ++kpoint)
+        {
+            if (errors[kpoint]) std::rethrow_exception(errors[kpoint]);
+            result[spin].emplace(kpoint, std::move(blocks[kpoint]));
         }
     }
     return result;
@@ -449,7 +498,7 @@ void Task::set_input(TaskInput input)
                 throw LIBRPA_INVALID_ARGUMENT(
                     "QSGW HR export/current-HR velocity requires native H/S/r operators on root");
         });
-    // current-HR derivatives are evaluated collectively on every rank.
+    // Each k owner needs all native blocks to evaluate current-HR derivatives.
     if (current_hr)
     {
         auto& comm = dataset_->comm_h;
@@ -935,6 +984,7 @@ void Task::run()
     const auto report_hartree = [&](int state, const char* phase)
     {
         if (!controls_.qsgw_update_hartree) return;
+        profiler.start("qsgw_hartree_output");
         collective_root_stage(
             dataset->comm_h, "QSGW Delta Hartree output",
             [&]
@@ -965,17 +1015,23 @@ void Task::run()
                                 }
                             af = std::sqrt(af);
                             kf = std::sqrt(kf);
-                            const auto row = [&, output_spin = spin + 1, output_k = k + 1](
-                                                 const char* kind, int i, int j, cplxdb z)
+                            // The last twelve fields are invariant over this entire k block.
+                            std::ostringstream stats;
+                            stats << std::scientific << std::setprecision(17)
+                                  << ',' << am << ',' << af << ',' << km << ',' << kf << ',' << kd
+                                  << ',' << am * HA2EV << ',' << af * HA2EV << ',' << km * HA2EV
+                                  << ',' << kf * HA2EV << ',' << kd * HA2EV << ',' << electrons
+                                  << ',' << density_delta_frobenius << '\n';
+                            const auto suffix = stats.str();
+                            std::ostringstream key;
+                            key << state << ',' << phase << ',' << channel << ',' << spin + 1
+                                << ',' << k + 1 << ',';
+                            const auto prefix = key.str();
+                            const auto row = [&](const char* kind, int i, int j, cplxdb z)
                             {
-                                out << state << ',' << phase << ',' << channel << ',' << output_spin
-                                    << ',' << output_k << ',' << kind << ',' << i << ',' << j << ','
+                                out << prefix << kind << ',' << i << ',' << j << ','
                                     << z.real() << ',' << z.imag() << ',' << z.real() * HA2EV << ','
-                                    << z.imag() * HA2EV << ',' << am << ',' << af << ',' << km
-                                    << ',' << kf << ',' << kd << ',' << am * HA2EV << ','
-                                    << af * HA2EV << ',' << km * HA2EV << ',' << kf * HA2EV << ','
-                                    << kd * HA2EV << ',' << electrons << ','
-                                    << density_delta_frobenius << '\n';
+                                    << z.imag() * HA2EV << suffix;
                             };
                             row("summary", 0, 0, 0.0);
                             if (offset == 0)
@@ -990,12 +1046,16 @@ void Task::run()
                             else
                                 for (int i = 0; i != matrix.nr(); ++i)
                                     row("ks_diagonal", i + 1, i + 1, matrix(i, i));
+                            // Append complete k blocks in their original order. Keep the callback
+                            // payload bounded independently of the number of k points.
+                            output_text(OutputKind::Hartree, out.str(), state, 0, true);
+                            out.str("");
+                            out.clear();
                         }
                 };
                 write_channel("grid", 0, delta_hartree);
                 if (compute_band)
                     write_channel("band", reference.get_n_kpoints(), delta_hartree_band);
-                output_text(OutputKind::Hartree, out.str(), state, 0, true);
                 if (controls_.qsgw_write_iteration_matrices)
                 {
                     const std::string component = std::string("delta_vh_") + phase;
@@ -1006,6 +1066,7 @@ void Task::run()
                                                      component, delta_hartree_band);
                 }
             });
+        profiler.stop("qsgw_hartree_output");
     };
     collective_root_stage(
         dataset->comm_h, "QSGW trace setup",
@@ -1094,14 +1155,19 @@ void Task::run()
 
     bool converged = false;
     int completed_iterations = starting_iteration;
+    // The export and next optical update use the same entering H in Hartree.
+    // Consume it once, before any live update. Never recycle a previous state.
+    std::optional<HamiltonianReconstructionResult> exported_hr;
+    int exported_state = -1;
     const auto export_hamiltonian = [&](const int iteration, const SpinKMatrixMap& hamiltonian)
     {
         if (!controls_.qsgw_export_hamiltonian_for_pyatb) return;
+        profiler.start("qsgw_hr_export");
         collective_root_stage(
             dataset->comm_h, "QSGW complete Hamiltonian HR export",
             [&]
             {
-                const auto exported = reconstruct_qsgw_hamiltonian(
+                auto exported = reconstruct_qsgw_hamiltonian(
                     reference, hamiltonian, *ao_operators, dataset->pbc.kfrac_list,
                     dataset->pbc.period, dataset->pbc.latvec);
                 for (int spin = 0; spin < reference.get_n_spins(); ++spin)
@@ -1112,7 +1178,14 @@ void Task::run()
                 lib_printf("QSGW HR iteration %d: full complex Ry, metric %.8e FT_Ha %.8e\n",
                            iteration, exported.reference_metric_residual,
                            exported.fourier_roundtrip_residual_ha);
+                if (update_head && controls_.qsgw_headwing_velocity == "current_hr" &&
+                    (iteration < controls_.qsgw_max_iter || extension_))
+                {
+                    exported_hr.emplace(std::move(exported));
+                    exported_state = iteration;
+                }
             });
+        profiler.stop("qsgw_hr_export");
     };
     // Validate export inputs before the first GW build and retain the actual
     // entering state. Fresh iteration 0 is PBE; a restart keeps its saved index.
@@ -1154,49 +1227,72 @@ void Task::run()
     {
         if (enabled(opts.use_symmetry_exx) || enabled(opts.use_symmetry_gw) ||
             enabled(opts.use_symmetry_rpa))
+        {
+            profiler.start("qsgw_live_symmetry");
             collective_all_stage(dataset->comm_h, "QSGW live magnetic covariance",
                                  [&]
                                  {
                                      dataset->initialize_symmetry(true);
                                      validate_live_symmetry_state(
                                          dataset->mf, dataset->basis_wfc, dataset->pbc,
-                                         dataset->symmetry_context, expanded_reference_.has_value());
+                                         dataset->symmetry_context, expanded_reference_.has_value(),
+                                         &dataset->comm_h);
                                  });
+            profiler.stop("qsgw_live_symmetry");
+        }
         if (update_head)
         {
             std::optional<LiveVelocityResult> live_velocity;
-            collective_all_stage(
-                dataset->comm_h, "QSGW live head/wing velocity",
-                [&]
+            if (controls_.qsgw_headwing_velocity == "current_hr")
+            {
+                const auto& comm = dataset->comm_h;
+                profiler.start("qsgw_current_hr_velocity");
+                // The initial cut H is a residual reference. Screen with the
+                // actual entering PBE eigenpairs on a fresh first update.
+                const auto& entering = starting_iteration == 0 && iteration == 1
+                                           ? reference_hamiltonian
+                                           : current_hamiltonian;
+                HamiltonianReconstructionResult hr;
+                collective_all_stage(comm, "QSGW optical Hamiltonian", [&]
                 {
-                    if (controls_.qsgw_headwing_velocity == "current_hr")
-                    {
-                        auto velocity = compute_live_headwing_velocity(
-                            reference, dataset->mf,
-                            // The initial cut H is a residual reference; update 1
-                            // still screens with the actual entering PBE eigenpairs.
-                            starting_iteration == 0 && iteration == 1 ? reference_hamiltonian
-                                                                      : current_hamiltonian,
-                            *ao_operators, dataset->pbc.kfrac_list, dataset->pbc.period,
-                            dataset->pbc.latvec);
-                        dataset->velocity_matrix = std::move(velocity.velocity);
-                        if (dataset->comm_h.is_root())
-                            lib_printf(
-                                "QSGW update %d current-HR velocity: metric %.8e live_metric %.8e "
-                                "frame_Ha %.8e FT_Ha %.8e\n",
-                                iteration, velocity.reference_metric_residual,
-                                velocity.live_metric_residual,
-                                velocity.hamiltonian_frame_residual_ha,
-                                velocity.fourier_roundtrip_residual_ha);
-                        live_velocity = std::move(velocity);
-                    }
+                    if (!comm.is_root())
+                        hr.hamiltonian.resize(reference.get_n_spins());
+                    else if (exported_hr && exported_state == iteration - 1)
+                        hr = std::move(*exported_hr);
                     else
-                    {
-                        dataset->velocity_matrix = reference_velocity;
-                        if (controls_.qsgw_headwing_velocity == "rotate_reference")
-                            align_velocity_to_reference_wfc(reference, dataset->mf,
-                                                            dataset->velocity_matrix);
-                    }
+                        hr = reconstruct_qsgw_hamiltonian(reference, entering, *ao_operators,
+                                                         dataset->pbc.kfrac_list, dataset->pbc.period,
+                                                         dataset->pbc.latvec);
+                    exported_hr.reset();
+                });
+                for (auto& blocks : hr.hamiltonian)
+                    broadcast_localized(blocks, comm, reference.get_n_bands());
+                collective_all_stage(comm, "QSGW live head/wing velocity", [&]
+                {
+                    live_velocity.emplace(compute_live_headwing_velocity(
+                        reference, dataset->mf, entering, *ao_operators, dataset->pbc.kfrac_list,
+                        dataset->pbc.period, dataset->pbc.latvec, &hr, &comm));
+                });
+                auto& velocity = *live_velocity;
+                share_live_velocity(velocity, comm);
+                profiler.stop("qsgw_current_hr_velocity");
+                dataset->velocity_matrix = std::move(velocity.velocity);
+                if (comm.is_root())
+                    lib_printf("QSGW update %d current-HR velocity: metric %.8e live_metric %.8e "
+                               "frame_Ha %.8e FT_Ha %.8e\n",
+                               iteration, velocity.reference_metric_residual,
+                               velocity.live_metric_residual, velocity.hamiltonian_frame_residual_ha,
+                               velocity.fourier_roundtrip_residual_ha);
+                if (!comm.is_root() || !controls_.qsgw_write_iteration_matrices)
+                    velocity.hamiltonian.clear();
+            }
+            else
+                collective_all_stage(dataset->comm_h, "QSGW reference velocity", [&]
+                {
+                    dataset->velocity_matrix = reference_velocity;
+                    if (controls_.qsgw_headwing_velocity == "rotate_reference")
+                        align_velocity_to_reference_wfc(reference, dataset->mf,
+                                                        dataset->velocity_matrix);
                 });
             dataset->p_headwing.reset();
             if (!rebuild_full_optical)
@@ -1206,9 +1302,12 @@ void Task::run()
                 return;
             }
             dataset->initialize_tfgrids(opts);
-            // Optical preparation runs before the temporary k-BLACS decomposition.
+            // The ordinary 3D current-HR wing can use the GW k layout after
+            // covariance and velocity checks on the complete entering state.
             auto optical_opts = opts;
-            optical_opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+            if (!update_wing || extension_ || enabled(opts.use_2d_dielectric) ||
+                controls_.qsgw_headwing_velocity != "current_hr")
+                optical_opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
             // Legacy option-4 head reused the first k-point occupation row.
             // Preserve it only for the unchanged reference-entries map.
             if (controls_.qsgw_headwing_velocity == "reference")
@@ -1451,7 +1550,8 @@ void Task::run()
                 [&]
                 {
                     diagonalization =
-                        diagonalize_in_reference_basis(dataset->mf, reference, mixed_hamiltonian);
+                        diagonalize_in_reference_basis(dataset->mf, reference, mixed_hamiltonian,
+                                                       &dataset->comm_h);
                     occupations = update_qsgw_occupations(dataset->mf, reference,
                                                           dataset->pbc.weight_k, electron_count);
                 });
@@ -1532,7 +1632,8 @@ void Task::run()
         if (compute_band)
         {
             band_diagonalization = diagonalize_in_reference_basis(dataset->mf_band, *band_reference,
-                                                                  mixed_band_hamiltonian);
+                                                                  mixed_band_hamiltonian,
+                                                                  &dataset->comm_h);
             dataset->mf_band.get_efermi() = occupations.chemical_potential;
             dataset->is_band_calc_done = true;
         }

@@ -44,10 +44,13 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
 // Includes all active operations, including little-group stabilizers.
 // Retained rectangular frames must span a symmetry-invariant subspace. With no
 // endpoint weights, an IBZ state is temporarily expanded only for validation.
+// With replicated inputs, owners may partition the target points. Callers must
+// then propagate failures collectively before using any symmetry result.
 void validate_symmetry_band_weights(
     const MeanField &mf, const AtomicBasis &basis, const PeriodicBoundaryData &pbc,
     const SymmetryContext &symmetry,
-    const std::vector<std::vector<std::vector<double>>> &weights = {});
+    const std::vector<std::vector<std::vector<double>>> &weights = {},
+    const MpiCommHandler *owners = nullptr);
 
 //! Shared block-size cap for permanent k-BLACS WFC layouts and their GEMM workspaces.
 constexpr int wfc_gemm_block_size_opt = 128;

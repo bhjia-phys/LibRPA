@@ -313,7 +313,19 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
             ds->desc_wfc_kb_full = context.create_array_desc(aos, bands, aos, bands);
         },
         [ds](const LibrpaOptions& opts) { initialize_ds_tfgrids(*ds, opts); },
-        [ds](const LibrpaOptions& opts, bool wing) { initialize_ds_headwing(*ds, opts, wing); },
+        [ds](const LibrpaOptions& opts, bool wing)
+        {
+            std::optional<ScopedQsgwKBlocks> local;
+            if (wing && opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON &&
+                uses_libri_layout(opts.parallel_routing))
+            {
+                local.emplace(*ds);
+                global::ofs_myid << "QSGW wing: temporary-kBLACS" << std::endl;
+            }
+            auto optical = opts;
+            if (!local) optical.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+            initialize_ds_headwing(*ds, optical, wing);
+        },
         [ds](bool rotations)
         {
             reject_spinor_symmetry_speedup(*ds, "QSGW state");

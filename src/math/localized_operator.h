@@ -32,6 +32,19 @@ namespace localized_operator
 Matz zero_matrix(int n);
 double maximum_entry(const Matz& matrix);
 cplxdb phase(const Vector3_Order<double>& k, const Vector3_Order<int>& r);
+// A checked view for repeated transforms of immutable R blocks. The caller
+// owns the blocks for the lifetime of the view.
+class FourierSum
+{
+    const LocalizedMatrix& blocks_;
+    int n_;
+
+public:
+    FourierSum(const LocalizedMatrix& blocks, int n);
+    Matz evaluate(const Vector3_Order<double>& k, const Matrix3& lattice,
+                  std::array<Matz, 3>* gradient = nullptr, int derivative = -1) const;
+};
+
 Matz fourier(const LocalizedMatrix& blocks, const Vector3_Order<double>& k, int n,
              const Matrix3& lattice, int derivative = -1);
 // Own the matrix before completing it when the input must remain unchanged:

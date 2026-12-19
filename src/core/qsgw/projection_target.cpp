@@ -80,7 +80,8 @@ void validate_projection_target(const MeanField& reference,
 
 void validate_live_symmetry_state(const MeanField& meanfield, const AtomicBasis& basis,
                                   const PeriodicBoundaryData& pbc,
-                                  const SymmetryContext& symmetry, const bool expanded_from_ibz)
+                                  const SymmetryContext& symmetry, const bool expanded_from_ibz,
+                                  const MpiCommHandler* owners)
 {
     validate_projection_target(meanfield, pbc.kfrac_list, meanfield.get_n_spins(),
                                meanfield.get_n_spinor(), meanfield.get_n_aos(), "live symmetry");
@@ -114,7 +115,7 @@ void validate_live_symmetry_state(const MeanField& meanfield, const AtomicBasis&
         symmetry.available && basis.has_l_shells() && kpoints == pbc.get_n_cells_bvk() &&
         pbc.kfrac_list_full.size() == static_cast<std::size_t>(kpoints);
     if (!legacy_scalar_full_grid)
-        validate_symmetry_band_weights(meanfield, basis, pbc, symmetry);
+        validate_symmetry_band_weights(meanfield, basis, pbc, symmetry, {}, owners);
 }
 
 } // namespace qsgw

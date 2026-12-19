@@ -75,10 +75,13 @@ VelocityBasisAlignmentResult align_distributed_velocity_to_reference_wfc(
     const MpiCommHandler& communicator,
     double relative_tolerance = 1.0e-8);
 
+// With a communicator, each k has one eigensolver owner. All ranks receive
+// the same unitary, eigenvalues and rotated spinors, including degenerate blocks.
 FixedBasisDiagonalizationResult diagonalize_in_reference_basis(
     MeanField& live,
     const MeanField& reference,
-    const SpinKMatrixMap& hamiltonian);
+    const SpinKMatrixMap& hamiltonian,
+    const MpiCommHandler* comm = nullptr);
 
 // Recover C_live = C_reference U from saved eigenvectors, including the
 // checkpoint's phases/degenerate-block gauge, without diagonalizing again.

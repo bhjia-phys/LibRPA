@@ -56,11 +56,15 @@ struct LiveVelocityResult
     std::vector<LocalizedMatrix> hamiltonian;
 };
 
-LiveVelocityResult compute_live_headwing_velocity(const MeanField& reference, const MeanField& live,
-                                                  const SpinKMatrixMap& current_hamiltonian,
-                                                  const HeadwingAoOperators& operators,
-                                                  const std::vector<Vector3_Order<double>>& kpoints,
-                                                  const Vector3_Order<int>& period,
-                                                  const Matrix3& lattice_bohr);
+// An optional prepared reconstruction is consumed. With owners, project only
+// the local points, then call share_live_velocity after collective error checks.
+void share_live_velocity(LiveVelocityResult& result, const MpiCommHandler& comm);
+
+LiveVelocityResult compute_live_headwing_velocity(
+    const MeanField& reference, const MeanField& live,
+    const SpinKMatrixMap& current_hamiltonian, const HeadwingAoOperators& operators,
+    const std::vector<Vector3_Order<double>>& kpoints, const Vector3_Order<int>& period,
+    const Matrix3& lattice_bohr, HamiltonianReconstructionResult* prepared = nullptr,
+    const MpiCommHandler* owners = nullptr);
 
 }  // namespace librpa_int::qsgw

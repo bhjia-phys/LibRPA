@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -11,6 +12,7 @@
 
 #include "../core/qsgw/fixed_basis.h"
 #include "../core/qsgw/vxc_projection.h"
+#include "../math/localized_operator.h"
 
 using librpa_int::ComplexMatrix;
 using librpa_int::cplxdb;
@@ -28,6 +30,34 @@ namespace
 void assert_close(const cplxdb actual, const cplxdb expected, const double tolerance = 1.0e-12)
 {
     assert(std::abs(actual - expected) < tolerance);
+}
+
+void test_localized_fourier_gradient()
+{
+    using namespace librpa_int;
+    LocalizedMatrix blocks;
+    blocks[{0, 0, 0}] = localized_operator::zero_matrix(2);
+    blocks[{0, 0, 0}](1, 0) = 7.0;
+    auto& shifted = blocks[{1, -1, 0}];
+    shifted = Matz(2, 2, MAJOR::COL);
+    std::fill(shifted.ptr(), shifted.ptr() + shifted.size(), cplxdb{});
+    shifted(1, 0) = {2., 3.};
+    const Matrix3 lattice(2., 1., 3., 0., 2., -1., 0., 0., 1.);
+    const std::array<double, 3> displacement{2., -1., 4.};
+    const localized_operator::FourierSum sum(blocks, 2);
+    for (const double k : {-0.25, 0.25})
+    {
+        std::array<Matz, 3> gradient;
+        const auto value = sum.evaluate({k, 0., 0.}, lattice, &gradient);
+        const auto term = cplxdb(0., 4. * k) * shifted(1, 0);
+        assert_close(value(1, 0), 7. + term);
+        assert_close(value(0, 1), 0.);
+        for (int a = 0; a < 3; ++a)
+        {
+            assert_close(gradient[a](1, 0), cplxdb(0., displacement[a]) * term);
+            assert_close(gradient[a](0, 1), 0.);
+        }
+    }
 }
 
 void assert_meanfield_equal(const MeanField& actual, const MeanField& expected)
@@ -480,6 +510,7 @@ void test_rectangular_reference_frame_preserves_saved_rotation()
 
 int main()
 {
+    test_localized_fourier_gradient();
     test_scoped_reference_eigenvectors_restores_live_state();
     test_fixed_reference_updates_live_wfc_from_mf0_each_iteration();
     test_complex_nao_projection_in_fixed_basis();

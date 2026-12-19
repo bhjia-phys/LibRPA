@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -176,9 +177,10 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
                 "QSGW Hamiltonian reconstruction mesh contains duplicate points");
     }
 
+    const localized_operator::FourierSum metric_sum(operators.overlap, n);
     std::vector<Matz> overlap;
     for (const auto& k : kpoints)
-        overlap.push_back(complete_hermitian_upper(fourier(operators.overlap, k, n, lattice)));
+        overlap.push_back(complete_hermitian_upper(metric_sum.evaluate(k, lattice)));
     HamiltonianReconstructionResult result;
     result.hamiltonian.resize(reference.get_n_spins());
     for (int spin = 0; spin < reference.get_n_spins(); ++spin)
@@ -186,9 +188,11 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
         std::vector<Matz> h;
         std::vector<Matz> correction;
         auto& hr = result.hamiltonian[spin];
+        std::optional<localized_operator::FourierSum> native_sum;
         if (preserve_native)
         {
             const auto& native = operators.native_dft_hamiltonian[spin];
+            native_sum.emplace(native, n);
             if (native.empty())
                 throw std::invalid_argument("QSGW native DFT Hamiltonian has an empty spin model");
             result.native_dft_hermiticity_residual_ha = std::max(
@@ -232,7 +236,7 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
             if (preserve_native)
             {
                 const Matz native =
-                    fourier(operators.native_dft_hamiltonian[spin], kpoints[ik], n, lattice);
+                    native_sum->evaluate(kpoints[ik], lattice);
                 Matz frame_error = transpose(u, true) * native * u;
                 for (int band = 0; band < n; ++band)
                     frame_error(band, band) -= reference.get_eigenvals().at(spin)(ik, band);
@@ -276,9 +280,10 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
                                     found->second += image;
                             }
                 }
+        const localized_operator::FourierSum roundtrip(hr, n);
         for (int ik = 0; ik < nk; ++ik)
         {
-            const Matz reconstructed = fourier(hr, kpoints[ik], n, lattice);
+            const Matz reconstructed = roundtrip.evaluate(kpoints[ik], lattice);
             result.fourier_roundtrip_residual_ha = std::max(result.fourier_roundtrip_residual_ha,
                                                             maximum_entry(reconstructed - h[ik]));
         }
@@ -295,12 +300,28 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
     return result;
 }
 
-LiveVelocityResult compute_live_headwing_velocity(const MeanField& reference, const MeanField& live,
-                                                  const SpinKMatrixMap& current_hamiltonian,
-                                                  const HeadwingAoOperators& operators,
-                                                  const std::vector<Vector3_Order<double>>& kpoints,
-                                                  const Vector3_Order<int>& period,
-                                                  const Matrix3& lattice)
+void share_live_velocity(LiveVelocityResult& result, const MpiCommHandler& comm)
+{
+    // A single owner supplies all components in the same live eigenframe.
+    if (comm.nprocs == 1) return;
+    for (auto& spin : result.velocity)
+        for (std::size_t k = 0; k < spin.size(); ++k)
+            for (auto& matrix : spin[k])
+                comm.bcast_large(matrix.c, matrix.size, static_cast<int>(k % comm.nprocs));
+    for (double* value : {&result.reference_metric_residual, &result.live_metric_residual,
+                          &result.hamiltonian_frame_residual_ha, &result.fourier_roundtrip_residual_ha,
+                          &result.native_dft_reference_residual_ha,
+                          &result.native_dft_hermiticity_residual_ha,
+                          &result.velocity_upper_diagonal_imaginary_ha_bohr})
+        comm.allreduce(MPI_IN_PLACE, value, 1, MPI_MAX);
+}
+
+LiveVelocityResult compute_live_headwing_velocity(
+    const MeanField& reference, const MeanField& live,
+    const SpinKMatrixMap& current_hamiltonian, const HeadwingAoOperators& operators,
+    const std::vector<Vector3_Order<double>>& kpoints, const Vector3_Order<int>& period,
+    const Matrix3& lattice, HamiltonianReconstructionResult* prepared,
+    const MpiCommHandler* owners)
 {
     const int n = reference.get_n_bands();
     const int nk = reference.get_n_kpoints();
@@ -310,8 +331,9 @@ LiveVelocityResult compute_live_headwing_velocity(const MeanField& reference, co
         live.get_n_spinor() != reference.get_n_spinor())
         throw std::invalid_argument(
             "QSGW current-HR velocity has inconsistent AO/mean-field dimensions");
-    auto reconstruction = reconstruct_qsgw_hamiltonian(reference, current_hamiltonian, operators,
-                                                       kpoints, period, lattice);
+    auto reconstruction = prepared ? std::move(*prepared)
+                                   : reconstruct_qsgw_hamiltonian(reference, current_hamiltonian,
+                                                                   operators, kpoints, period, lattice);
     LiveVelocityResult result;
     result.hamiltonian = std::move(reconstruction.hamiltonian);
     result.reference_metric_residual = reconstruction.reference_metric_residual;
@@ -325,6 +347,11 @@ LiveVelocityResult compute_live_headwing_velocity(const MeanField& reference, co
         result.velocity[spin].resize(nk);
         for (int ik = 0; ik < nk; ++ik)
         {
+            if (owners && ik % owners->nprocs != owners->myid)
+            {
+                for (int a = 0; a < 3; ++a) result.velocity[spin][ik].emplace_back(n, n);
+                continue;
+            }
             const Matz u = ket_coefficients(live, spin, ik);
             std::vector<double> eigenvalues(n);
             for (int i = 0; i < n; ++i) eigenvalues[i] = live.get_eigenvals().at(spin)(ik, i);

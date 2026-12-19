@@ -41,13 +41,13 @@ FourierVelocityModel fourier_velocity_model(const LocalizedMatrix& hamiltonian,
         if (!std::isfinite(value))
             throw std::invalid_argument("Localized velocity requires finite k and lattice vectors");
     FourierVelocityModel result;
-    result.hamiltonian = fourier(hamiltonian, k, n, lattice);
-    result.overlap = complete_hermitian_upper(fourier(operators.overlap, k, n, lattice));
+    result.hamiltonian = localized_operator::FourierSum(hamiltonian, n).evaluate(
+        k, lattice, &result.hamiltonian_derivative);
+    result.overlap = complete_hermitian_upper(localized_operator::FourierSum(operators.overlap, n)
+                                                   .evaluate(k, lattice, &result.overlap_derivative));
     for (int a = 0; a < 3; ++a)
     {
-        result.hamiltonian_derivative[a] = fourier(hamiltonian, k, n, lattice, a);
-        result.overlap_derivative[a] =
-            complete_hermitian_upper(fourier(operators.overlap, k, n, lattice, a));
+        result.overlap_derivative[a] = complete_hermitian_upper(result.overlap_derivative[a]);
         Matz r = fourier(operators.position[a], k, n, lattice);
         const Matz raw_r = r.copy();
         for (int i = 0; i < n; ++i)

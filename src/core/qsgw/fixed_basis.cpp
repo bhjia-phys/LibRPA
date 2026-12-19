@@ -1,4 +1,5 @@
 #include "fixed_basis.h"
+#include "../../mpi/collective_stage.h"
 
 #include <algorithm>
 #include <cmath>
@@ -840,44 +841,73 @@ SpinKMatrixMap reference_basis_rotation(const MeanField& live, const MeanField& 
 FixedBasisDiagonalizationResult diagonalize_in_reference_basis(
     MeanField& live,
     const MeanField& reference,
-    const SpinKMatrixMap& hamiltonian)
+    const SpinKMatrixMap& hamiltonian,
+    const MpiCommHandler* comm)
 {
-    if (&live == &reference)
-    {
-        throw std::invalid_argument(
-            "QSGW live and reference mean fields must be distinct objects");
-    }
-    require_same_meanfield_shape(live, reference);
-    require_valid_wfc(reference, "reference");
-    require_valid_wfc(live, "live");
-    require_valid_hamiltonian(hamiltonian, reference);
-
-    MeanField next_live = live;
-
+    MeanField next_live;
     FixedBasisDiagonalizationResult result;
-    for (int spin = 0; spin < reference.get_n_spins(); ++spin)
+    const auto solve = [&]
     {
-        for (int kpoint = 0; kpoint < reference.get_n_kpoints(); ++kpoint)
+        if (&live == &reference)
         {
-            const Matz& matrix = hamiltonian.at(spin).at(kpoint);
-            std::vector<double> eigenvalues;
-            Matz unitary;
-            diagonalize_hermitian(matrix, eigenvalues, unitary);
-            result.unitary[spin][kpoint] = unitary;
-
-            for (int band = 0; band < reference.get_n_bands(); ++band)
-            {
-                next_live.get_eigenvals()[spin](kpoint, band) =
-                    eigenvalues.at(band);
-            }
-
-            const Matz reference_rows = collect_reference_wfc_rows(
-                reference, spin, kpoint, unitary.major());
-            const Matz rotated_rows =
-                transpose(unitary, false) * reference_rows;
-            store_wfc_rows(next_live, spin, kpoint, rotated_rows);
+            throw std::invalid_argument(
+                "QSGW live and reference mean fields must be distinct objects");
         }
+        require_same_meanfield_shape(live, reference);
+        require_valid_wfc(reference, "reference");
+        require_valid_wfc(live, "live");
+        require_valid_hamiltonian(hamiltonian, reference);
+
+        next_live = live;
+        for (int spin = 0; spin < reference.get_n_spins(); ++spin)
+        {
+            for (int kpoint = 0; kpoint < reference.get_n_kpoints(); ++kpoint)
+            {
+                const Matz& matrix = hamiltonian.at(spin).at(kpoint);
+                if (comm && kpoint % comm->nprocs != comm->myid)
+                {
+                    result.unitary[spin][kpoint] = Matz(matrix.nr(), matrix.nc(), matrix.major());
+                    continue;
+                }
+                std::vector<double> eigenvalues;
+                Matz unitary;
+                diagonalize_hermitian(matrix, eigenvalues, unitary);
+                result.unitary[spin][kpoint] = unitary;
+
+                for (int band = 0; band < reference.get_n_bands(); ++band)
+                {
+                    next_live.get_eigenvals()[spin](kpoint, band) =
+                        eigenvalues.at(band);
+                }
+
+                const Matz reference_rows = collect_reference_wfc_rows(
+                    reference, spin, kpoint, unitary.major());
+                const Matz rotated_rows =
+                    transpose(unitary, false) * reference_rows;
+                store_wfc_rows(next_live, spin, kpoint, rotated_rows);
+            }
+        }
+    };
+    if (comm && comm->nprocs > 1)
+    {
+        // An eigensolver error on any owner must interrupt all ranks before broadcasts.
+        collective_all_stage(*comm, "QSGW local eigensystems", solve);
+        for (int spin = 0; spin < reference.get_n_spins(); ++spin)
+            for (int k = 0; k < reference.get_n_kpoints(); ++k)
+            {
+                const int owner = k % comm->nprocs;
+                auto& u = result.unitary.at(spin).at(k);
+                comm->bcast_large(u.ptr(), u.size(), owner);
+                comm->bcast(&next_live.get_eigenvals()[spin](k, 0), reference.get_n_bands(), owner);
+                for (int c = 0; c < reference.get_n_spinor(); ++c)
+                {
+                    auto& block = next_live.get_eigenvectors().at(spin).at(c).at(k);
+                    comm->bcast_large(block.c, block.size, owner);
+                }
+            }
     }
+    else
+        solve();
 
     live = std::move(next_live);
     return result;

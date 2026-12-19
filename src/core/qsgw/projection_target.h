@@ -5,6 +5,7 @@
 
 #include "../../math/vector3_order.h"
 #include "../meanfield.h"
+#include "../../mpi/base_mpi.h"
 
 namespace librpa_int
 {
@@ -22,7 +23,8 @@ void validate_projection_target(const MeanField& reference,
 // additionally require the strict magnetic sewing covariance contract.
 void validate_live_symmetry_state(const MeanField& meanfield, const AtomicBasis& basis,
                                   const PeriodicBoundaryData& pbc,
-                                  const SymmetryContext& symmetry, bool expanded_from_ibz);
+                                  const SymmetryContext& symmetry, bool expanded_from_ibz,
+                                  const MpiCommHandler* owners = nullptr);
 
 } // namespace qsgw
 } // namespace librpa_int

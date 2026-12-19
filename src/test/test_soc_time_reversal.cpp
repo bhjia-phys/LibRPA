@@ -35,6 +35,23 @@ int main(int argc, char **argv)
     }
     assert(!agree(comm, compare(upper, down, 1), compare(upper, cross, -1)));
     assert(!real_interaction(comm, upper));
+    Map scaled;
+    if (rank == 0)
+    {
+        scaled[0][0] = RI::Tensor<Z>({1, 1});
+        scaled[0][0].ptr()[0] = {0, 1.e-11};
+    }
+    assert(!real_interaction(comm, scaled));
+    if (rank == size - 1)
+    {
+        scaled[0][1] = RI::Tensor<Z>({1, 1});
+        scaled[0][1].ptr()[0] = {1., 0};
+    }
+    assert(real_interaction(comm, scaled));
+    if (rank == 0) scaled[0][0].ptr()[0] = {1., 1.01e-10};
+    assert(!real_interaction(comm, scaled));
+    if (rank == 0) scaled[0][0].ptr()[0] = {std::numeric_limits<double>::infinity(), 0};
+    assert(!real_interaction(comm, scaled));
     sum_bubble_partners(down);
     assert(real_interaction(comm, down));
     if (!upper.empty())
