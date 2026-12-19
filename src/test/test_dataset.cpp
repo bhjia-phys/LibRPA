@@ -551,14 +551,16 @@ static void test_set_symmetry_spin_operations_api()
         const double bad_u[] = {nan, 0, 0, 0, 0, 0, 1, 0};
         const double bad_t[] = {0, nan, 0};
         const int bad_anti = -1;
-        for (int invalid = 0; invalid != 3; ++invalid)
+        const int only_anti = 1;
+        for (int invalid = 0; invalid != 4; ++invalid)
         {
             bool rejected = false;
             try
             {
                 librpa_set_symmetry_spin_operations(
                     h, 1, 1, rotmats_ei, invalid == 0 ? bad_t : nullptr,
-                    invalid == 1 ? &bad_anti : nullptr, invalid == 2 ? bad_u : nullptr,
+                    invalid == 1 ? &bad_anti : invalid == 3 ? &only_anti : nullptr,
+                    invalid == 2 ? bad_u : nullptr,
                     invalid == 2 ? 1 : 0, 0);
             }
             catch (const std::exception&) { rejected = true; }
@@ -598,7 +600,8 @@ static void test_set_symmetry_spin_operations_api()
     // A non-unitary spin_u is rejected.
     {
         LibrpaHandler* h = librpa_create_handler(MPI_COMM_WORLD);
-        const double bad_u[8] = {2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+        const double bad_u[16] = {2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                                  1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0};
         bool threw = false;
         try
         {

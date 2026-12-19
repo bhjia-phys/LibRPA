@@ -841,6 +841,10 @@ void validate_symmetry_spin_operations(
     const std::size_t spatial_operation_count)
 {
     constexpr double unitary_tol = 1e-10;
+    if (!spin_operations.empty() &&
+        std::none_of(spin_operations.begin(), spin_operations.end(),
+                     [](const auto& op) { return !op.antiunitary; }))
+        throw LIBRPA_INVALID_ARGUMENT("a magnetic group cannot contain only antiunitary operations");
     for (std::size_t iop = 0; iop != spin_operations.size(); ++iop)
     {
         const auto& spin_operation = spin_operations[iop];

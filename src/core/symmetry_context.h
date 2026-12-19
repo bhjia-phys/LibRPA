@@ -142,7 +142,8 @@ bool symmetry_spin_u_equal(const std::array<std::complex<double>, 4>& u1,
  * @brief Validate spin operations against the spatial operation pool.
  *
  * Every spatial_id must reference an existing pool entry and every spin_u must
- * be unitary (|U^dagger U - I| < 1e-10 elementwise). Throws std::invalid_argument
+ * be unitary (|U^dagger U - I| < 1e-10 elementwise). A nonempty magnetic
+ * table needs at least one unitary operation. Throws std::invalid_argument
  * naming the offending operation index and the reason.
  */
 void validate_symmetry_spin_operations(
