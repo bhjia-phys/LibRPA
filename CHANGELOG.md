@@ -130,6 +130,11 @@
 
 ### Fixed
 
+- Magnetic covariance checks now reject malformed or non-finite endpoint
+  weights and non-finite sewing residuals. Failures identify the spatial
+  and antiunitary action, individual residuals and affected bands without
+  changing the acceptance tolerance.
+
 - Shortest-image BvK remapping (option 1) could lose the true nearest
   atom pair in a skew cell. Bound the search in the lattice metric and
   select ties relative to the final minimum in both directions.

@@ -94,6 +94,48 @@ struct InversionModel
     }
 };
 
+void test_covariance_channels()
+{
+    const InversionModel model;
+    auto state = model.meanfield(std::acos(-1.0) / 4.0, 2);
+    // Complex unitary rotation within the occupied Kramers pair. An
+    // individual column need not transform back to itself.
+    auto &up = state.get_eigenvectors()[0][0][0];
+    auto &down = state.get_eigenvectors()[0][1][0];
+    for (int ao = 0; ao < 2; ++ao)
+    {
+        up(0, ao) = down(2, ao) = 0.5;
+        up(2, ao) = down(0, ao) = {0.0, 0.5};
+    }
+    using Endpoints = std::vector<std::vector<std::vector<double>>>;
+    const auto check = [&](const Endpoints &w = {})
+    {
+        validate_symmetry_band_weights(state, model.basis, model.pbc, model.symmetry, w);
+    };
+    check({{{1., 0., 1., 0.}}});
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    require_rejection([&] { check({{{1., 0., nan, 0.}}}); }, "non-finite magnetic endpoint");
+    require_rejection([&] { check({{{1., 0., 1.}}}); }, "endpoint band count");
+    require_rejection([&] { check({{}}); }, "endpoint k count");
+    require_rejection([&] { check({{}, {}}); }, "endpoint spin count");
+    require_rejection([&] { check({{{1., 0., 0., 0.}}}); }, "endpoint=1 (target/source bands");
+    require_rejection([&] { check({{{1., 0., 0., 0.}}}); }, "antiunitary=1");
+    state.get_weight()[0](0, 2) = 1.0 - 1.e-7;
+    check();
+    state.get_weight()[0](0, 2) = 1.0 - 3.e-7;
+    require_rejection([&] { check(); }, "occupation=3e-07 (target/source bands");
+    state.get_weight()[0](0, 2) = 1.0;
+    state.get_eigenvals()[0](0, 2) = -0.75;
+    require_rejection([&] { check(); }, "energy=0.25 (target/source bands");
+    state.get_eigenvals()[0](0, 2) = -1.0;
+    for (int ao = 0; ao < 2; ++ao)
+    {
+        up(2, ao) *= 2.0;
+        down(2, ao) *= 2.0;
+    }
+    require_rejection([&] { check(); }, "unitarity=3 (source/source bands");
+}
+
 void test_collinear_product_reuse()
 {
     const InversionModel model;
@@ -267,6 +309,7 @@ int main()
         test_legacy_and_strict_numerical_frames();
         test_legacy_frame_validation_is_not_skipped();
         test_collinear_product_reuse();
+        test_covariance_channels();
         const InversionModel model;
         auto ctx = model.explicit_spin_symmetry();
         const auto spinor = model.meanfield(0.0, 2);
