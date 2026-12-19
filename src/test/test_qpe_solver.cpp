@@ -3,7 +3,7 @@
 #endif
 
 #include "../core/qpe_solver.h"
-#include "../core/qsgw/qp_diagnostics.h"
+#include "../core/gw_qp.h"
 #include "librpa.h"
 #include <mpi.h>
 
@@ -322,7 +322,7 @@ void test_qp_continuation_failure_is_local()
             opts.istate_ref_hedin_shift = 0;
             double re[2], im[2], energy[2];
             int info[2]{-1, -1};
-            librpa_int::qsgw::solve_qsgw_qpe_diagonal(
+            librpa_int::gw_qp::solve_diagonal(
                 mf, tfg, opts, sigma, {0}, 1, &ik, 0, 2, vxc, vexx,
                 re, im, energy, "pole control", info);
             if (rank == 0)

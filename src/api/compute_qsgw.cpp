@@ -221,9 +221,8 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                     "Invalid QSGW iteration, mixing or velocity controls");
         });
     auto normalized = resolve_linear_algebra_options(*options);
-    if (normalized.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON &&
-        normalized.parallel_routing == LIBRPA_ROUTING_AUTO)
-        normalized.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    normalized.parallel_routing =
+        gw_input_routing(normalized, GWInputLayout::KeepReplicated, input.qsgw_update_hartree);
     auto result = std::make_unique<LibrpaQsgwTask>();
     result->dataset = ds;
     auto context = std::make_shared<TaskContext>(TaskContext{
@@ -259,7 +258,7 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
         [ds](const LibrpaOptions& opts, const ResponseObserver& response)
         {
             api::build_gw_sigma_for_task(*ds, opts, response, false,
-                                         api::GWInputLayout::KeepReplicated);
+                                         GWInputLayout::KeepReplicated);
         }});
     result->task = std::make_unique<Task>(std::move(context), normalized, std::move(input));
     return result.release();

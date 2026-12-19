@@ -119,7 +119,7 @@ list(APPEND lib_sources
         core/qsgw/iteration_trace.cpp
         core/qsgw/band_output.cpp
         core/qsgw/band_remap.cpp
-        core/qsgw/qp_diagnostics.cpp
+        core/gw_qp.cpp
         api/compute_rpa.cpp
         api/dataset.cpp
         api/dataset_helper.cpp

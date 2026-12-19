@@ -19,8 +19,6 @@
 
 namespace librpa_int::qsgw
 {
-using ResponseObserver = std::function<void(const Chi0QMap&)>;
-
 //! Borrowed numerical state for the QSGW task. Its API owner retains the dataset.
 //! Existing G0W0 API orchestration is supplied at this boundary and stays in place.
 struct TaskContext

@@ -35,6 +35,10 @@
 
 ### Added
 
+- QSGW supports three-dimensional analytic head and wing option 53 with
+  `current_hr` or `rotate_reference`. The s-subspace and Wc requirements
+  are the same as for G0W0. Existing input defaults are unchanged.
+
 - QSGW can distribute the GW build across k-point groups with
   `use_kpara_scf_eigvec = true` on LibRI and LibGDLA. Fixed-basis projections
   and Hartree updates still use replicated wavefunctions.

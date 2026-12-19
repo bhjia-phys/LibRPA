@@ -5,6 +5,7 @@
 #pragma once
 #include <complex>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -33,6 +34,7 @@ void check_chi0_collective_error(const MpiCommHandler &comm, const std::string &
 
 using Chi0QMap =
     std::map<double, std::map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>>;
+using ResponseObserver = std::function<void(const Chi0QMap&)>;
 
 //! Object to handle calculation of independent repsonse function (\f$\chi_0\f$)
 class Chi0

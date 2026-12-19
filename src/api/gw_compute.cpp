@@ -245,11 +245,11 @@ struct GWExecutionPlan
 };
 
 GWExecutionPlan resolve_gw_plan(const Dataset& ds, const LibrpaOptions& opts,
-                                api::GWInputLayout layout, bool shared_response)
+                                GWInputLayout layout, bool shared_response)
 {
     const bool distributed = opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON;
-    const bool temporary = distributed && layout == api::GWInputLayout::KeepReplicated;
-    auto route = opts.parallel_routing;
+    const bool temporary = distributed && layout == GWInputLayout::KeepReplicated;
+    auto route = gw_input_routing(opts, layout, false);
     if (route == LIBRPA_ROUTING_AUTO)
         route = decide_auto_routing(ds.atoms.size(), opts.nfreq * ds.pbc.get_n_cells_bvk());
     if (shared_response && !uses_libri_layout(route))
@@ -262,7 +262,7 @@ GWExecutionPlan resolve_gw_plan(const Dataset& ds, const LibrpaOptions& opts,
 } // namespace
 
 void librpa_int::api::build_gw_sigma_for_task(
-    Dataset& dataset, const LibrpaOptions& input_opts, const qsgw::ResponseObserver& on_response,
+    Dataset& dataset, const LibrpaOptions& input_opts, const ResponseObserver& on_response,
     bool export_bare_chi0, GWInputLayout layout)
 {
     using namespace librpa_int;
@@ -271,11 +271,8 @@ void librpa_int::api::build_gw_sigma_for_task(
     const auto opts = resolve_linear_algebra_options(input_opts);
     auto* pds = &dataset;
     const bool debug = global::should_output(LIBRPA_VERBOSE_DEBUG);
-    if (opts.replace_w_head == LIBRPA_SWITCH_ON && opts.option_dielect_func == 53 &&
-        opts.use_2d_dielectric == LIBRPA_SWITCH_ON)
-        throw LIBRPA_RUNTIME_ERROR(
-            "option_dielect_func=53 requires use_2d_dielectric=false");
-    const bool need_wing = opts.option_dielect_func == 3 || opts.option_dielect_func == 53;
+    if (const char* error = gw_optics_error(opts)) throw LIBRPA_RUNTIME_ERROR(error);
+    const auto optical = gw_optics(opts);
     // Fail fast, before any expensive chi0/W work: exchange from a
     // symmetry-reduced SCF k-grid with the EXX symmetry restore off is
     // inexact. initialize_ds_exx re-runs the same check when exx is built.
@@ -359,7 +356,7 @@ void librpa_int::api::build_gw_sigma_for_task(
     // Redistribute 2D Coulomb matrices to atom-pair blocks if they are parsed
     pds->redistribute_coulomb_blacs2ap();
 
-    initialize_ds_headwing(*pds, opts, need_wing);
+    initialize_ds_headwing(*pds, opts, optical.wing);
 
     // Initialize response function object
     if (on_response)
@@ -439,7 +436,7 @@ void librpa_int::api::build_gw_sigma_for_task(
     std::vector<double> epsmac_LF_imagfreq;
     if (opts.replace_w_head == LIBRPA_SWITCH_ON && pds->epsmacs_imagfreq.size() > 0)
     {
-        if (need_wing || opts.option_dielect_func == 4)
+        if (optical.head)
         {
             if (pds->epsmacs_imagfreq.size() != chi0.tfg.get_freq_nodes().size())
                 throw LIBRPA_RUNTIME_ERROR("analytic head/wing dielectric data must match chi0 frequency grid");

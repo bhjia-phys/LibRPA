@@ -16,14 +16,15 @@ void require(bool condition, const char *message)
     if (!condition) throw std::runtime_error(message);
 }
 
-void parse(const std::string &path, const std::string &settings, bool set_cpu_default = true)
+void parse(const std::string &path, const std::string &settings, bool set_cpu_default = true,
+           const char *task = "print_minimax")
 {
     driver::driver_params = driver::DriverParams{};
     librpa_init_options(&driver::opts);
     librpa_int::global::dev_opts.use_mixed_type_ddla = false;
     {
         std::ofstream input(path);
-        input << "task = print_minimax\n";
+        input << "task = " << task << "\n";
         if (set_cpu_default) input << "use_gpu_replace_scalapack = false\n";
         input << settings;
         require(bool(input), "failed to write backend input fixture");
@@ -130,6 +131,27 @@ int main(int argc, char **argv)
         try { parse(path, "linear_algorithm = elpa\n"); }
         catch (const std::runtime_error &) { rejected = true; }
         require(rejected, "ELPA is an eigensolver, not a dense linear backend");
+        const std::string live = "qsgw_update_hartree = false\nreplace_w_head = true\n"
+                                 "option_dielect_func = 53\n";
+        for (const auto *velocity : {"rotate_reference", "current_hr"})
+        {
+            parse(path, live + "qsgw_headwing_velocity = " + velocity + "\n", true, "qsgw");
+            require(driver::opts.option_dielect_func == 53, "lost QSGW s-projected head");
+        }
+        auto reject_optics = [&](const std::string &settings, const char *reason)
+        {
+            try { parse(path, live + settings, true, "qsgw"); }
+            catch (const std::runtime_error &error)
+            {
+                require(std::string(error.what()).find(reason) != std::string::npos,
+                        "unexpected QSGW optics rejection");
+                return;
+            }
+            throw std::runtime_error("invalid QSGW optics accepted");
+        };
+        reject_optics("qsgw_headwing_velocity = reference\n", "QSGW wings");
+        reject_optics("qsgw_headwing_velocity = current_hr\nuse_2d_dielectric = true\n",
+                      "requires use_2d_dielectric=false");
         std::cout << "BACKEND_INPUT_TEST_PASS\n";
         return 0;
     }

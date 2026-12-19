@@ -1,4 +1,4 @@
-#include "qp_diagnostics.h"
+#include "gw_qp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -7,25 +7,17 @@
 #include <ostream>
 #include <string>
 
-#include "../../io/global_io.h"
-#include "../../utils/error.h"
-#include "../../utils/profiler.h"
-#include "../analycont.h"
-#include "../qpe_solver.h"
+#include "../io/global_io.h"
+#include "../utils/error.h"
+#include "../utils/profiler.h"
+#include "analycont.h"
+#include "qpe_solver.h"
 
 using librpa_int::global::ofs_myid;
 using librpa_int::global::profiler;
 
-namespace
+namespace librpa_int::gw_qp
 {
-// QSGW's entering-state diagnostic preserves the original G0W0 continuation,
-// Hedin shift, solver options and solver-status reporting without moving that API.
-struct GwAnaconGrid
-{
-    std::vector<librpa_int::cplxdb> imagfreqs;
-    bool resample;
-};
-
 std::map<int, int> make_ik_pos_map(const std::vector<int> &iks)
 {
     std::map<int, int> ik_pos;
@@ -156,6 +148,8 @@ std::vector<librpa_int::cplxdb> extract_sigc_state(const std::vector<librpa_int:
     return sigc_state;
 }
 
+namespace
+{
 std::vector<double> compute_hedin_shifts(
     const LibrpaOptions &opts, const librpa_int::MeanField &mf,
     const std::vector<librpa_int::cplxdb> &sigc_diag, const std::vector<int> &iks_collect,
@@ -287,7 +281,7 @@ int solve_qpe_with_option(const int option_qpe_solver, const librpa_int::AnalyCo
 
 }  // namespace
 
-void librpa_int::qsgw::solve_qsgw_qpe_diagonal(
+void solve_diagonal(
     const MeanField &mf, const TFGrids &tfg, const LibrpaOptions &opts,
     const std::vector<cplxdb> &sigc_diag, const std::vector<int> &iks_collect, int n_kpts_this,
     const int *iks_this, int i_state_low, int n_states_calc, const double *vxc, const double *vexx,
@@ -320,7 +314,6 @@ void librpa_int::qsgw::solve_qsgw_qpe_diagonal(
     for (int isp = 0; isp < n_spins; isp++)
     {
         const int start_isp = isp * n_kpts_this * n_states_calc;
-        // ofs_myid << exx_isp << endl;
         for (int ik_this = 0; ik_this < n_kpts_this; ik_this++)
         {
             const int start_k = start_isp + ik_this * n_states_calc;
@@ -334,13 +327,8 @@ void librpa_int::qsgw::solve_qsgw_qpe_diagonal(
                 const auto &eks_state = mf.get_eigenvals()[isp](ik, i_state);
                 const auto &exx_state = vexx[start_k + i];
                 const auto &vxc_state = vxc[start_k + i];
-                std::vector<cplxdb> sigc_state;
-                for (int ifreq = 0; ifreq != nfreq; ++ifreq)
-                {
-                    const int idx = sigc_diag_index(isp, ik_collect, ifreq, i, nk_collect, nfreq,
-                                                    n_states_calc);
-                    sigc_state.emplace_back(sigc_diag[idx]);
-                }
+                const auto sigc_state = extract_sigc_state(
+                    sigc_diag, isp, ik_collect, i, nk_collect, nfreq, n_states_calc);
                 double e_qp;
                 cplxdb sigc;
                 sigc_re[start_k + i] = std::numeric_limits<double>::quiet_NaN();
@@ -391,3 +379,4 @@ void librpa_int::qsgw::solve_qsgw_qpe_diagonal(
     }
     profiler.stop("g0w0_solve_qpe");
 }
+}  // namespace librpa_int::gw_qp

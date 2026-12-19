@@ -1,3 +1,4 @@
+#include "../src/utils/gw_options.h"
 #include "librpa.hpp"
 
 #include "driver.h"
@@ -202,11 +203,12 @@ int main(int argc, char **argv)
             mpi_comm_global_h, "Hartree driver input routing",
             [&]
             {
-                if (task != task_t::Hartree &&
-                    !(task == task_t::QSGW && driver_params.qsgw_update_hartree))
-                    return;
-                if (driver::opts.parallel_routing == LIBRPA_ROUTING_AUTO)
-                    driver::opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+                const bool qsgw = task == task_t::QSGW;
+                const bool hartree = task == task_t::Hartree || (qsgw && driver_params.qsgw_update_hartree);
+                if (!qsgw && !hartree) return;
+                const auto layout = qsgw ? GWInputLayout::KeepReplicated : GWInputLayout::Native;
+                driver::opts.parallel_routing = gw_input_routing(driver::opts, layout, hartree);
+                if (!hartree) return;
                 if (!uses_libri_layout(driver::opts.parallel_routing))
                     throw std::runtime_error(
                         "Hartree evaluation requires parallel_routing=libri, libgdla, or auto; rtau and "
