@@ -52,6 +52,56 @@ static void test_adjoint_redistribution(MPI_Comm comm, int rank, int size)
     }
 }
 
+static void test_screened_reality(MPI_Comm comm, int rank, int size)
+{
+    using namespace librpa_int::soc_tr;
+    using Z = std::complex<double>;
+    using Key = std::pair<int, std::array<int, 3>>;
+    std::map<int, std::map<Key, RI::Tensor<Z>>> w;
+    const Key a{1, {-1, 0, 0}}, b{1, {0, 0, 0}}, alias{1, {2, 0, 0}};
+    auto accepted = [&](int atoms = 2, double threshold = 1.e-4) {
+        auto status = screened_reality(comm, w, atoms, {3, 2, 1}, threshold);
+        return status.unique && status.kept.fits();
+    };
+    if (!rank)
+    {
+        w[0][a] = RI::Tensor<Z>({1, 2});
+        w[0][a].ptr()[0] = {2.e-4, 0};
+        w[0][a].ptr()[1] = {0, 0};
+    }
+    if (rank == size - 1)
+    {
+        w[0][b] = RI::Tensor<Z>({1, 2});
+        w[0][b].ptr()[0] = {0, 1.e-4}; // strict threshold
+        w[0][b].ptr()[1] = {0, 0};
+    }
+    assert(!real_interaction(comm, w) && accepted());
+    assert(!accepted(0) && !accepted(1000000) && !accepted(2, -1));
+    if (size > 1)
+    {
+        assert(!accepted(rank ? 3 : 2));
+        assert(!accepted(2, rank ? 2.e-4 : 1.e-4));
+    }
+    if (rank == size - 1) w[0][alias] = w[0][b];
+    assert(!accepted()); // folded locally or across owners
+    if (rank == size - 1)
+    {
+        w[0].erase(alias);
+        w[0][b].ptr()[1] = {1.1e-4, 0};
+    }
+    assert(!accepted()); // another element keeps the entire complex tile
+    if (rank == size - 1) w[0][b].ptr()[0] = {0, 1.e-11};
+    assert(!accepted()); // relative limit
+    if (rank == size - 1) w[0][b].ptr()[0] = {0, 1.e-13};
+    assert(accepted());
+    if (rank == size - 1)
+    {
+        w[0][b].ptr()[0] = {0, std::numeric_limits<double>::quiet_NaN()};
+        w[0][b].ptr()[1] = {0, 0};
+    }
+    assert(!accepted());
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -60,6 +110,7 @@ int main(int argc, char **argv)
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
     test_adjoint_redistribution(comm, rank, size);
+    test_screened_reality(comm, rank, size);
     unsetenv("LIBRPA_SOC_SECTOR_PROJECTION");
     assert(!librpa_int::soc_sector_projection_requested(comm));
     setenv("LIBRPA_SOC_SECTOR_PROJECTION", "1", 1);

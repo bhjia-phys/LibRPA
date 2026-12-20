@@ -2106,7 +2106,8 @@ void G0W0::build_spacetime(
         if (use_complex_tensor)
         {
             auto it = tau_Wc_libri_cplx.find(tau);
-            const auto &Wc_libri = (it == tau_Wc_libri_cplx.end())? ztensor_map{} : it->second;
+            const ztensor_map empty;
+            const auto &Wc_libri = (it == tau_Wc_libri_cplx.end()) ? empty : it->second;
             for (const auto &w: Wc_libri)
             {
                 n_obj_wc_libri += w.second.size();
@@ -2115,6 +2116,15 @@ void G0W0::build_spacetime(
             if (check_soc_pair)
             {
                 real_wc = soc_tr::real_interaction(comm_h.comm, Wc_libri);
+                if (!real_wc && periodic_gdla && gw_gdla_cplx)
+                {
+                    const auto check = soc_tr::screened_reality(
+                        comm_h.comm, Wc_libri, natom, pbc.period_array, libri_threshold_Wc);
+                    real_wc = check.unique && check.kept.fits();
+                    global::ofs_myid << "SOC TR screened Wc tau=" << itau + 1
+                                     << " unique=" << check.unique << " imag=" << check.kept.error
+                                     << " peak=" << check.kept.scale << " reuse=" << real_wc << "\n";
+                }
                 global::ofs_myid << "SOC TR Wc tau=" << itau + 1 << " real=" << real_wc << "\n";
             }
             if (gw_gdla_cplx)
@@ -2127,7 +2137,8 @@ void G0W0::build_spacetime(
         else
         {
             auto it = tau_Wc_libri.find(tau);
-            const auto &Wc_libri = (it == tau_Wc_libri.end())? dtensor_map{} : it->second;
+            const dtensor_map empty;
+            const auto &Wc_libri = (it == tau_Wc_libri.end()) ? empty : it->second;
             for (const auto &w: Wc_libri)
             {
                 n_obj_wc_libri += w.second.size();

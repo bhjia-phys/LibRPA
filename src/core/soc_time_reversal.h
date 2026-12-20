@@ -7,6 +7,8 @@
 #include <complex>
 #include <cstdlib>
 #include <string_view>
+#include <new>
+#include <vector>
 
 namespace librpa_int::soc_tr
 {
@@ -101,6 +103,82 @@ bool real_interaction(MPI_Comm comm, const Blocks &w)
             }
         }
     return agree(comm, r);
+}
+
+struct ScreenedReality
+{
+    Residual kept;
+    bool unique;
+};
+
+// LibGDLA folds aliases and sums contributions *before* screening a W tile.
+// Only a unique contributor per periodic key permits a local screening test.
+// Call collectively on the periodic complex GW route after the raw test failed.
+template<class Blocks>
+ScreenedReality screened_reality(MPI_Comm comm, const Blocks &w, int atoms,
+                                 const std::array<int, 3> &period, double threshold)
+{
+    // Bound temporary memory. Inconsistent layouts must not change collective counts.
+    constexpr int limit = 1 << 20;
+    int count = 1;
+    for (int n : {atoms, atoms, period[0], period[1], period[2]})
+    {
+        if (n <= 0 || count > limit / n) { count = 0; break; }
+        count *= n;
+    }
+    std::array<int, 5> layout{atoms, period[0], period[1], period[2], count};
+    auto root = layout;
+    MPI_Bcast(root.data(), 5, MPI_INT, 0, comm);
+    double cutoff = threshold;
+    MPI_Bcast(&cutoff, 1, MPI_DOUBLE, 0, comm);
+    int ok = count && layout == root && cutoff == threshold && std::isfinite(cutoff) && cutoff > 0;
+    std::vector<int> owners;
+    if (ok)
+    {
+        try { owners.assign(count, 0); }
+        catch (const std::bad_alloc &) { ok = 0; }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!ok) return {{1, 0}, false};
+
+    Residual kept;
+    int valid = 1;
+    for (const auto &[i, row] : w)
+        for (const auto &[jr, tile] : row)
+        {
+            if (i < 0 || i >= atoms || jr.first < 0 || jr.first >= atoms ||
+                !tile.data || tile.data->size() == 0)
+            {
+                valid = 0;
+                continue;
+            }
+            int index = i * atoms + jr.first;
+            for (int d = 0; d < 3; ++d)
+            {
+                const int n = period[d];
+                index = index * n + (jr.second[d] % n + n) % n;
+            }
+            if (owners[index]) valid = 0;
+            owners[index] = 1;
+            double magnitude = 0, imaginary = 0;
+            for (const auto &v : *tile.data)
+            {
+                const double a = std::abs(v);
+                if (!std::isfinite(a)) valid = 0;
+                magnitude = std::max(magnitude, a);
+                imaginary = std::max(imaginary, std::abs(v.imag()));
+            }
+            if (magnitude > cutoff)
+            {
+                kept.error = std::max(kept.error, imaginary);
+                kept.scale = std::max(kept.scale, magnitude);
+            }
+        }
+    MPI_Allreduce(MPI_IN_PLACE, owners.data(), count, MPI_INT, MPI_SUM, comm);
+    MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, comm);
+    double values[] = {kept.error, kept.scale};
+    MPI_Allreduce(MPI_IN_PLACE, values, 2, MPI_DOUBLE, MPI_MAX, comm);
+    return {{values[0], values[1]}, valid && *std::max_element(owners.begin(), owners.end()) <= 1};
 }
 
 // Theta maps 00 to 11 with a plus and 01 to 10 with a minus. RI tensors
