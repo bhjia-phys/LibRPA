@@ -1646,6 +1646,7 @@ void Task::run()
             auto mesh = evaluate_hartree(kernel, std::move(density));
             const double build_end = MPI_Wtime();
             int accepted = 0;
+            double error_ev = 0;
             collective_root_stage(
                 dataset->comm_h, "QSGW Hartree feedback",
                 [&]
@@ -1655,7 +1656,7 @@ void Task::run()
                         install_hartree(std::move(mesh));
                         return;
                     }
-                    double error_ev = hartree_error(trial, mesh) * HA2EV;
+                    error_ev = hartree_error(trial, mesh) * HA2EV;
                     if (error_ev < controls_.qsgw_hartree_tol_ev)
                     {
                         // Test the uncut fixed-basis residual, including the path.
@@ -1692,9 +1693,20 @@ void Task::run()
                         }
                     }
                     if (!accepted && step < controls_.qsgw_hartree_max_iter)
-                    {
                         trial = mixer.advance(trial, mesh);
-                        trial_ks = project_hartree(trial, reference);
+                });
+            if (!inner) break;
+            dataset->comm_h.bcast(&accepted, 1, 0);
+            const bool advance = !accepted && step < controls_.qsgw_hartree_max_iter;
+            if (advance && owner_density)
+                trial_ks = project_hartree_root(trial, reference, dataset->comm_h);
+            collective_root_stage(
+                dataset->comm_h, "QSGW Hartree trial replacement",
+                [&]
+                {
+                    if (advance)
+                    {
+                        if (!owner_density) trial_ks = project_hartree(trial, reference);
                         mixed_hamiltonian =
                             replace_hartree(fixed, delta_hartree, trial_ks, reference_hamiltonian,
                                             frozen ? *frozen : reference, cut_options);
@@ -1707,8 +1719,6 @@ void Task::run()
                     if (!accepted && step >= controls_.qsgw_hartree_max_iter)
                         throw std::runtime_error("QSGW Hartree inner loop did not converge");
                 });
-            if (!inner) break;
-            dataset->comm_h.bcast(&accepted, 1, 0);
             if (accepted) break;
         }
         if (owner_density)

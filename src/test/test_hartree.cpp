@@ -8,6 +8,7 @@
 #include "../api/hartree_input.h"
 #include "../core/hartree.h"
 #include "../core/qsgw/fixed_basis.h"
+#include "../core/qsgw/hartree_scf.h"
 #include "../io/global_io.h"
 #include "../mpi/global_mpi.h"
 
@@ -340,6 +341,38 @@ void check_owner_trials(int ns, int nc)
                     w(b, b) = std::polar(1.0 / std::sqrt(double(nc)), 0.3 * (c + k + s + b));
             }
         }
+    qsgw::HartreeGrid fields;
+    if (comm.is_root())
+        for (int k = 0; k < nk; ++k)
+        {
+            Matz v(nao, nao, k % 2 ? MAJOR::ROW : MAJOR::COL);
+            v(0, 0) = k + 1;
+            v(0, 1) = {0.03 * k, 0.08};
+            v(1, 0) = std::conj(v(0, 1));
+            fields.emplace(k, std::move(v));
+        }
+    const auto projected = qsgw::project_hartree_root(fields, ref, comm);
+    if (comm.is_root())
+    {
+        const auto expected = qsgw::project_hartree(fields, ref);
+        for (int s = 0; s < ns; ++s)
+            for (int k = 0; k < nk; ++k)
+                require(matrix_error(projected.at(s).at(k), expected.at(s).at(k)) < 2e-14,
+                        "Hartree projection changed with k distribution");
+        fields.at(1)(0, 0) += cplxdb(0, 0.01);
+    }
+    else
+        require(projected.empty(), "Hartree trial matrices escaped root");
+    bool invalid = false;
+    try
+    {
+        qsgw::project_hartree_root(fields, ref, comm);
+    }
+    catch (const std::exception&)
+    {
+        invalid = true;
+    }
+    require(invalid, "Owner accepted a non-Hermitian Hartree potential");
     const auto nel = qsgw::physical_electron_count(ref, weights);
     MeanField live = ref;
     control.mf = ref;
