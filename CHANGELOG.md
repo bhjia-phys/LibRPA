@@ -40,6 +40,8 @@
   checks the projection setting on restart. See the developer options.
   Projection rejects non-closed magnetic actions and non-uniform copies
   of equivalent spinor operations, including on a one-point mesh.
+  It also rejects rotations that do not preserve the mesh periods,
+  even when every stored translation appears to map to itself.
 
 - Added a spinor real-space stabilizer average for explicit magnetic
   groups. It retains all operations that fix an irreducible block while

@@ -3053,7 +3053,8 @@ SymmetrySpinOperation resolve_symmetry_rspace_restore_member_spin_operation(
 // The orbit-size check alone cannot distinguish a complete group from a
 // partial list on a fixed site. Check closure of the actual bilinear
 // actions, including antiunitarity and possible spin-only operations.
-static void validate_spinor_projection_group(const SymmetryContext& ctx)
+static void validate_spinor_projection_group(const SymmetryContext& ctx,
+                                             const Vector3_Order<int>& period)
 {
     using SpinMatrix = std::array<std::complex<double>, 4>;
     const auto& ops = ctx.spin_operations;
@@ -3080,6 +3081,25 @@ static void validate_spinor_projection_group(const SymmetryContext& ctx)
     {
         return ctx.rspace_operations.at(ops[i].spatial_id);
     };
+    // Equivalent images R and R + n_i e_i must stay equivalent. With
+    // row rotations this requires n_j to divide n_i g_ij. Looking only
+    // at representatives misses axes with a single stored translation.
+    const auto compatible = [&](int n, const Vector3_Order<double>& row)
+    {
+        return nearly_integer_vector(row, kSymmetryCoordTol) &&
+               std::fmod(n * std::round(row.x), period.x) == 0.0 &&
+               std::fmod(n * std::round(row.y), period.y) == 0.0 &&
+               std::fmod(n * std::round(row.z), period.z) == 0.0;
+    };
+    for (std::size_t i = 0; i != ops.size(); ++i)
+    {
+        const auto& g = spatial(i).rotation;
+        if (!compatible(period.x, {g.e11, g.e12, g.e13}) ||
+            !compatible(period.y, {g.e21, g.e22, g.e23}) ||
+            !compatible(period.z, {g.e31, g.e32, g.e33}))
+            throw LIBRPA_INVALID_ARGUMENT("Magnetic operation " + std::to_string(i) +
+                                          " does not preserve the BvK period lattice");
+    }
     std::size_t multiplicity = 0;
     for (std::size_t i = 0; i != ops.size(); ++i)
         for (std::size_t j = 0; j != ops.size(); ++j)
@@ -3116,9 +3136,10 @@ symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
     if (!ctx.available || !ctx.has_explicit_spin_operations || ctx.spin_operations.empty())
         throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires explicit magnetic operations");
     validate_symmetry_spin_operations(ctx.spin_operations, ctx.rspace_operations.size());
-    validate_spinor_projection_group(ctx);
-    if (pbc.Rlist.empty() || pbc.Rlist.size() != static_cast<std::size_t>(pbc.get_n_cells_bvk()))
+    if (pbc.period.x <= 0 || pbc.period.y <= 0 || pbc.period.z <= 0 || pbc.Rlist.empty() ||
+        pbc.Rlist.size() != static_cast<std::size_t>(pbc.get_n_cells_bvk()))
         throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires a complete periodic R grid");
+    validate_spinor_projection_group(ctx, pbc.period);
     // Folding -R without a twist is valid on a Gamma-centred BvK grid.
     const auto periodic = [](double k, int n)
     {

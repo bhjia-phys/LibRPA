@@ -65,6 +65,10 @@ components and the complete band space to GW. A missing spin table,
 incomplete periodic coverage, or inconsistent switch values are errors.
 The active magnetic actions must form a group, including the spin part
 up to a global phase. Equivalent copies must have equal multiplicities.
+Each active rotation must preserve the Born-von Karman translation
+lattice. For a row rotation \(g\) and periods \(n_i\), each
+\(n_i g_{ij}/n_j\) must be integral. Otherwise the same periodic block
+would acquire different images depending on which copy was rotated.
 Only the supplied group acts on the spin channels. A magnetic subgroup
 without time reversal retains its spin polarization.
 

@@ -2181,6 +2181,42 @@ void test_spinor_adjoint_pairing()
     assert(rejected);
 }
 
+void test_spinor_sector_periods()
+{
+    // The twofold axis along a maps b to a-b. On a 4x1x1 grid it
+    // fixes every stored R, but equivalent images 0 and b no longer
+    // have equivalent images under the rotation.
+    const auto c2x = make_row_symmetry_operation({1,0,0, 1,-1,0, 0,0,-1});
+    const auto check = [&](int nx, int ny)
+    {
+        PeriodicBoundaryData grid;
+        grid.set_latvec({1,0,0, 0.5,1,0, 0,0,1});
+        std::vector<double> k;
+        for (int i = 0; i < nx; ++i)
+            for (int j = 0; j < ny; ++j)
+                k.insert(k.end(), {TWO_PI*i/nx, TWO_PI*(double(j)/ny - 0.5*i/nx), 0.});
+        grid.set_kgrids_kvec(nx, ny, 1, k);
+        SymmetryContext ctx;
+        ctx.set_crystal_structure(grid.latvec, grid.G, {{0,0}}, {{0,{0.,0.,0.}}});
+        ctx.set_rspace_operations({SpaceGroupSymOp::IDENTITY, c2x});
+        SymmetrySpinOperation rotation;
+        rotation.spatial_id = 1;
+        rotation.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+        ctx.set_symmetry_spin_operations({SymmetrySpinOperation{}, rotation}, false);
+        ctx.set_available();
+        ctx.build_periodic_mappings(grid, grid.Rlist);
+        if (ny == 1) assert(ctx.count_irreducible_blocks() == grid.Rlist.size());
+        try { return !build_spinor_sector_stabilizers(ctx, grid).empty(); }
+        catch (const std::invalid_argument& e)
+        {
+            if (std::string(e.what()).find("BvK period") == std::string::npos) throw;
+            return false;
+        }
+    };
+    assert(!check(4, 1));
+    assert(check(2, 4));
+}
+
 void test_spinor_sector_stabilizers()
 {
     // One s orbital per cell. C2z fixes the on-site block and interchanges
@@ -3365,6 +3401,7 @@ void test_explicit_operation_table_builds_offdiagonal_qstar()
 int main()
 {
     test_spinor_sector_stabilizers();
+    test_spinor_sector_periods();
     test_spinor_adjoint_pairing();
     test_symmetry_context_saves_fractional_row_operations();
     test_kspace_shell_rotations_use_direct_rotation();
