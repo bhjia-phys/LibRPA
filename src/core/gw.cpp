@@ -56,6 +56,7 @@
 #include <RI/physics/GW.h>
 #include "soc_sector_projection.h"
 #include "gdla_signed_blocks.h"
+#include "sigma_k_batch.h"
 #include "../utils/libri_output_filter.h"
 using RI::Tensor;
 using RI::Communicate_Tensors_Map_Judge::comm_map2;
@@ -3034,6 +3035,12 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                 sigc_ijk_s1.insert({IJ.second, ik});
         }
     }
+    SigmaKBatch batch(comm_h);
+    batch.prepare(!use_klocal_rotation && !use_root_dense_projection && keep_full &&
+                  !output_sigc_mat_kf, n_target_kpoints, n_spins, n_spinor, atbasis_wfc,
+                  desc_nao_nao, desc_nband_nband_opt, wfc_target);
+    if (batch.active())
+        global::ofs_myid << "Sigma rotation batched over " << n_target_kpoints << " k points\n";
     auto collect_sigc_nao_from_ijk =
         [this, &desc_nao_nao](Matz &sigc_nao_nao,
                               const std::map<int, std::map<int, Matz>> &sigc_ij)
@@ -3350,11 +3357,23 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                     }
                     global::profiler.stop("g0w0_build_sigc_KS_find_bvk");
 
-                    global::profiler.start("g0w0_build_sigc_KS_rotate_kserial");
+                    const auto rotation_timer = batch.active() ? "g0w0_build_sigc_KS_rotate_kbatch"
+                                                               : "g0w0_build_sigc_KS_rotate_kserial";
+                    global::profiler.start(rotation_timer);
                     desc_nband_nband_fb.init(n_bands, n_bands, n_bands, n_bands, 0, 0);
                     auto sigc_nband_nband_fb = init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
                     for (const auto& freq: this->tfg.get_freq_nodes())
                     {
+                        if (batch.active() && batch.apply(
+                                sigc_isp_local.at(freq), kfrac_target, wfc_target.at(isp).at(ispn_bra),
+                                wfc_target.at(isp).at(ispn_ket), sigc_nband_nband_opt,
+                                [&](int k, const Matz &matrix) { store_sigc_local(isp, k, freq, matrix); },
+                                [&](int k, const cplxdb *diag) {
+                                    auto &values = sigc_diag_is_ik_f_KS[isp][k][freq];
+                                    if (values.empty()) values.resize(n_bands);
+                                    for (int b = 0; b < n_bands; ++b) values[b] += diag[b];
+                                }))
+                            continue;
                         // Perform Fourier transform and rotate
                         for (size_t ik = 0; ik < kfrac_target.size(); ik++)
                         {
@@ -3487,7 +3506,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                             }
                         }
                     }
-                    global::profiler.stop("g0w0_build_sigc_KS_rotate_kserial");
+                    global::profiler.stop(rotation_timer);
                 }
             }
         }
