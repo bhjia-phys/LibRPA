@@ -3238,6 +3238,42 @@ void project_spinor_sector_seeds(SpinorRSpaceBlocks& channels, const SymmetryCon
         include_antiunitary ? SectorAction::MagneticAverage : SectorAction::SpatialAverage);
 }
 
+void pair_spinor_rspace_adjoint(SpinorRSpaceBlocks& channels,
+                                const Vector3_Order<int>& period)
+{
+    if (period.x <= 0 || period.y <= 0 || period.z <= 0)
+        throw LIBRPA_INVALID_ARGUMENT("Spinor adjoint pairing requires a positive period");
+
+    // P(X) = (X + X^dagger)/2 is additive. A partner can live on another
+    // rank or be screened out entirely. Do not normalize by local occupancy.
+    SpinorRSpaceBlocks paired;
+    const auto add = [](ComplexMatrix& dest, ComplexMatrix&& term)
+    {
+        if (!dest.nr)
+            dest = std::move(term);
+        else
+        {
+            if (dest.nr != term.nr || dest.nc != term.nc)
+                throw LIBRPA_RUNTIME_ERROR("Incompatible orbital shapes in spinor adjoint pair");
+            dest += term;
+        }
+    };
+    for (std::size_t ab = 0; ab < channels.size(); ++ab)
+    {
+        const std::size_t ba = (ab % 2) * 2 + ab / 2;
+        for (auto& [i, row] : channels[ab])
+            for (auto& [jr, block] : row)
+            {
+                const auto& [j, r] = jr;
+                const auto reverse = canonicalize_bvk_rspace_vector({-r[0], -r[1], -r[2]}, period);
+                block *= 0.5;
+                add(paired[ba][j][{i, {reverse.x, reverse.y, reverse.z}}], transpose(block, true));
+                add(paired[ab][i][jr], std::move(block));
+            }
+    }
+    channels = std::move(paired);
+}
+
 SpinorRSpaceBlocks restore_symmetry_spinor_rspace_blocks(
     const SpinorRSpaceBlocks& channels_ir, const SymmetryContext& ctx,
     const symmetry_rspace_sector_stars_t& sector_stars,

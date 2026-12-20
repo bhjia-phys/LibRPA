@@ -2124,6 +2124,63 @@ void test_rspace_restore_member_spin_operation_resolution()
     assert(threw);
 }
 
+void test_spinor_adjoint_pairing()
+{
+    using PairKey = std::pair<int, std::array<int,3>>;
+    const Vector3_Order<int> period{4,3,1};
+    // Rectangular spin blocks. Reversal wraps the even boundary onto
+    // itself but swaps the second coordinate.
+    const PairKey jr{1, {-2,1,0}}, ir{0, {-2,-1,0}};
+    ComplexMatrix x(1,2), y(2,1);
+    x(0,0) = {1.,3.};
+    x(0,1) = {-2.,-4.};
+    y(0,0) = {5.,-7.};
+    y(1,0) = {8.,2.};
+    SpinorRSpaceBlocks left, right;
+    left[1][0][jr] = x;
+    right[2][1][ir] = y;
+    auto both = left;
+    both[2] = right[2];
+    pair_spinor_rspace_adjoint(left, period);
+    pair_spinor_rspace_adjoint(right, period);
+    pair_spinor_rspace_adjoint(both, period);
+    assert(left[2].count(1) && left[2].at(1).count(ir));
+    assert(right[1].count(0) && right[1].at(0).count(jr));
+    for (int k = 0; k < 2; ++k)
+    {
+        const auto a = left[1].at(0).at(jr)(0,k);
+        const auto b = right[1].at(0).at(jr)(0,k);
+        const auto full = both[1].at(0).at(jr)(0,k);
+        assert(std::abs(a - 0.5*x(0,k)) < 1e-14);
+        assert(std::abs(b - 0.5*std::conj(y(k,0))) < 1e-14);
+        assert(std::abs(full - (a+b)) < 1e-14);
+        assert(std::abs(both[2].at(1).at(ir)(k,0) - std::conj(full)) < 1e-14);
+    }
+    assert(both[0].empty() && both[3].empty());
+
+    const PairKey onsite{1, {-2,0,0}};
+    ComplexMatrix h(2,2);
+    h(0,0) = {9.,7.};
+    h(0,1) = {6.,4.};
+    h(1,0) = {2.,2.};
+    h(1,1) = {-1.,-5.};
+    both[3][1][onsite] = h;
+    for (int n = 0; n < 2; ++n)
+    {
+        pair_spinor_rspace_adjoint(both, period);
+        const auto& out = both[3].at(1).at(onsite);
+        assert(out(0,0) == 9. && out(1,1) == -1.);
+        assert(out(0,1) == std::complex<double>(4.,1.));
+        assert(out(1,0) == std::conj(out(0,1)));
+        assert(both[1].at(0).at(jr)(0,0) == std::complex<double>(3.,5.));
+    }
+    both[2][1][ir] = x;
+    bool rejected = false;
+    try { pair_spinor_rspace_adjoint(both, period); }
+    catch (const std::exception&) { rejected = true; }
+    assert(rejected);
+}
+
 void test_spinor_sector_stabilizers()
 {
     // One s orbital per cell. C2z fixes the on-site block and interchanges
@@ -3230,6 +3287,7 @@ void test_explicit_operation_table_builds_offdiagonal_qstar()
 int main()
 {
     test_spinor_sector_stabilizers();
+    test_spinor_adjoint_pairing();
     test_symmetry_context_saves_fractional_row_operations();
     test_kspace_shell_rotations_use_direct_rotation();
     test_kstar_member_return_lattice_preserves_input_fractional_representative();

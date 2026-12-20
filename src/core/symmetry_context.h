@@ -364,6 +364,12 @@ void project_spinor_sector_seeds(SpinorRSpaceBlocks& channels,
                                  const std::vector<int>& atom_nb,
                                  bool include_antiunitary);
 
+//! Hermitize the expanded static or fixed-tau spinor operator. Each rank
+//! emits its own two half-contributions, summed by the normal additive
+//! redistribution. A missing partner on this rank is not an error.
+void pair_spinor_rspace_adjoint(SpinorRSpaceBlocks& channels,
+                                const Vector3_Order<int>& period);
+
 /*!
  * @brief Rotate one dense atom-pair block between symmetry-related real-space sectors.
  *

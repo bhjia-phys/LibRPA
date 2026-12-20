@@ -1,9 +1,55 @@
 #include "../core/soc_time_reversal.h"
+#include "../core/symmetry_context.h"
+#include <RI/comm/mix/Communicate_Tensors_Map_Judge.h>
+#include <set>
 #include <RI/global/Tensor.h>
 #include <cassert>
 #include <cstdio>
 #include <limits>
 #include <map>
+
+// Emulate two separate producers and request both blocks on every rank.
+// This exercises the same additive redistribution used for the KS rotation.
+static void test_adjoint_redistribution(MPI_Comm comm, int rank, int size)
+{
+    using namespace librpa_int;
+    using Z = std::complex<double>;
+    using Key = std::pair<int, std::array<int,3>>;
+    using BlockMap = std::map<int, std::map<Key, RI::Tensor<Z>>>;
+    const Key jr{1, {1,0,0}}, ir{0, {-1,0,0}};
+    SpinorRSpaceBlocks part;
+    if (rank == 0)
+    {
+        ComplexMatrix x(1,1);
+        x(0,0) = Z(1,3);
+        part[1][0][jr] = x;
+    }
+    if (rank == size - 1)
+    {
+        ComplexMatrix y(1,1);
+        y(0,0) = Z(5,-7);
+        part[2][1][ir] = y;
+    }
+    pair_spinor_rspace_adjoint(part, {3,1,1});
+    const std::set<int> atoms{0,1};
+    for (int ab : {1,2})
+    {
+        BlockMap local;
+        for (const auto& [i, row] : part[ab])
+            for (const auto& [key, value] : row)
+            {
+                RI::Tensor<Z> t({1,1});
+                t.ptr()[0] = value(0,0);
+                local[i][key] = t;
+            }
+        const auto total = RI::Communicate_Tensors_Map_Judge::comm_map2_first(
+            comm, local, atoms, atoms);
+        assert(total.size() == 1);
+        const auto& row = total.at(ab - 1);
+        assert(row.size() == 1);
+        assert(row.at(ab == 1 ? jr : ir).ptr()[0] == Z(3, ab == 1 ? 5 : -5));
+    }
+}
 
 int main(int argc, char **argv)
 {
@@ -12,6 +58,7 @@ int main(int argc, char **argv)
     const auto comm = MPI_COMM_WORLD;
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
+    test_adjoint_redistribution(comm, rank, size);
     using namespace librpa_int::soc_tr;
     using Z = std::complex<double>;
     using Map = std::map<int, std::map<int, RI::Tensor<Z>>>;
