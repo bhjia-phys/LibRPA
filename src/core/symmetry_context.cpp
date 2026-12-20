@@ -2786,11 +2786,12 @@ symmetry_irreducible_sector_t build_symmetry_rspace_irreducible_sector(
     return irreducible_sector;
 }
 
-void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
-                                        const Vector3_Order<int>& period,
-                                        const std::vector<Vector3_Order<int>>& Rlist,
-                                        symmetry_rspace_sector_stars_t& sector_stars,
-                                        std::ostream* log)
+static void collect_sector_stars(const SymmetryContext& ctx,
+                                 const Vector3_Order<int>& period,
+                                 const std::vector<Vector3_Order<int>>& Rlist,
+                                 symmetry_rspace_sector_stars_t& sector_stars,
+                                 std::ostream* log,
+                                 symmetry_rspace_sector_stars_t* stabilizers)
 {
     if (ctx.irreducible_sector.empty() || ctx.rspace_operations.empty())
     {
@@ -2884,6 +2885,14 @@ void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
                     continue;
                 }
 
+                // Collect *all* operations fixing the seed, before covered
+                // removes repeated routes to the same output. In particular,
+                // a grey group has both the identity and pure time reversal.
+                if (stabilizers && full_I == ir_pair.first && full_J == ir_pair.second &&
+                    full_R == ir_R)
+                    (*stabilizers)[ir_pair][ir_R].push_back(
+                        {static_cast<int>(isym), ir_pair, ir_R, operation_id});
+
                 saw_duplicate_member = saw_duplicate_member || is_duplicate;
                 if (covered.insert(full_key).second)
                 {
@@ -2925,6 +2934,15 @@ void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
                << ctx.count_irreducible_blocks() << " irreducible blocks (" << covered.size()
                << " unique full {atom pair, R} blocks)\n";
     }
+}
+
+void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
+                                        const Vector3_Order<int>& period,
+                                        const std::vector<Vector3_Order<int>>& Rlist,
+                                        symmetry_rspace_sector_stars_t& sector_stars,
+                                        std::ostream* log)
+{
+    collect_sector_stars(ctx, period, Rlist, sector_stars, log, nullptr);
 }
 
 ComplexMatrix rotate_symmetry_rspace_block(const SymmetryContext& ctx,
@@ -3032,12 +3050,42 @@ SymmetrySpinOperation resolve_symmetry_rspace_restore_member_spin_operation(
     return restore_op;
 }
 
-std::array<symmetry_rspace_block_map_t, 4> restore_symmetry_spinor_rspace_blocks(
-    const std::array<symmetry_rspace_block_map_t, 4>& channels_ir,
+symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
+    const SymmetryContext& ctx, const PeriodicBoundaryData& pbc)
+{
+    // A legacy spatial table does not establish unbroken time reversal.
+    if (!ctx.available || !ctx.has_explicit_spin_operations || ctx.spin_operations.empty())
+        throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires explicit magnetic operations");
+    validate_symmetry_spin_operations(ctx.spin_operations, ctx.rspace_operations.size());
+    if (pbc.Rlist.empty() || pbc.Rlist.size() != static_cast<std::size_t>(pbc.get_n_cells_bvk()))
+        throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires a complete periodic R grid");
+
+    symmetry_rspace_sector_stars_t targets, stabilizers;
+    collect_sector_stars(ctx, pbc.period, pbc.Rlist, targets, nullptr, &stabilizers);
+    std::size_t covered = 0;
+    for (const auto& [pair, by_R] : targets)
+        for (const auto& [R, members] : by_R)
+        {
+            const auto& group = stabilizers.at(pair).at(R);
+            if (members.empty() || group.size() * members.size() != ctx.spin_operations.size())
+                throw LIBRPA_RUNTIME_ERROR("Incomplete orbit or stabilizer for spinor sector projection");
+            covered += members.size();
+        }
+    if (covered != ctx.atom_to_type.size() * ctx.atom_to_type.size() * pbc.Rlist.size())
+        throw LIBRPA_RUNTIME_ERROR("Incomplete periodic coverage for spinor sector projection");
+    return stabilizers;
+}
+
+namespace
+{
+enum class SectorAction { Expand, SpatialAverage, MagneticAverage };
+
+SpinorRSpaceBlocks transform_spinor_sectors(
+    const SpinorRSpaceBlocks& channels_ir,
     const SymmetryContext& ctx,
     const symmetry_rspace_sector_stars_t& sector_stars,
     const std::vector<SpeciesBasisLayout>& wfc_layouts,
-    const std::vector<int>& atom_nb)
+    const std::vector<int>& atom_nb, SectorAction action)
 {
     // Union of the irreducible keys over the four channels. Under a spin
     // mixing operation every channel contributes to every output channel, so
@@ -3083,18 +3131,42 @@ std::array<symmetry_rspace_block_map_t, 4> restore_symmetry_spinor_rspace_blocks
             return jr_iter == i_iter->second.end() ? nullptr : &jr_iter->second;
         };
 
-        for (const auto& restore_member : pair_iter->second.at(ir_R))
+        const auto& members = pair_iter->second.at(ir_R);
+        const auto eligible = [&](const SymmetryRSpaceRestoreMember& member)
         {
+            return action != SectorAction::SpatialAverage ||
+                   !symmetry_rspace_restore_member_is_antiunitary(ctx, member);
+        };
+        const bool average = action != SectorAction::Expand;
+        const auto count = average ? std::count_if(members.begin(), members.end(), eligible) : 1;
+        if (!count)
+            throw LIBRPA_RUNTIME_ERROR("Missing spinor stabilizer operations");
+        for (const auto& restore_member : members)
+        {
+            if (!eligible(restore_member)) continue;
+            if (average && (restore_member.full_atom_pair != atpair_t{ir_I, ir_J} ||
+                            !(restore_member.full_R == ir_R) ||
+                            restore_member.operation_id == SymmetryRSpaceRestoreMember::kOperationIdNone))
+                throw LIBRPA_RUNTIME_ERROR("Non-stabilizing operation in spinor sector average");
             const auto& op =
                 resolve_symmetry_rspace_restore_member_spin_operation(ctx, restore_member);
             const int full_I = static_cast<int>(restore_member.full_atom_pair.first);
             const int full_J = static_cast<int>(restore_member.full_atom_pair.second);
             const std::array<int, 3> full_R{
                 restore_member.full_R.x, restore_member.full_R.y, restore_member.full_R.z};
-            const auto scatter = [&channels_full, full_I, full_J, &full_R](
+            const auto scatter = [&channels_full, full_I, full_J, &full_R, average, count](
                                      std::size_t channel, ComplexMatrix&& block)
             {
                 auto& target = channels_full[channel][full_I][{full_J, full_R}];
+                if (average)
+                {
+                    // Missing channels are zero. Always normalize by the whole
+                    // stabilizer, not by the number of supplied spin blocks.
+                    block *= 1.0 / static_cast<double>(count);
+                    if (target.nr) target += block;
+                    else target = std::move(block);
+                    return;
+                }
                 if (target.nr != 0)
                 {
                     throw LIBRPA_RUNTIME_ERROR(
@@ -3154,6 +3226,25 @@ std::array<symmetry_rspace_block_map_t, 4> restore_symmetry_spinor_rspace_blocks
         }
     }
     return channels_full;
+}
+} // namespace
+
+void project_spinor_sector_seeds(SpinorRSpaceBlocks& channels, const SymmetryContext& ctx,
+                                 const symmetry_rspace_sector_stars_t& stabilizers,
+                                 const std::vector<SpeciesBasisLayout>& layouts,
+                                 const std::vector<int>& atom_nb, bool include_antiunitary)
+{
+    channels = transform_spinor_sectors(channels, ctx, stabilizers, layouts, atom_nb,
+        include_antiunitary ? SectorAction::MagneticAverage : SectorAction::SpatialAverage);
+}
+
+SpinorRSpaceBlocks restore_symmetry_spinor_rspace_blocks(
+    const SpinorRSpaceBlocks& channels_ir, const SymmetryContext& ctx,
+    const symmetry_rspace_sector_stars_t& sector_stars,
+    const std::vector<SpeciesBasisLayout>& wfc_layouts, const std::vector<int>& atom_nb)
+{
+    return transform_spinor_sectors(channels_ir, ctx, sector_stars, wfc_layouts, atom_nb,
+                                    SectorAction::Expand);
 }
 
 void validate_spin_operations_for_storage(

@@ -346,6 +346,24 @@ void build_symmetry_rspace_sector_stars(
     symmetry_rspace_sector_stars_t& sector_stars,
     std::ostream* log = nullptr);
 
+//! Four spin channels in bra-major order. Use the projector only for static
+//! or imaginary-time bilinears, never for a single positive frequency.
+using SpinorRSpaceBlocks = std::array<symmetry_rspace_block_map_t, 4>;
+
+//! Collect the operations fixing each representative, including spin-only
+//! actions. The unique targets used for expansion are not changed.
+symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
+    const SymmetryContext& ctx, const PeriodicBoundaryData& pbc);
+
+//! Average each irreducible block over its stabilizer before unique expansion.
+//! Excluding antiunitary operations is useful as a spatial-only control.
+void project_spinor_sector_seeds(SpinorRSpaceBlocks& channels,
+                                 const SymmetryContext& ctx,
+                                 const symmetry_rspace_sector_stars_t& stabilizers,
+                                 const std::vector<SpeciesBasisLayout>& layouts,
+                                 const std::vector<int>& atom_nb,
+                                 bool include_antiunitary);
+
 /*!
  * @brief Rotate one dense atom-pair block between symmetry-related real-space sectors.
  *

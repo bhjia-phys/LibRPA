@@ -2124,6 +2124,94 @@ void test_rspace_restore_member_spin_operation_resolution()
     assert(threw);
 }
 
+void test_spinor_sector_stabilizers()
+{
+    // One s orbital per cell. C2z fixes the on-site block and interchanges
+    // the two neighbouring cells.
+    PeriodicBoundaryData pbc;
+    pbc.set_period(3, 1, 1);
+    const Matrix3 lattice(1,0,0, 0,1,0, 0,0,1);
+    const auto rot = make_row_symmetry_operation({-1,0,0, 0,-1,0, 0,0,1});
+    const std::vector<SpeciesBasisLayout> layouts{{"X", {0}}};
+    const std::vector<int> sizes{1};
+    const std::pair<int, std::array<int, 3>> origin{0, {0,0,0}};
+    const auto make_context = [&](bool grey, bool reverse)
+    {
+        SymmetryContext ctx;
+        ctx.set_crystal_structure(lattice, lattice, {{0,0}}, {{0,{0.0,0.0,0.0}}});
+        ctx.basis_convention = {-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL,
+                                LIBRPA_RSH_COEFF_1_M, LIBRPA_RSH_COEFF_1_M};
+        ctx.set_rspace_operations({SpaceGroupSymOp::IDENTITY, rot});
+        SymmetrySpinOperation id, c2;
+        c2.spatial_id = 1;
+        c2.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+        std::vector<SymmetrySpinOperation> ops{id, c2};
+        if (reverse) std::swap(ops[0], ops[1]);
+        ctx.set_symmetry_spin_operations(ops, grey);
+        ctx.build_rsh_rotations(ctx.basis_convention, 0);
+        ctx.irreducible_sector = build_symmetry_rspace_irreducible_sector(ctx, pbc.Rlist);
+        ctx.ensure_operation_metadata();
+        ctx.set_available();
+        build_symmetry_rspace_sector_stars(ctx, pbc.period, pbc.Rlist, ctx.rspace_sector_stars);
+        return ctx;
+    };
+    SpinorRSpaceBlocks input;
+    for (int ab = 0; ab < 4; ++ab)
+    {
+        ComplexMatrix x(1,1);
+        x(0,0) = {2.*ab + 1., 2.*ab + 2.};
+        input[ab][0][origin] = x;
+    }
+    const auto entry = [&](const SpinorRSpaceBlocks& x, int ab)
+    {
+        return x[ab].at(0).at(origin)(0,0);
+    };
+    for (bool reverse : {false, true})
+    {
+        const auto ctx = make_context(true, reverse);
+        const auto plan = build_spinor_sector_stabilizers(ctx, pbc);
+        const auto& groups = plan.at({0,0});
+        assert(groups.size() == 2);
+        assert(groups.at({0,0,0}).size() == 4);
+        for (const auto& [R, group] : groups)
+            assert(group.size() * ctx.rspace_sector_stars.at({0,0}).at(R).size() == 4);
+
+        // One route per target alone leaves a forbidden spin-flip component.
+        const auto raw = restore_symmetry_spinor_rspace_blocks(
+            input, ctx, ctx.rspace_sector_stars, layouts, sizes);
+        assert(std::abs(entry(raw,1)) > 4.);
+        auto spatial = input;
+        project_spinor_sector_seeds(spatial, ctx, plan, layouts, sizes, false);
+        assert(std::abs(entry(spatial,1)) < 1e-12 && std::abs(entry(spatial,2)) < 1e-12);
+        assert(std::abs(entry(spatial,0) - entry(input,0)) < 1e-12);
+        auto projected = input;
+        project_spinor_sector_seeds(projected, ctx, plan, layouts, sizes, true);
+        assert(std::abs(entry(projected,0) - std::complex<double>(4.,-3.)) < 1e-12);
+        assert(std::abs(entry(projected,3) - std::complex<double>(4., 3.)) < 1e-12);
+        assert(std::abs(entry(projected,1)) < 1e-12 && std::abs(entry(projected,2)) < 1e-12);
+        auto twice = projected;
+        project_spinor_sector_seeds(twice, ctx, plan, layouts, sizes, true);
+        for (int ab = 0; ab < 4; ++ab)
+            assert(std::abs(entry(projected,ab) - entry(twice,ab)) < 1e-12);
+        auto sparse = input;
+        sparse[3].clear();
+        project_spinor_sector_seeds(sparse, ctx, plan, layouts, sizes, true);
+        assert(std::abs(entry(sparse,3) - std::complex<double>(0.5,-1.)) < 1e-12);
+    }
+    // A magnetic group without pure time reversal preserves spin polarization.
+    auto magnetic = make_context(false, false);
+    auto polarized = input;
+    project_spinor_sector_seeds(polarized, magnetic,
+        build_spinor_sector_stabilizers(magnetic, pbc), layouts, sizes, true);
+    assert(std::abs(entry(polarized,0) - entry(input,0)) < 1e-12);
+    assert(std::abs(entry(polarized,3) - entry(input,3)) < 1e-12);
+    magnetic.has_explicit_spin_operations = false;
+    bool rejected = false;
+    try { (void)build_spinor_sector_stabilizers(magnetic, pbc); }
+    catch (const std::exception&) { rejected = true; }
+    assert(rejected);
+}
+
 /*!
  * Test matrix #8: collinear spin-space group of an AFM chain without SOC.
  * The non-trivial operation is a spin flip combined with a half-cell
@@ -3141,6 +3229,7 @@ void test_explicit_operation_table_builds_offdiagonal_qstar()
 
 int main()
 {
+    test_spinor_sector_stabilizers();
     test_symmetry_context_saves_fractional_row_operations();
     test_kspace_shell_rotations_use_direct_rotation();
     test_kstar_member_return_lattice_preserves_input_fractional_representative();

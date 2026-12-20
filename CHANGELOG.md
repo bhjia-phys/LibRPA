@@ -35,6 +35,10 @@
 
 ### Added
 
+- Added a spinor real-space stabilizer average for explicit magnetic
+  groups. It retains all operations that fix an irreducible block while
+  keeping one independent restore route per output block.
+
 - QSGW can use shortest atom-pair images for the sampled correction
   in H(R) export and live velocities with `qsgw_hr_atom_pair_images`.
   The default preserves the original cell-based interpolation. Live
