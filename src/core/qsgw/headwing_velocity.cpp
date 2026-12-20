@@ -111,6 +111,83 @@ double localized_hermiticity_error(const LocalizedMatrix& blocks, const int n)
     return result;
 }
 
+// A column of the panel is one matrix element sampled on the whole
+// k or R grid. Apply all phase factors to a tile with one complex GEMM.
+// A large system falls back to the original streaming sum. Bounds are
+// on extra work storage, in addition to the original checked input.
+template<class Weight>
+std::vector<Matz> mesh_transform(const std::vector<const Matz*>& input, std::size_t rows,
+                                 int n, const Weight& weight)
+{
+    constexpr std::size_t phases = (16u << 20) / sizeof(cplxdb);
+    constexpr std::size_t scratch = (32u << 20) / sizeof(cplxdb);
+    constexpr std::size_t result_limit = (256u << 20) / sizeof(cplxdb);
+    if (n <= 0 || rows < 2 || input.size() < 2 || input.size() > phases / rows ||
+        rows > result_limit / n / n)
+        return {};
+    const int width = static_cast<int>(std::min<std::size_t>(2048, scratch / (rows + input.size())));
+    if (width <= 0) return {};
+    const int elements = n * n;
+    const int sources = static_cast<int>(input.size());
+    const int targets = static_cast<int>(rows);
+    Matz weights(targets, sources, MAJOR::ROW);
+    for (int row = 0; row < targets; ++row)
+        for (int col = 0; col < sources; ++col) weights(row, col) = weight(row, col);
+    std::vector<Matz> result;
+    result.reserve(rows);
+    for (int i = 0; i < targets; ++i) result.emplace_back(n, n, MAJOR::ROW);
+    for (int begin = 0; begin < elements; begin += width)
+    {
+        const int count = std::min(width, elements - begin);
+        Matz values(sources, count, MAJOR::ROW);
+#pragma omp parallel for schedule(static) if (sources * count >= 65536)
+        for (int j = 0; j < sources; ++j)
+        {
+            const auto& block = *input[j];
+            auto* dest = values.ptr() + j * count;
+            if (block.is_row_major())
+                std::copy_n(block.ptr() + begin, count, dest);
+            else
+                for (int i = 0; i < count; ++i)
+                    dest[i] = block((begin + i) / n, (begin + i) % n);
+        }
+        auto sums = weights * values;
+        sums.swap_to_row_major();
+#pragma omp parallel for schedule(static) if (targets * count >= 65536)
+        for (int i = 0; i < targets; ++i)
+            std::copy_n(sums.ptr() + i * count, count, result[i].ptr() + begin);
+    }
+    return result;
+}
+
+// All blocks have already passed FourierSum's dimension and finiteness checks.
+std::vector<Matz> forward_mesh(const LocalizedMatrix& input,
+                               const std::vector<Vector3_Order<double>>& kpoints, int n)
+{
+    std::vector<const Matz*> blocks;
+    std::vector<Vector3_Order<int>> cells;
+    for (const auto& [r, block] : input)
+    {
+        blocks.push_back(&block);
+        cells.push_back(r);
+    }
+    return mesh_transform(blocks, kpoints.size(), n,
+        [&](int i, int j) { return phase(kpoints[i], cells[j]); });
+}
+
+std::vector<Matz> inverse_mesh(const std::vector<Matz>& samples,
+                               const std::vector<Vector3_Order<double>>& kpoints,
+                               const Vector3_Order<int>& period, int n)
+{
+    std::vector<const Matz*> blocks;
+    for (const auto& block : samples) blocks.push_back(&block);
+    return mesh_transform(blocks, kpoints.size(), n, [&](int i, int j)
+    {
+        const Vector3_Order<int> r(i / period.z / period.y, (i / period.z) % period.y, i % period.z);
+        return std::conj(phase(kpoints[j], r)) / static_cast<double>(kpoints.size());
+    });
+}
+
 std::vector<int> images(const int index, const int size)
 {
     if (size % 2 == 0 && index == size / 2) return {-size / 2, size / 2};
@@ -196,9 +273,10 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
     }
 
     const localized_operator::FourierSum metric_sum(operators.overlap, n);
-    std::vector<Matz> overlap;
-    for (const auto& k : kpoints)
-        overlap.push_back(complete_hermitian_upper(metric_sum.evaluate(k, lattice)));
+    auto overlap = forward_mesh(operators.overlap, kpoints, n);
+    if (overlap.empty())
+        for (const auto& k : kpoints) overlap.push_back(metric_sum.evaluate(k, lattice));
+    for (auto& matrix : overlap) matrix = complete_hermitian_upper(matrix);
     HamiltonianReconstructionResult result;
     result.hamiltonian.resize(reference.get_n_spins());
     for (int spin = 0; spin < reference.get_n_spins(); ++spin)
@@ -207,6 +285,7 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
         std::vector<Matz> correction;
         auto& hr = result.hamiltonian[spin];
         std::optional<localized_operator::FourierSum> native_sum;
+        std::vector<Matz> native_mesh;
         if (preserve_native)
         {
             const auto& native = operators.native_dft_hamiltonian[spin];
@@ -217,6 +296,7 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
                 result.native_dft_hermiticity_residual_ha, localized_hermiticity_error(native, n));
             if (result.native_dft_hermiticity_residual_ha > 1e-9)
                 throw std::runtime_error("QSGW native DFT Hamiltonian violates H(R)=H(-R)^dagger");
+            native_mesh = forward_mesh(native, kpoints, n);
             // Matz has shared ordinary-copy storage: own every output block.
             for (const auto& [r, block] : native)
             {
@@ -253,8 +333,8 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
             h.push_back(dual * current_hamiltonian.at(spin).at(ik) * transpose(dual, true));
             if (preserve_native)
             {
-                const Matz native =
-                    native_sum->evaluate(kpoints[ik], lattice);
+                const Matz native = native_mesh.empty()
+                    ? native_sum->evaluate(kpoints[ik], lattice) : native_mesh[ik];
                 Matz frame_error = transpose(u, true) * native * u;
                 for (int band = 0; band < n; ++band)
                     frame_error(band, band) -= reference.get_eigenvals().at(spin)(ik, band);
@@ -266,22 +346,30 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
         if (result.native_dft_reference_residual_ha > 1e-4 / HA2EV)
             throw std::runtime_error(
                 "QSGW native DFT Hamiltonian does not match the immutable reference on the mesh");
+        native_mesh.clear();
         const auto& samples = preserve_native ? correction : h;
+        auto bvk = inverse_mesh(samples, kpoints, period, n);
         for (int ix = 0; ix < period.x; ++ix)
             for (int iy = 0; iy < period.y; ++iy)
                 for (int iz = 0; iz < period.z; ++iz)
                 {
                     const auto xs = images(ix, period.x), ys = images(iy, period.y),
                                zs = images(iz, period.z);
-                    Matz block = zero_matrix(n);
                     const Vector3_Order<int> residue(ix, iy, iz);
-                    for (int ik = 0; ik < nk; ++ik)
+                    Matz block;
+                    if (bvk.empty())
                     {
-                        const cplxdb weight =
-                            std::conj(phase(kpoints[ik], residue)) / static_cast<double>(nk);
-                        for (std::size_t j = 0; j < block.size(); ++j)
-                            block.ptr()[j] += weight * samples[ik].ptr()[j];
+                        block = zero_matrix(n);
+                        for (int ik = 0; ik < nk; ++ik)
+                        {
+                            const cplxdb weight =
+                                std::conj(phase(kpoints[ik], residue)) / static_cast<double>(nk);
+                            for (std::size_t j = 0; j < block.size(); ++j)
+                                block.ptr()[j] += weight * samples[ik].ptr()[j];
+                        }
                     }
+                    else
+                        block = std::move(bvk[(ix * period.y + iy) * period.z + iz]);
                     if (!center_rows.empty())
                     {
                         for (const auto& [from, rows] : center_rows)
@@ -318,10 +406,13 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
                                     found->second += image;
                             }
                 }
+        bvk.clear();
         const localized_operator::FourierSum roundtrip(hr, n);
+        const auto recovered = forward_mesh(hr, kpoints, n);
         for (int ik = 0; ik < nk; ++ik)
         {
-            const Matz reconstructed = roundtrip.evaluate(kpoints[ik], lattice);
+            const Matz reconstructed = recovered.empty()
+                ? roundtrip.evaluate(kpoints[ik], lattice) : recovered[ik];
             result.fourier_roundtrip_residual_ha = std::max(result.fourier_roundtrip_residual_ha,
                                                             maximum_entry(reconstructed - h[ik]));
         }
