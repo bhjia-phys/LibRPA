@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -1968,6 +1969,59 @@ void test_rectangular_auxiliary_q_restore_with_reciprocal_gauge()
     input.emplace(pbc.klist[2], expected);
     const auto checked = restore_symmetry_rectangular_q_map(input, pbc, view, context, left, right);
     for (int i = 0; i < expected.size; ++i) assert(checked.at(pbc.klist[2]).c[i] == expected.c[i]);
+    // Missing members must be built without taking ownership of a representative
+    // before its last consumer. A complete grid must retain the supplied buffers.
+    auto partial = input;
+    partial.erase(pbc.klist[2]);
+    const auto* representative = partial.at(pbc.klist[1]).c;
+    ensure_symmetry_rectangular_q_map(partial, pbc, view, context, left, right);
+    assert(partial.size() == 3 && partial.at(pbc.klist[1]).c == representative);
+    assert_matrix_close(partial.at(pbc.klist[2]), expected);
+    const auto* supplied = partial.at(pbc.klist[2]).c;
+    ensure_symmetry_rectangular_q_map(partial, pbc, view, context, left, right);
+    assert(partial.at(pbc.klist[1]).c == representative);
+    assert(partial.at(pbc.klist[2]).c == supplied);
+    assert_matrix_close(partial.at(pbc.klist[2]), expected);
+
+    // The tolerance comparator can accept a key that is not the canonical output key.
+    auto displaced = input;
+    auto last = displaced.extract(pbc.klist[2]);
+    last.key().x += 1e-12;
+    displaced.insert(std::move(last));
+    assert(displaced.find(pbc.klist[2])->first.x != pbc.klist[2].x);
+    ensure_symmetry_rectangular_q_map(displaced, pbc, view, context, left, right);
+    assert(displaced.find(pbc.klist[2])->first.x == pbc.klist[2].x);
+    assert_matrix_close(displaced.at(pbc.klist[2]), expected);
+
+    // Reject a bad last member without partially consuming the preceding buffers.
+    const auto require_rejection = [&](const SymmetryQPointView& bad)
+    {
+        bool failed = false;
+        try
+        {
+            ensure_symmetry_rectangular_q_map(partial, pbc, bad, context, left, right);
+        }
+        catch (const std::runtime_error&)
+        {
+            failed = true;
+        }
+        assert(failed && partial.size() == 3);
+        assert(partial.at(pbc.klist[1]).c == representative);
+        assert(partial.at(pbc.klist[2]).c == supplied);
+        assert_matrix_close(partial.at(pbc.klist[1]), source);
+    };
+    auto duplicate = view;
+    duplicate.members.at(pbc.klist[1]).push_back(pbc.klist[2]);
+    require_rejection(duplicate);
+    auto missing = view;
+    missing.members.at(pbc.klist[1]).pop_back();
+    require_rejection(missing);
+    partial.at(pbc.klist[2])(1, 0) += 0.01;
+    require_rejection(view);
+    partial.at(pbc.klist[2])(1, 0) = std::numeric_limits<double>::quiet_NaN();
+    require_rejection(view);
+    assert(std::isnan(partial.at(pbc.klist[2])(1, 0).real()));
+
     input.at(pbc.klist[2])(1, 0) += 0.01;
     bool rejected = false;
     try

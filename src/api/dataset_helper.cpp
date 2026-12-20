@@ -341,7 +341,7 @@ static void initialize_ds_chi0_impl(Dataset &ds, const LibrpaOptions &opts, bool
     {
         const auto view = build_symmetry_qpoint_view(ds.symmetry_context, ds.pbc, true);
         if (view.restore_mode == SymmetryQPointRestoreMode::FULL_CRYSTAL)
-            ds.sinvS = restore_symmetry_rectangular_q_map(
+            ensure_symmetry_rectangular_q_map(
                 ds.sinvS, ds.pbc, view, ds.symmetry_context, ds.basis_aux_shrink, ds.basis_aux);
     }
     const AtomicBasis &chi0_aux_basis =

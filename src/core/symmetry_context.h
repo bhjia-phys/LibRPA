@@ -271,6 +271,12 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
     const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
     const AtomicBasis& right);
 
+// Check the entire q grid before reusing existing buffers or adding missing images.
+void ensure_symmetry_rectangular_q_map(
+    std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+    const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
+    const AtomicBasis& right);
+
 ComplexMatrix rotate_symmetry_kspace_matrix(const SymmetryContext& ctx,
                                           const std::vector<SpeciesBasisLayout>& layouts,
                                           const SymmetryKStarMember& member,

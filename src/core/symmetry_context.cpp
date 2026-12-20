@@ -2577,10 +2577,12 @@ static ComplexMatrix rotate_rectangular_coefficients(const ComplexMatrix& left,
     return result;
 }
 
-std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_map(
-    const std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+using RectangularQMap = std::map<Vector3_Order<double>, ComplexMatrix>;
+
+static void restore_rectangular_q_map_impl(
+    const RectangularQMap& input, const PeriodicBoundaryData& pbc,
     const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
-    const AtomicBasis& right)
+    const AtomicBasis& right, RectangularQMap& output)
 {
     const auto left_layouts = left.build_species_basis_layouts(context.atom_to_type);
     const auto right_layouts = right.build_species_basis_layouts(context.atom_to_type);
@@ -2602,7 +2604,10 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
                                                             right_counts, source,
                                                             member.time_reversal, &target)};
     };
-    std::map<Vector3_Order<double>, ComplexMatrix> result;
+    RectangularQMap result;
+    // Only move buffers after every star has passed. Representatives may still be read
+    // later, and an invalid map must leave the dataset untouched.
+    std::vector<std::pair<ComplexMatrix*, ComplexMatrix*>> retained;
     for (const auto& q : view.representatives)
     {
         const Vector3_Order<double> fractional{pbc.latvec * q};
@@ -2652,6 +2657,9 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
                 transformations(*target_member, star.k_ibz, actual_target_fractional);
             auto restored = rotate_rectangular_coefficients(a, canonical, b);
             if (target_member->time_reversal) restored = conj(restored);
+            const auto [destination, inserted] = result.try_emplace(*key);
+            if (!inserted)
+                throw LIBRPA_RUNTIME_ERROR("rectangular q restore has a duplicate target");
             const auto original = match(input, target_fractional);
             if (original != input.end())
             {
@@ -2659,27 +2667,58 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
                 if (original->second.nr != restored.nr || original->second.nc != restored.nc)
                     throw LIBRPA_RUNTIME_ERROR(
                         "rectangular q restore has inconsistent input dimensions");
+                int invalid = 0;
+#pragma omp parallel for schedule(static) reduction(max : residual, scale) reduction(| : invalid) if (restored.size >= 65536)
                 for (int i = 0; i < restored.size; ++i)
                 {
-                    residual = std::max(residual, std::abs(restored.c[i] - original->second.c[i]));
-                    scale = std::max(scale, std::abs(original->second.c[i]));
+                    const double error = std::abs(restored.c[i] - original->second.c[i]);
+                    const double magnitude = std::abs(original->second.c[i]);
+                    if (!std::isfinite(error) || !std::isfinite(magnitude)) invalid = 1;
+                    residual = std::max(residual, error);
+                    scale = std::max(scale, magnitude);
                 }
-                if (!std::isfinite(residual) || residual > 2e-7 * scale)
+                if (invalid || residual > 2e-7 * scale)
                     throw LIBRPA_RUNTIME_ERROR(
                         "auxiliary compression violates the supplied q-star symmetry");
-                restored = original->second;
+                // Fractionally equivalent keys can carry different reciprocal gauges.
+                // Keep a buffer only for an exact match to the requested Cartesian key.
+                const auto& k = original->first;
+                if (&input == &output && k.x == key->x && k.y == key->y && k.z == key->z)
+                    retained.emplace_back(&destination->second, &output.at(k));
+                else
+                    destination->second = original->second;
+                continue;
             }
             for (int i = 0; i < restored.size; ++i)
                 if (!std::isfinite(restored.c[i].real()) || !std::isfinite(restored.c[i].imag()))
                     throw LIBRPA_RUNTIME_ERROR(
                         "rectangular q restore contains non-finite coefficients");
-            if (!result.emplace(*key, std::move(restored)).second)
-                throw LIBRPA_RUNTIME_ERROR("rectangular q restore has a duplicate target");
+            destination->second = std::move(restored);
         }
     }
     if (result.size() != pbc.get_n_cells_bvk())
         throw LIBRPA_RUNTIME_ERROR("rectangular q restore does not cover the full grid");
+    if (retained.size() == result.size() && input.size() == result.size()) return;
+    for (const auto& buffers : retained) *buffers.first = std::move(*buffers.second);
+    output.swap(result);
+}
+
+std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_map(
+    const std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+    const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
+    const AtomicBasis& right)
+{
+    RectangularQMap result;
+    restore_rectangular_q_map_impl(input, pbc, view, context, left, right, result);
     return result;
+}
+
+void ensure_symmetry_rectangular_q_map(
+    std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+    const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
+    const AtomicBasis& right)
+{
+    restore_rectangular_q_map_impl(input, pbc, view, context, left, right, input);
 }
 
 ComplexMatrix rotate_symmetry_kspace_matrix(const SymmetryContext& ctx,
