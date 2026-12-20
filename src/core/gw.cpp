@@ -2115,16 +2115,21 @@ void G0W0::build_spacetime(
 #ifdef LIBRPA_USE_LIBGDLA
             if (check_soc_pair)
             {
-                real_wc = soc_tr::real_interaction(comm_h.comm, Wc_libri);
-                if (!real_wc && periodic_gdla && gw_gdla_cplx)
+                if (periodic_gdla && gw_gdla_cplx)
                 {
                     const auto check = soc_tr::screened_reality(
                         comm_h.comm, Wc_libri, natom, pbc.period_array, libri_threshold_Wc);
-                    real_wc = check.unique && check.kept.fits();
+                    // Preserve the unscreened fallback on aliases and unsupported layouts.
+                    real_wc = check.unique ? (check.raw.fits() || check.kept.fits())
+                                           : soc_tr::real_interaction(comm_h.comm, Wc_libri);
                     global::ofs_myid << "SOC TR screened Wc tau=" << itau + 1
                                      << " unique=" << check.unique << " imag=" << check.kept.error
-                                     << " peak=" << check.kept.scale << " reuse=" << real_wc << "\n";
+                                     << " peak=" << check.kept.scale << " reuse=" << real_wc
+                                     << " raw_imag=" << check.raw.error << " raw_peak=" << check.raw.scale
+                                     << " retained=" << check.retained << " tiles=" << check.tiles << "\n";
                 }
+                else
+                    real_wc = soc_tr::real_interaction(comm_h.comm, Wc_libri);
                 global::ofs_myid << "SOC TR Wc tau=" << itau + 1 << " real=" << real_wc << "\n";
             }
             if (gw_gdla_cplx)

@@ -76,6 +76,22 @@ static void test_screened_reality(MPI_Comm comm, int rank, int size)
         w[0][b].ptr()[1] = {0, 0};
     }
     assert(!real_interaction(comm, w) && accepted());
+    const auto split = screened_reality(comm, w, 2, {3, 2, 1}, 1.e-4);
+    assert(split.tiles == 2 && split.retained == 1 && split.unique);
+    assert(split.raw.error == 1.e-4 && split.raw.scale == 2.e-4 && !split.raw.fits());
+    assert(split.kept.error == 0 && split.kept.scale == split.raw.scale && split.kept.fits());
+    double peak = 0, reference = 0;
+    for (double scale : {1.e-300, 1.e-5, 1., 1.e200})
+        for (int i = -100; i <= 100; ++i)
+        {
+            const Z z{scale * i, scale * (i % 17)};
+            assert(update_peak(z, peak));
+            reference = std::max(reference, std::abs(z));
+            assert(peak == reference);
+        }
+    assert(!update_peak({std::numeric_limits<double>::infinity(), 0.}, peak));
+    assert(!update_peak({0., std::numeric_limits<double>::quiet_NaN()}, peak));
+    assert(!update_peak({std::numeric_limits<double>::max(), std::numeric_limits<double>::max()}, peak));
     assert(!accepted(0) && !accepted(1000000) && !accepted(2, -1));
     if (size > 1)
     {
