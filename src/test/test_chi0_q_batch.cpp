@@ -197,6 +197,48 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool d
                 }
         }
     }
+    // Partial, sparse complex R blocks. Compare the fused path against an
+    // independent direct sum followed by the separately checked projection.
+    ComplexBlocks raw;
+    QBlocks projected, direct;
+    for (const auto &[i, j] : pairs)
+    {
+        for (const auto &q : qs) direct[q][i][j].create(large[i], large[j]);
+        if (i == 1) continue;
+        for (int r = j; r < 3; ++r)
+        {
+            auto data = std::make_shared<std::valarray<Z>>(large[i] * large[j]);
+            for (int a = 0; a < int(large[i]); ++a)
+                for (int b = 0; b < int(large[j]); ++b)
+                {
+                    const Z value{sample(i, j, r, a, b), .09 * a - .23 * b + .12 * r + .03};
+                    (*data)[a * large[j] + b] = value;
+                    for (const auto &q : qs)
+                    {
+                        const auto &v = cells[r];
+                        const double arg = q.x * (v[0] + .32 * v[1] - .1 * v[2]) +
+                                           q.y * (.23 * v[0] + 1.2 * v[1] + .4 * v[2]) +
+                                           q.z * v[2];
+                        direct[q][i][j](a, b) += value * std::polar(1., TWO_PI * arg);
+                    }
+                }
+            raw[i][{j, cells[r]}] = RI::Tensor<Z>({large[i], large[j]}, data);
+        }
+    }
+    assert(!transform_spinor(raw, qs, pairs, lat, u, large, small, grid, grid.myid == 0 ? 1 : 0,
+                             projected, device));
+    assert(projected.empty());
+    assert(transform_spinor(raw, qs, pairs, lat, u, large, small, grid, 0, projected, device));
+    assert(shrink(direct, qs, u, large, small, grid, 0, device));
+    for (const auto &q : qs)
+        for (const auto &[i, j] : pairs)
+        {
+            const auto &v = projected.at(q).at(i).at(j);
+            const auto &ref = direct.at(q).at(i).at(j);
+            assert(v.nr == ref.nr && v.nc == ref.nc);
+            for (int a = 0; a < v.size; ++a) assert(std::abs(v.c[a] - ref.c[a]) < 2.e-12);
+        }
+
     // Spinor Fourier output is already complex and spin summed. Neither
     // triangle of a diagonal atom block may be overwritten by its adjoint.
     QBlocks response;

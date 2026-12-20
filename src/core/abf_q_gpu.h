@@ -64,6 +64,24 @@ public:
         return std::unique_ptr<DeviceProjection>(new DeviceProjection(h, n, m, batch, expand));
     }
 
+    // Between projection windows the device arena is idle. Reuse it for a
+    // complex R -> q panel. The row-major product is phase * values, so
+    // column-major DDLA multiplies values^T by phase^T (no conjugation).
+    bool fourier(const Z *phase, const Z *values, Z *out, int nq, int nr, int width)
+    {
+        const std::size_t a = std::size_t(nr) * width, b = std::size_t(nq) * nr;
+        const std::size_t c = std::size_t(nq) * width;
+        if (a + b + c > storage.size()) return false;
+        Z *p = storage.data();
+        copy(p, values, a * sizeof(Z));
+        copy(p + a, phase, b * sizeof(Z));
+        ddla::gemm<Z>(handle, 'N', 'N', width, nq, nr, Z(1), p, width, p + a, nr,
+                      Z(0), p + a + b, width);
+        copy(out, p + a + b, c * sizeof(Z));
+        ddla::DDLA_CHECK(ddla::ddlaSynchronize(handle));
+        return true;
+    }
+
     void run(const Z *const *matrices, const Z *in, Z *out, int count)
     {
         if (!count) return;
@@ -94,6 +112,7 @@ public:
     {
         return {};
     }
+    bool fourier(const Z *, const Z *, Z *, int, int, int) { return false; }
     void run(const Z *const *, const Z *, Z *, int) { throw std::logic_error("No GPU backend"); }
 #endif
 };

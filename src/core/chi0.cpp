@@ -3217,6 +3217,15 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         else global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
                     }
                 }
+                else if (batch_chi0 && gdla_periodic_rpa && qlist.size() < pbc.Rlist.size())
+                {
+                    profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
+                    batched = chi0_q_batch::transform_spinor(
+                        chi0s_IJR, qlist, atpairs_ABF, pbc.latvec, sinvS, abf_Cs,
+                        atbasis_abf, blacs_ctxt_h, collect_max_bytes, chi0_tau_q[tau], device_batch);
+                    profiler.stop("chi0_q_batch");
+                    if (batched) chi0s_IJR.clear();
+                }
 #endif
                 if (!batched)
                 {

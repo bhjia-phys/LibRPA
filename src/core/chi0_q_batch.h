@@ -14,6 +14,7 @@
 #include "../math/matrix3.h"
 #include "../math/real_fft_grid.h"
 #include "../mpi/base_blacs.h"
+#include "../mpi/collective_stage.h"
 #include "../utils/constants.h"
 #include "atomic_basis.h"
 #include "abf_q_gpu.h"
@@ -35,6 +36,7 @@ struct Block
     std::vector<Vector3_Order<int>> cells;
     std::vector<double *> values;
     bool fft = false;
+    std::vector<const Z *> spinor;
 };
 
 // Each source owns complete (I,J) blocks. Within each MPI message q is
@@ -315,6 +317,105 @@ struct Projection
         });
     }
 };
+
+// The spin trace is already complete. Keep both quadratures of each RI
+// tensor and use the actual Cartesian q and lattice vectors, including for
+// partial stars and missing translations. No reality or q -> -q assumption.
+using ComplexBlocks = std::map<int, std::map<libri_types<int, int>::TAC, RI::Tensor<Z>>>;
+
+inline int complex_fourier(const Block &b, int size, const Matrix3 &lat, const Q *qs, int nq,
+                           int stride, Z *send, Z *work, int tile_size, DeviceProjection *gpu)
+{
+    const int nr = static_cast<int>(b.cells.size());
+    if (!nr)
+    {
+        for (int k = 0; k < nq; ++k) std::fill_n(send + k * stride, size, Z{});
+        return 0;
+    }
+    for (int k = 0; k < nq; ++k)
+        for (int r = 0; r < nr; ++r)
+        {
+            const double arg = qs[k] * (b.cells[r] * lat) * TWO_PI;
+            work[k * nr + r] = Z(std::cos(arg), std::sin(arg));
+        }
+    Z *panel = work + nq * nr, *ft = panel + nr * tile_size;
+    int device_panels = 0;
+    for (int e = 0; e < size; e += tile_size)
+    {
+        const int width = std::min(tile_size, size - e);
+#pragma omp parallel for schedule(static) if (nr * width >= 65536)
+        for (int r = 0; r < nr; ++r)
+            std::copy_n(b.spinor[r] + e, width, panel + r * width);
+        if (gpu && gpu->fourier(work, panel, ft, nq, nr, width))
+            ++device_panels;
+        else
+            LapackConnector::gemm('N', 'N', nq, width, nr, Z(1), work, nr, panel, width,
+                                  Z(0), ft, width);
+#pragma omp parallel for schedule(static) if (nq * width >= 65536)
+        for (int k = 0; k < nq; ++k)
+            std::copy_n(ft + k * width, width, send + k * stride + e);
+    }
+    return device_panels;
+}
+
+// Fuse complex R->q with the same distributed shrink used for real inputs.
+// The projection consumes one q window at a time. A rejected plan leaves the
+// input and output untouched so the established FFT/direct path can run.
+inline bool transform_spinor(const ComplexBlocks &input, const std::vector<Q> &qs,
+                             const std::vector<atpair_t> &pairs, const Matrix3 &lat,
+                             const std::map<Q, ComplexMatrix> &u, const AtomicBasis &large,
+                             const AtomicBasis &small, const BlacsCtxtHandler &grid,
+                             std::size_t limit, QBlocks &output, bool device)
+{
+    Projection plan(large, small, grid, false);
+    // At most 16 MiB of host scratch, charged against the q batch limit.
+    // All device temporaries share the existing projection storage.
+    const std::size_t budget = std::min<std::size_t>(16 << 20, limit ? limit / 4 : 16 << 20);
+    const std::size_t max_work = budget / sizeof(Z);
+    int tile_size = 8192;
+    std::size_t nr = 0;
+    auto inspect = [&](std::size_t &) {
+        std::vector<atpair_t> expected;
+        for (auto &b : plan.blocks)
+            if (b.owner == plan.rank)
+            {
+                expected.emplace_back(b.i, b.j);
+                const auto it = input.find(b.i);
+                if (it == input.end()) continue;
+                for (const auto &[key, t] : it->second)
+                    if (key.first == b.j)
+                    {
+                        if (!t.data || t.data->size() != large[b.i] * large[b.j]) return false;
+                        b.cells.emplace_back(key.second);
+                        b.spinor.push_back(t.ptr());
+                    }
+                nr = std::max(nr, b.cells.size());
+            }
+        if (expected != pairs || nr > 65536 || nr * qs.size() >= max_work) return false;
+        tile_size = std::min<std::size_t>(tile_size, (max_work - nr * qs.size()) / (nr + qs.size()));
+        return tile_size > 0;
+    };
+    if (!plan.prepare(qs, u, limit, device, inspect, budget)) return false;
+    std::vector<Z> work;
+    collective_all_stage(grid.comm_h(), "SOC Fourier panel", [&] {
+        if (nr) work.resize(nr * plan.cap + (nr + plan.cap) * tile_size);
+    });
+    int device_panels = 0;
+    auto pack = [&](int begin, int count, Z *send) {
+        collective_all_stage(grid.comm_h(), "SOC Fourier transform", [&] {
+            for (const auto &b : plan.blocks)
+                if (b.owner == plan.rank)
+                    device_panels += complex_fourier(
+                        b, large[b.i] * large[b.j], lat, qs.data() + begin, count,
+                        plan.input.size[plan.rank], send + b.input_offset, work.data(),
+                        tile_size, plan.gpu.get());
+        });
+    };
+    plan.project_response(qs, output, pack);
+    global::ofs_myid << "chi0 q batch: spinor Fourier and shrink, capacity=" << plan.cap
+                     << " device panels=" << device_panels << " GPU=" << bool(plan.gpu) << "\n";
+    return true;
+}
 
 // The SOC Fourier transform has already included the spin trace. Pack its
 // complex q blocks directly, without a second phase or spin factor. Each
