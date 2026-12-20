@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <limits>
@@ -981,14 +982,22 @@ void Task::run()
     HartreeGrid delta_hartree_ao, delta_hartree_path;
     double density_delta_frobenius = 0.0;
     const bool inner = controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner;
+    int owner_density = 0;
+    if (inner && dataset->comm_h.nprocs > 1)
+    {
+        const char* option = std::getenv("LIBRPA_HARTREE_K_OWNER");
+        const int request = option && option[0] == '1' && !option[1];
+        dataset->comm_h.allreduce(&request, &owner_density, 1, MPI_MIN);
+        if (owner_density && dataset->comm_h.is_root())
+            lib_printf("QSGW Hartree: k-owner density, synchronize accepted eigenpairs only\n");
+    }
     const auto band_field = [&](const HartreeGrid& mesh)
     {
         return interpolate_hartree(dataset->basis_wfc, dataset->pbc, mesh, dataset->kfrac_band_list,
                                    hartree_remap);
     };
-    const auto evaluate_hartree = [&](const HartreeKernel& kernel)
+    const auto evaluate_hartree = [&](const HartreeKernel& kernel, std::vector<Matz> density)
     {
-        auto density = dataset->build_hartree_density();
         double norm2 = 0.0;
         for (std::size_t k = 0; k != density.size(); ++k)
             for (std::size_t n = 0; n != density[k].size(); ++n)
@@ -1402,7 +1411,7 @@ void Task::run()
     };
     if (controls_.qsgw_update_hartree)
     {
-        auto mesh = evaluate_hartree({});
+        auto mesh = evaluate_hartree({}, dataset->build_hartree_density());
         collective_root_stage(dataset->comm_h, "QSGW entering Hartree projection",
                               [&] { install_hartree(std::move(mesh)); });
     }
@@ -1610,23 +1619,31 @@ void Task::run()
         auto trial_ks = delta_hartree;
         OccupationResult occupations;
         FixedBasisDiagonalizationResult diagonalization;
+        HartreeTrial distributed_trial(reference, dataset->comm_h);
         for (int step = 1;; ++step)
         {
             const double start = MPI_Wtime();
             broadcast_spin_k_matrix_map(mixed_hamiltonian, 0, dataset->comm_h);
-            collective_all_stage(
-                dataset->comm_h, "QSGW grid diagonalization",
-                [&]
-                {
-                    diagonalization =
-                        diagonalize_in_reference_basis(dataset->mf, reference, mixed_hamiltonian,
-                                                       &dataset->comm_h);
-                    occupations = update_qsgw_occupations(dataset->mf, reference,
-                                                          dataset->pbc.weight_k, electron_count);
-                });
+            std::vector<Matz> density;
+            if (owner_density)
+                density = distributed_trial.evaluate(dataset->mf, mixed_hamiltonian,
+                                                     dataset->pbc.weight_k, electron_count,
+                                                     occupations);
+            else
+                collective_all_stage(
+                    dataset->comm_h, "QSGW grid diagonalization",
+                    [&]
+                    {
+                        diagonalization =
+                            diagonalize_in_reference_basis(dataset->mf, reference, mixed_hamiltonian,
+                                                           &dataset->comm_h);
+                        occupations = update_qsgw_occupations(dataset->mf, reference,
+                                                              dataset->pbc.weight_k, electron_count);
+                    });
             if (!controls_.qsgw_update_hartree) break;
             const double build_start = MPI_Wtime();
-            auto mesh = evaluate_hartree(kernel);
+            if (!owner_density) density = dataset->build_hartree_density();
+            auto mesh = evaluate_hartree(kernel, std::move(density));
             const double build_end = MPI_Wtime();
             int accepted = 0;
             collective_root_stage(
@@ -1693,6 +1710,13 @@ void Task::run()
             if (!inner) break;
             dataset->comm_h.bcast(&accepted, 1, 0);
             if (accepted) break;
+        }
+        if (owner_density)
+        {
+            const double start = MPI_Wtime();
+            diagonalization = distributed_trial.publish(dataset->mf);
+            if (dataset->comm_h.is_root())
+                lib_printf("QSGW Hartree accepted eigenpair sync_s=%.6f\n", MPI_Wtime() - start);
         }
         if (compute_band) broadcast_spin_k_matrix_map(mixed_band_hamiltonian, 0, dataset->comm_h);
         current_hamiltonian = mixed_hamiltonian;

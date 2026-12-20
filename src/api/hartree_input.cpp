@@ -1,4 +1,5 @@
 #include "hartree_input.h"
+#include "../core/hartree_density.h"
 
 #include <algorithm>
 #include <cmath>
@@ -118,18 +119,7 @@ std::vector<Matz> build_hartree_density_k(Dataset& dataset)
                     if (comm.myid == owner) coefficients = Matz(nao, nb, local->c, MAJOR::COL);
                 }
                 if (coefficients.size())
-                {
-                    // All stored occupations are retained, including small or noncontiguous ones.
-                    Matz weighted = coefficients.copy();
-                    for (int band = 0; band != nb; ++band)
-                    {
-                        const double weight = mf.get_weight()[spin](k, band);
-                        for (int i = 0; i != nao; ++i) weighted(i, band) *= weight;
-                    }
-                    LapackConnector::gemm_f('N', 'C', nao, nao, nb, cplxdb(1.0), weighted.ptr(),
-                                            nao, coefficients.ptr(), nao, cplxdb(1.0),
-                                            density.ptr(), nao);
-                }
+                    add_hartree_channel(density, coefficients, mf, spin, k);
             }
         allreduce_matrix_in_place(density, comm);
         result.push_back(std::move(density));
