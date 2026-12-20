@@ -1,6 +1,7 @@
 #include "../core/soc_time_reversal.h"
 #include "../core/symmetry_context.h"
 #include "../core/soc_sector_projection.h"
+#include "../core/soc_x_stars.h"
 #include <RI/comm/mix/Communicate_Tensors_Map_Judge.h>
 #include <set>
 #include <RI/global/Tensor.h>
@@ -118,6 +119,93 @@ static void test_screened_reality(MPI_Comm comm, int rank, int size)
     assert(!accepted());
 }
 
+#ifdef LIBRPA_HAS_SOC_X_STARS
+static void test_soc_x_stars(MPI_Comm comm, int rank, int size)
+{
+    using namespace librpa_int;
+    using namespace soc_x;
+    const Z i(0, 1);
+    assert(channel_sign({0., i, i, 0.}, true) == -1);
+    assert(channel_sign({0., i, i, 0.}, false) == 0);
+    assert(channel_sign({1., 0., 0., i}, false) == 0);
+    assert(channel_sign({1., 0., 0., 1.}, true) == 0);
+    Action op;
+    op.anti = true;
+    op.spin = -1;
+    op.period = {3, 1, 1};
+    op.ao = {{1, -1}};
+    op.aux = {{1}};
+    op.image = {0, 2, 1};
+    assert(op.consistent(comm, 1.e-4));
+    auto plan = op.stars(-1);
+    const auto *source = plan.source({0, 0, -1, 0, 0});
+    assert(source && *source == op.key(1));
+    if (size > 1)
+    {
+        auto other = op;
+        if (rank == 0) other.anti = false;
+        assert(!other.consistent(comm, 1.e-4));
+    }
+    using JR = std::pair<int, Cell>;
+    std::map<int, std::map<JR, RI::Tensor<double>>> c;
+    std::map<int, std::map<JR, RI::Tensor<Z>>> g;
+    const JR a{0, {1, 0, 0}}, b{0, {-1, 0, 0}}, alias{0, {2, 0, 0}};
+    if (!rank)
+    {
+        c[0][a] = RI::Tensor<double>({1, 2, 2});
+        g[0][a] = RI::Tensor<Z>({2, 2});
+        for (int k = 0; k < 4; ++k)
+        {
+            c[0][a].ptr()[k] = k + 1;
+            g[0][a].ptr()[k] = Z(k, k + 1);
+        }
+    }
+    if (rank == size - 1)
+    {
+        c[0][b] = RI::Tensor<double>({1, 2, 2});
+        g[0][b] = RI::Tensor<Z>({2, 2});
+        for (int k = 0; k < 4; ++k)
+        {
+            double p = k == 1 || k == 2 ? -1 : 1;
+            c[0][b].ptr()[k] = p * (k + 1);
+            g[0][b].ptr()[k] = -p * Z(k, -k - 1);
+        }
+    }
+    const auto check_c = [&] { return soc_tr::agree(comm, compare<double>(comm, op, c, 1.e-4, 1)); };
+    const auto check_g = [&](int s) { return soc_tr::agree(comm, compare<Z>(comm, op, g, 0., s)); };
+    assert(check_c() && check_g(-1) && !check_g(1));
+    op.anti = false;
+    assert(!check_g(-1));
+    op.anti = true;
+    if (!rank) c[0][alias] = c[0][a];
+    assert(!check_c());
+    if (!rank) c[0].erase(alias);
+    if (rank == size - 1)
+    {
+        c[0][b].ptr()[0] += 1.e-6;
+        g[0][b].ptr()[2] = {0, std::numeric_limits<double>::quiet_NaN()};
+    }
+    assert(!check_c() && !check_g(-1));
+    if (rank == size - 1) g[0].erase(b);
+    assert(!check_g(-1));
+    if (rank == size - 1)
+    {
+        g[0][b] = RI::Tensor<Z>({2, 2});
+        std::fill_n(g[0][b].ptr(), 4, Z{});
+    }
+    if (!rank)
+    {
+        std::fill_n(g[0][a].ptr(), 4, Z(1.e-16));
+        g[0][{0, {0, 0, 0}}] = RI::Tensor<Z>({2, 2});
+        std::fill_n(g[0].at({0, {0, 0, 0}}).ptr(), 4, Z{});
+        g[0].at({0, {0, 0, 0}}).ptr()[0] = Z(0., 1.);
+    }
+    assert(!check_g(-1)); // the zero tile is removed even at zero threshold
+    op.image[1] = 1;
+    assert(!op.consistent(comm, 1.e-4));
+}
+#endif
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -127,6 +215,9 @@ int main(int argc, char **argv)
     MPI_Comm_size(comm, &size);
     test_adjoint_redistribution(comm, rank, size);
     test_screened_reality(comm, rank, size);
+#ifdef LIBRPA_HAS_SOC_X_STARS
+    test_soc_x_stars(comm, rank, size);
+#endif
     unsetenv("LIBRPA_SOC_SECTOR_PROJECTION");
     assert(!librpa_int::soc_sector_projection_requested(comm));
     setenv("LIBRPA_SOC_SECTOR_PROJECTION", "1", 1);

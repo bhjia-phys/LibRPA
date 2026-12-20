@@ -59,6 +59,7 @@
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
 #include "soc_time_reversal.h"
+#include "soc_x_stars.h"
 #endif
 
 namespace librpa_int {
@@ -2817,6 +2818,16 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     const bool check_soc_pair = n_soc == 2 && soc_tr::requested(comm_h.comm,
         !ordered && gdla_periodic_rpa && this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
         chi0_band_space_complete && band_mask.empty() && libri_threshold_G == 0);
+#ifdef LIBRPA_HAS_SOC_X_STARS
+    soc_x::Reuse soc_x_plan;
+    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+        soc_x_plan.prepare(comm_h.comm, n_soc == 2 && !ordered && gdla_periodic_rpa &&
+                          use_chi0_rspace_symmetry && this->is_mf_eigvec_k_distributed_ &&
+                          mf.get_n_spins() == 1 && chi0_band_space_complete &&
+                          band_mask.empty() && band_selection_.empty() && libri_threshold_G == 0,
+                          symmetry_context, abf_Cs, atbasis_wfc, period_array, Cs.data_libri,
+                          libri_threshold_C, global::ofs_myid);
+#endif
 #endif
     map<double, Chi0CollectMap<Tdata>> chi0_freq_R;
     double time_parity_max[2] = {};
@@ -3069,6 +3080,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             for (auto &[JR, tensor] : blocks)
                                 for (auto &value : *tensor.data) value = std::conj(value);
                     global::profiler.start("chi0_set_Gs");
+#ifdef LIBRPA_HAS_SOC_X_STARS
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                        if (soc_x_plan)
+                            soc_x_plan.apply(comm_h.comm, *gdla_periodic_rpa, gf_po_libri, gf_ne_libri,
+                                             is1, is2, global::ofs_myid);
+#endif
                     with_chi0_solver([&](auto &solver) {
                         solver.set_Gs_pos(gf_po_libri, libri_threshold_G);
                         solver.set_Gs_neg(gf_ne_libri, libri_threshold_G);

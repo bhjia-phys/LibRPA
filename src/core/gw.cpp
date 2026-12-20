@@ -66,6 +66,7 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
 #include "soc_time_reversal.h"
+#include "soc_x_stars.h"
 #endif
 
 namespace librpa_int
@@ -1984,6 +1985,15 @@ void G0W0::build_spacetime(
         else
             gw_libri.set_symmetry(false, {});
     }
+#ifdef LIBRPA_HAS_SOC_X_STARS
+    soc_x::Reuse soc_x_plan;
+    if (mf.get_n_spinor() == 2)
+        soc_x_plan.prepare(comm_h.comm, gw_gdla_cplx && periodic_gdla && use_input_sigc_symmetry &&
+                          this->is_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+                          sigc_band_space_complete && libri_threshold_G == 0,
+                          symmetry_ctx, atbasis_abf, atbasis_wfc, pbc.period_array, LRI_Cs.data_libri,
+                          libri_threshold_C, global::ofs_myid);
+#endif
     profiler.stop("g0w0_build_spacetime_2");
     lib_printf_root("Time for %s G0W0 setup (seconds, Wall/CPU): %f %f\n",
             request_gdla ? "LibGDLA" : "LibRI",
@@ -2446,10 +2456,9 @@ void G0W0::build_spacetime(
                             align_gdla_signed_blocks(comm_h.comm, natom, use_input_sigc_symmetry, sigma);
                         }
 #if __has_include(<gdla/contractions/detail/periodic_gw_stars.hpp>)
-                        if constexpr (std::is_same_v<std::decay_t<decltype(solver)>, gdla::contractions::GW>)
-                            if (solver.restored_x_blocks())
-                                global::ofs_myid << "LibGDLA GW X stars restored_local_last_call="
-                                                 << solver.restored_x_blocks() << std::endl;
+                        if (solver.restored_x_blocks())
+                            global::ofs_myid << "LibGDLA GW X stars restored_local_last_call="
+                                             << solver.restored_x_blocks() << std::endl;
 #endif
                         if (restore_input_sigc_output && !defer_spinor_sigc_restore)
                             for (auto &blocks : sigma)
@@ -2473,6 +2482,12 @@ void G0W0::build_spacetime(
                     };
                     if (gw_gdla_cplx)
                     {
+#ifdef LIBRPA_HAS_SOC_X_STARS
+                        if (soc_x_plan)
+                            soc_x_plan.apply(comm_h.comm, *gw_gdla_cplx, tau_gf_libri_cplx.at(tau),
+                                             tau_gf_libri_cplx.at(-tau), ispinor_bra, ispinor_ket,
+                                             global::ofs_myid);
+#endif
                         contract_signed(*gw_gdla_cplx, tau_gf_libri_cplx, sigc_posi_tau_cplx, sigc_nega_tau_cplx);
                         // Reconstruct in tau before the complex sine transform. In the
                         // sector path all four components still undergo the joint lift.
