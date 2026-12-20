@@ -20,6 +20,7 @@
 #include "../../math/utils_matrix_m_mpi.h"
 #include "../../mpi/collective_stage.h"
 #include "../../utils/constants.h"
+#include "../../utils/ordered_text.h"
 #include "../../utils/profiler.h"
 #include "../gw_qp.h"
 #include "../soc_sector_projection.h"
@@ -1062,25 +1063,32 @@ void Task::run()
                             key << state << ',' << phase << ',' << channel << ',' << spin + 1
                                 << ',' << k + 1 << ',';
                             const auto prefix = key.str();
-                            const auto row = [&](const char* kind, int i, int j, cplxdb z)
+                            const auto row = [&](std::ostream& dest, const char* kind, int i, int j, cplxdb z)
                             {
-                                out << prefix << kind << ',' << i << ',' << j << ','
-                                    << z.real() << ',' << z.imag() << ',' << z.real() * HA2EV << ','
-                                    << z.imag() * HA2EV << suffix;
+                                dest << prefix << kind << ',' << i << ',' << j << ','
+                                     << z.real() << ',' << z.imag() << ',' << z.real() * HA2EV << ','
+                                     << z.imag() * HA2EV << suffix;
                             };
-                            row("summary", 0, 0, 0.0);
+                            row(out, "summary", 0, 0, 0.0);
                             if (offset == 0)
                             {
-                                for (int i = 0; i != ao.nr(); ++i)
-                                    for (int j = 0; j != ao.nc(); ++j)
-                                        row("ao", i + 1, j + 1, ao(i, j));
-                                for (int i = 0; i != matrix.nr(); ++i)
-                                    for (int j = 0; j != matrix.nc(); ++j)
-                                        row("ks", i + 1, j + 1, matrix(i, j));
+                                const auto write = [&](const char* kind, const auto& block)
+                                {
+                                    utils::ordered_text_rows(block.nr(), block.nc(),
+                                        [&](std::ostream& line, int i)
+                                        {
+                                            line << std::scientific << std::setprecision(17);
+                                            for (int j = 0; j != block.nc(); ++j)
+                                                row(line, kind, i + 1, j + 1, block(i, j));
+                                        },
+                                        [&](const std::string& text) { out << text; });
+                                };
+                                write("ao", ao);
+                                write("ks", matrix);
                             }
                             else
                                 for (int i = 0; i != matrix.nr(); ++i)
-                                    row("ks_diagonal", i + 1, i + 1, matrix(i, i));
+                                    row(out, "ks_diagonal", i + 1, i + 1, matrix(i, i));
                             // Append complete k blocks in their original order. Keep the callback
                             // payload bounded independently of the number of k points.
                             output_text(OutputKind::Hartree, out.str(), state, 0, true);
