@@ -20,6 +20,7 @@
 #include "../utils/constants.h"
 #include "../utils/error.h"
 #include "qpoint_view.h"
+#include "sparse_symmetry_rotation.h"
 #include "symmetry_spin_kernel.h"
 
 namespace librpa_int
@@ -2554,6 +2555,28 @@ SymmetrySpinOperation resolve_symmetry_kstar_member_spin_operation(
     return restore_op;
 }
 
+// Left and right act on different auxiliary bases. The shell rotations and atom
+// permutations are sparse even when the rectangular coefficient matrix is dense.
+// Keep every nonzero, including tiny elements and the reciprocal-gauge phases.
+static ComplexMatrix rotate_rectangular_coefficients(const ComplexMatrix& left,
+                                                      const ComplexMatrix& coefficients,
+                                                      const ComplexMatrix& right)
+{
+    const SparseSymmetryRotation a(left), b(right);
+    if (a.size() != coefficients.nr || b.size() != coefficients.nc)
+        throw LIBRPA_RUNTIME_ERROR("rectangular q restore has incompatible rotations");
+    ComplexMatrix result(coefficients.nr, coefficients.nc);
+    std::vector<std::complex<double>> scratch(coefficients.nc);
+#pragma omp parallel for schedule(static) firstprivate(scratch) if (coefficients.size >= 65536)
+    for (int i = 0; i < coefficients.nr; ++i)
+    {
+        a.multiply_row(i, coefficients.c, coefficients.nc, scratch.data());
+        for (int j = 0; j < coefficients.nc; ++j)
+            result(i, j) = b.multiply_adjoint_column(scratch.data(), j);
+    }
+    return result;
+}
+
 std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_map(
     const std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
     const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
@@ -2598,9 +2621,12 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
         const Vector3_Order<double> source_fractional{pbc.latvec * source->first};
         const auto [a_source, b_source] =
             transformations(*source_member, star.k_ibz, source_fractional);
-        const auto canonical =
-            transpose(a_source, true) *
-            (source_member->time_reversal ? conj(source->second) : source->second) * b_source;
+        // Undo the source action with A_s^dagger X B_s. For antiunitary
+        // members conjugate before the inverse and after the forward rotation.
+        const auto canonical = rotate_rectangular_coefficients(
+            transpose(a_source, true),
+            source_member->time_reversal ? conj(source->second) : source->second,
+            transpose(b_source, true));
         for (const auto& target : view.members.at(q))
         {
             const Vector3_Order<double> target_fractional{pbc.latvec * target};
@@ -2624,7 +2650,7 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
             const Vector3_Order<double> actual_target_fractional{pbc.latvec * *key};
             const auto [a, b] =
                 transformations(*target_member, star.k_ibz, actual_target_fractional);
-            auto restored = a * canonical * transpose(b, true);
+            auto restored = rotate_rectangular_coefficients(a, canonical, b);
             if (target_member->time_reversal) restored = conj(restored);
             const auto original = match(input, target_fractional);
             if (original != input.end())
