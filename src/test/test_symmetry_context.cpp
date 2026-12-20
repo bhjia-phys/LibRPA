@@ -2273,6 +2273,78 @@ void test_spinor_sector_stabilizers()
     try { (void)build_spinor_sector_stabilizers(magnetic, pbc); }
     catch (const std::exception&) { rejected = true; }
     assert(rejected);
+
+    // At Gamma every operation fixes the one block. Counting stabilizers
+    // alone cannot detect an incomplete or non-uniform magnetic table.
+    PeriodicBoundaryData gamma;
+    gamma.set_period(1, 1, 1);
+    const auto on_site = [&](std::vector<SymmetrySpinOperation> operations)
+    {
+        auto ctx = make_context(false, false);
+        ctx.set_symmetry_spin_operations(operations, false);
+        ctx.irreducible_sector = build_symmetry_rspace_irreducible_sector(ctx, gamma.Rlist);
+        build_symmetry_rspace_sector_stars(ctx, gamma.period, gamma.Rlist, ctx.rspace_sector_stars);
+        return ctx;
+    };
+    SymmetrySpinOperation id, tr, c2;
+    tr.antiunitary = true;
+    c2.spatial_id = 1;
+    c2.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+    const auto invalid = [&](const std::vector<SymmetrySpinOperation>& operations)
+    {
+        const auto ctx = on_site(operations);
+        try { (void)build_spinor_sector_stabilizers(ctx, gamma); }
+        catch (const std::exception&) { return true; }
+        return false;
+    };
+    assert(invalid({id, c2, tr}));  // Missing C2 T.
+    assert(invalid({id, id, c2}));  // Identity would be counted twice.
+    SymmetrySpinOperation wrong = c2;
+    wrong.spin_u_provided = true;
+    wrong.spin_u = {1., 0., 0., std::complex<double>(0.,1.)};
+    assert(invalid({id, wrong})); // Spatial order two, spin action order four.
+
+    // T C2z retains a transverse moment, unlike T by itself.
+    c2.antiunitary = true;
+    auto combined = on_site({id, c2});
+    auto mx = input;
+    for (int ab = 0; ab < 4; ++ab)
+        mx[ab].at(0).at(origin)(0,0) = (ab == 0 ? 2. : ab == 3 ? 0. : 1.);
+    project_spinor_sector_seeds(mx, combined,
+        build_spinor_sector_stabilizers(combined, gamma), layouts, sizes, true);
+    for (int ab = 0; ab < 4; ++ab)
+        assert(std::abs(entry(mx,ab)-1.) < 1.e-12);
+    // A global spinor phase does not change the action on bilinears.
+    auto phase = id;
+    phase.spin_u = {std::complex<double>(0.,1.), 0., 0., std::complex<double>(0.,1.)};
+    assert(!invalid({id, phase, c2, c2}));
+
+    // Noncommuting spin rotations distinguish the two composition orders.
+    const auto c4z = make_row_symmetry_operation({0,1,0, -1,0,0, 0,0,1});
+    const auto c2x = make_row_symmetry_operation({1,0,0, 0,-1,0, 0,0,-1});
+    std::vector<SymmetryOperation> dihedral;
+    std::vector<SymmetrySpinOperation> spin_group;
+    auto power = make_row_symmetry_operation({1,0,0, 0,1,0, 0,0,1});
+    for (int n = 0; n < 4; ++n)
+    {
+        dihedral.push_back(power);
+        dihedral.push_back(compose_space_group_symmetry_operations(power, c2x));
+        power = compose_space_group_symmetry_operations(power, c4z);
+    }
+    for (std::size_t n = 0; n < dihedral.size(); ++n)
+    {
+        SymmetrySpinOperation op;
+        op.spatial_id = n;
+        op.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+        spin_group.push_back(op);
+    }
+    SymmetryContext d4;
+    d4.set_crystal_structure(lattice, lattice, {{0,0}}, {{0,{0.0,0.0,0.0}}});
+    d4.set_rspace_operations(dihedral);
+    d4.set_symmetry_spin_operations(spin_group, true);
+    d4.irreducible_sector = build_symmetry_rspace_irreducible_sector(d4, gamma.Rlist);
+    d4.set_available();
+    assert(build_spinor_sector_stabilizers(d4, gamma).at({0,0}).at({0,0,0}).size() == 16);
 }
 
 /*!

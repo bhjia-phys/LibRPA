@@ -3050,6 +3050,65 @@ SymmetrySpinOperation resolve_symmetry_rspace_restore_member_spin_operation(
     return restore_op;
 }
 
+// The orbit-size check alone cannot distinguish a complete group from a
+// partial list on a fixed site. Check closure of the actual bilinear
+// actions, including antiunitarity and possible spin-only operations.
+static void validate_spinor_projection_group(const SymmetryContext& ctx)
+{
+    using SpinMatrix = std::array<std::complex<double>, 4>;
+    const auto& ops = ctx.spin_operations;
+    std::vector<SpinMatrix> matrices;
+    matrices.reserve(ops.size());
+    for (const auto& op : ops)
+    {
+        const auto& u = op.spin_u;
+        // Match transform_spinor_bilinear: Theta U = J U* K.
+        matrices.push_back(op.antiunitary
+            ? SpinMatrix{std::conj(u[2]), std::conj(u[3]), -std::conj(u[0]), -std::conj(u[1])}
+            : u);
+    }
+    const auto same_action = [](const SpinMatrix& a, const SpinMatrix& b)
+    {
+        // A global phase cancels between the two sides of a bilinear.
+        std::complex<double> phase{};
+        for (int k = 0; k != 4; ++k) phase += a[k] * std::conj(b[k]) * 0.5;
+        for (int k = 0; k != 4; ++k)
+            if (std::abs(a[k] - phase * b[k]) > 1.e-8) return false;
+        return true;
+    };
+    const auto spatial = [&](std::size_t i) -> const SpaceGroupSymOp&
+    {
+        return ctx.rspace_operations.at(ops[i].spatial_id);
+    };
+    std::size_t multiplicity = 0;
+    for (std::size_t i = 0; i != ops.size(); ++i)
+        for (std::size_t j = 0; j != ops.size(); ++j)
+        {
+            // The spatial helper applies i first, then j.
+            const auto g = compose_space_group_symmetry_operations(spatial(i), spatial(j));
+            auto first = matrices[i];
+            if (ops[j].antiunitary)
+                for (auto& z : first) z = std::conj(z);
+            const auto& u = matrices[j];
+            SpinMatrix product{};
+            for (int a = 0; a != 2; ++a)
+                for (int b = 0; b != 2; ++b)
+                    product[2*a+b] = u[2*a]*first[b] + u[2*a+1]*first[2+b];
+            std::size_t matches = 0;
+            for (std::size_t k = 0; k != ops.size(); ++k)
+                if (ops[k].antiunitary == (ops[i].antiunitary != ops[j].antiunitary) &&
+                    is_same_matrix(g.rotation, spatial(k).rotation, kSymmetryCoordTol) &&
+                    nearly_integer_vector(g.translation - spatial(k).translation, kSymmetryCoordTol) &&
+                    same_action(product, matrices[k]))
+                    ++matches;
+            if (!matches || (multiplicity && matches != multiplicity))
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "Spinor projection requires a closed magnetic group with uniform multiplicities"
+                    " (operations " + std::to_string(i) + ", " + std::to_string(j) + ")");
+            multiplicity = matches;
+        }
+}
+
 symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
     const SymmetryContext& ctx, const PeriodicBoundaryData& pbc)
 {
@@ -3057,6 +3116,7 @@ symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
     if (!ctx.available || !ctx.has_explicit_spin_operations || ctx.spin_operations.empty())
         throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires explicit magnetic operations");
     validate_symmetry_spin_operations(ctx.spin_operations, ctx.rspace_operations.size());
+    validate_spinor_projection_group(ctx);
     if (pbc.Rlist.empty() || pbc.Rlist.size() != static_cast<std::size_t>(pbc.get_n_cells_bvk()))
         throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires a complete periodic R grid");
     // Folding -R without a twist is valid on a Gamma-centred BvK grid.

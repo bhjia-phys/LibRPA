@@ -38,6 +38,8 @@
 - An opt-in magnetic projection for periodic SOC EXX and GW uses the
   spinor block operations below before the band transformation. QSGW
   checks the projection setting on restart. See the developer options.
+  Projection rejects non-closed magnetic actions and non-uniform copies
+  of equivalent spinor operations, including on a one-point mesh.
 
 - Added a spinor real-space stabilizer average for explicit magnetic
   groups. It retains all operations that fix an irreducible block while

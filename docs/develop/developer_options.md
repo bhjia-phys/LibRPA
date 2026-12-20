@@ -63,6 +63,8 @@ before the EXX and GW operators enter the band basis. The default is off.
 Enable the crystal symmetry routes for EXX and GW. Supply both spinor
 components and the complete band space to GW. A missing spin table,
 incomplete periodic coverage, or inconsistent switch values are errors.
+The active magnetic actions must form a group, including the spin part
+up to a global phase. Equivalent copies must have equal multiplicities.
 Only the supplied group acts on the spin channels. A magnetic subgroup
 without time reversal retains its spin polarization.
 
