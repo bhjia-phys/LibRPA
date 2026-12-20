@@ -3059,6 +3059,15 @@ symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
     validate_symmetry_spin_operations(ctx.spin_operations, ctx.rspace_operations.size());
     if (pbc.Rlist.empty() || pbc.Rlist.size() != static_cast<std::size_t>(pbc.get_n_cells_bvk()))
         throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires a complete periodic R grid");
+    // Folding -R without a twist is valid on a Gamma-centred BvK grid.
+    const auto periodic = [](double k, int n)
+    {
+        return n > 0 && std::isfinite(k) && std::abs(n*k - std::round(n*k)) < 1.e-7;
+    };
+    for (const auto& k : pbc.kfrac_list)
+        if (!periodic(k.x, pbc.period.x) || !periodic(k.y, pbc.period.y) ||
+            !periodic(k.z, pbc.period.z))
+            throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires an unshifted k grid");
 
     symmetry_rspace_sector_stars_t targets, stabilizers;
     collect_sector_stars(ctx, pbc.period, pbc.Rlist, targets, nullptr, &stabilizers);

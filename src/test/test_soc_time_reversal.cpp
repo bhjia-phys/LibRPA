@@ -1,5 +1,6 @@
 #include "../core/soc_time_reversal.h"
 #include "../core/symmetry_context.h"
+#include "../core/soc_sector_projection.h"
 #include <RI/comm/mix/Communicate_Tensors_Map_Judge.h>
 #include <set>
 #include <RI/global/Tensor.h>
@@ -59,6 +60,17 @@ int main(int argc, char **argv)
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
     test_adjoint_redistribution(comm, rank, size);
+    unsetenv("LIBRPA_SOC_SECTOR_PROJECTION");
+    assert(!librpa_int::soc_sector_projection_requested(comm));
+    setenv("LIBRPA_SOC_SECTOR_PROJECTION", "1", 1);
+    assert(librpa_int::soc_sector_projection_requested(comm));
+    if (rank == 0)
+        setenv("LIBRPA_SOC_SECTOR_PROJECTION", size > 1 ? "0" : "invalid", 1);
+    bool rejected = false;
+    try { (void)librpa_int::soc_sector_projection_requested(comm); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    unsetenv("LIBRPA_SOC_SECTOR_PROJECTION");
     using namespace librpa_int::soc_tr;
     using Z = std::complex<double>;
     using Map = std::map<int, std::map<int, RI::Tensor<Z>>>;

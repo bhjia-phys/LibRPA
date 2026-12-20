@@ -224,6 +224,21 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     SpinKMatrixMap restored_h, unused;
     const auto restored_summary =
         read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    for (bool projected : {false, true})
+    {
+        context.soc_sector_projection = projected;
+        write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+        context.soc_sector_projection = !projected;
+        bool mismatch = false;
+        try { read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused); }
+        catch (const std::runtime_error& e)
+        {
+            mismatch = std::string(e.what()).find("SOC sector projection") != std::string::npos;
+        }
+        assert(mismatch);
+    }
+    context.soc_sector_projection = false;
     std::filesystem::remove(path);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);

@@ -55,6 +55,42 @@ root after analytic continuation. Check the full spectrum as well as the
 band edges. For a numerical audit, compare each restored tile with a
 direct contraction of the same screened inputs before using it in GW.
 
+### Magnetic projection of real-space SOC operators
+
+For an explicit magnetic operation table and an unshifted periodic mesh,
+set `LIBRPA_SOC_SECTOR_PROJECTION=1` on every rank to test projection
+before the EXX and GW operators enter the band basis. The default is off.
+Enable the crystal symmetry routes for EXX and GW. Supply both spinor
+components and the complete band space to GW. A missing spin table,
+incomplete periodic coverage, or inconsistent switch values are errors.
+Only the supplied group acts on the spin channels. A magnetic subgroup
+without time reversal retains its spin polarization.
+
+Let \(b=(I,J,R)\), and let \(H_b\) be the operations that fix this label
+modulo the simulation cell. Average each representative over \(H_b\),
+including the orbital rotation, spin mixing and, for an antiunitary
+operation, the conjugation and spin reversal. Expand the resulting block
+once to each distinct target. For any target \(g b\), all operations
+taking \(b\) there are \(gH_b\). This gives the same average as projecting
+the expanded operator on the full group. It cannot recover independent
+contributions discarded by screening the representative.
+
+Pair the expanded spinor blocks by
+\[
+   X_{IJ}^{ab}(R) \gets
+   \tfrac12 [X_{IJ}^{ab}(R) + X_{JI}^{ba}(-R)^\dagger].
+\]
+Each process supplies both halves to the additive redistribution. The two
+signs of imaginary time are handled separately. Neither operation makes
+a positive-frequency self-energy Hermitian. Raw per-rank time files can
+contain partial contributions and must be summed by key.
+
+This switch changes the computed operator. QSGW checkpoints record it
+and reject a mismatch on restart. Compare runs with and without projection
+and check the changes to spectral quantities. Keep the independent
+endpoint covariance test enabled. The separate time-reversal reuse
+switch can save contractions without changing the chosen projector.
+
 ### Time-reversed spin channels in periodic SOC calculations
 
 Set the internal environment variable `LIBRPA_SOC_TR_REUSE=1` on every

@@ -36,6 +36,7 @@ struct CheckpointContext
     bool hartree_inner = false;
     // Set for the optional shortest-pair velocity reconstruction.
     const std::vector<Vector3_Order<double>>* velocity_centers = nullptr;
+    bool soc_sector_projection = false;
 };
 
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,

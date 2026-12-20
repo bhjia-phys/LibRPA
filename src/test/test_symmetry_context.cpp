@@ -2262,6 +2262,12 @@ void test_spinor_sector_stabilizers()
         build_spinor_sector_stabilizers(magnetic, pbc), layouts, sizes, true);
     assert(std::abs(entry(polarized,0) - entry(input,0)) < 1e-12);
     assert(std::abs(entry(polarized,3) - entry(input,3)) < 1e-12);
+    auto shifted = pbc;
+    shifted.kfrac_list = {{1.0/6.0,0.,0.}};
+    bool twisted = false;
+    try { (void)build_spinor_sector_stabilizers(magnetic, shifted); }
+    catch (const std::exception&) { twisted = true; }
+    assert(twisted);
     magnetic.has_explicit_spin_operations = false;
     bool rejected = false;
     try { (void)build_spinor_sector_stabilizers(magnetic, pbc); }

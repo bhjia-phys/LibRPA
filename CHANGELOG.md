@@ -35,6 +35,10 @@
 
 ### Added
 
+- An opt-in magnetic projection for periodic SOC EXX and GW uses the
+  spinor block operations below before the band transformation. QSGW
+  checks the projection setting on restart. See the developer options.
+
 - Added a spinor real-space stabilizer average for explicit magnetic
   groups. It retains all operations that fix an irreducible block while
   keeping one independent restore route per output block.

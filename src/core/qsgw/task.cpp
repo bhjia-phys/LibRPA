@@ -22,6 +22,7 @@
 #include "../../utils/constants.h"
 #include "../../utils/profiler.h"
 #include "../gw_qp.h"
+#include "../soc_sector_projection.h"
 #include "band_remap.h"
 #include "../hartree.h"
 #include "band_output.h"
@@ -924,7 +925,8 @@ void Task::run()
         controls_.qsgw_update_hartree ? &*input_.hartree_cs_raw : nullptr,
         opts.option_bvk_remap, controls_.qsgw_update_hartree ? &hartree_remap : nullptr,
         controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner,
-        ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional};
+        ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional,
+        soc_sector_projection_requested(dataset->comm_h.comm)};
     int starting_iteration = 0;
     IterationSummary starting_summary;
     starting_summary.fermi_energy_ev = reference.get_efermi() * HA2EV;

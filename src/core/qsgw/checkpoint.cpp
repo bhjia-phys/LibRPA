@@ -14,6 +14,9 @@ namespace librpa_int::qsgw
 // Checkpoint serialization belongs to the numerical task.
 constexpr char CHECKPOINT_MAGIC[] = "LIBRPA_QSGW";
 constexpr std::uint32_t CHECKPOINT_BYTE_ORDER = 0x01020304;
+// Leave the historical version/feedback envelope intact. An older reader
+// will reject a projected checkpoint as an unsupported version.
+constexpr std::uint32_t SOC_SECTOR_PROJECTION = 1u << 16;
 // ASCII format tags, not content hashes. Preserve the existing checkpoint bytes.
 constexpr std::uint32_t REFERENCE_VELOCITY_TAG = 0x48575631;  // HWV1
 constexpr std::uint32_t NATIVE_VELOCITY_TAG = 0x48575632;     // HWV2
@@ -541,7 +544,8 @@ void write_qsgw_checkpoint(const std::string& filename, const CheckpointContext&
                         : (shifted_cut ? (live_velocity ? 9 : 8) : (live_velocity ? 5 : 3));
     // A +200 envelope identifies mesh-interpolated Hartree and binds its BvK convention.
     const bool hartree = hartree_checkpoint(context);
-    put(output, version + (hartree ? (context.hartree_inner ? 300u : 200u) : 0u));
+    const auto encoded_version = version + (hartree ? (context.hartree_inner ? 300u : 200u) : 0u);
+    put(output, encoded_version | (context.soc_sector_projection ? SOC_SECTOR_PROJECTION : 0u));
     put(output, CHECKPOINT_BYTE_ORDER);
     write_context(output, context);
     if (hartree) write_hartree_context(output, context);
@@ -577,7 +581,10 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
     input.read(magic, sizeof(magic));
     if (!input || std::string(magic, sizeof(magic)) != CHECKPOINT_MAGIC)
         throw std::runtime_error("Unsupported QSGW checkpoint format");
-    const auto encoded_version = get<std::uint32_t>(input);
+    const auto flags_and_version = get<std::uint32_t>(input);
+    if (bool(flags_and_version & SOC_SECTOR_PROJECTION) != context.soc_sector_projection)
+        throw std::runtime_error("QSGW checkpoint SOC sector projection differs from input");
+    const auto encoded_version = flags_and_version & ~SOC_SECTOR_PROJECTION;
     if (encoded_version >= 100 && encoded_version < 200)
         throw std::runtime_error("QSGW checkpoint uses the previous direct-R Hartree path; start fresh");
     const bool hartree = encoded_version >= 200;

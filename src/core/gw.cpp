@@ -54,6 +54,8 @@
 #include "../utils/libri_contraction_device.h"
 #include <RI/global/Tensor.h>
 #include <RI/physics/GW.h>
+#include "soc_sector_projection.h"
+#include "gdla_signed_blocks.h"
 #include "../utils/libri_output_filter.h"
 using RI::Tensor;
 using RI::Communicate_Tensors_Map_Judge::comm_map2;
@@ -64,7 +66,6 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
 #include "soc_time_reversal.h"
-#include "gdla_signed_blocks.h"
 #endif
 
 namespace librpa_int
@@ -589,6 +590,8 @@ static gw_spinor_ztensor_maps_t restore_symmetry_spinor_ao_rspace_tensor_map_gw(
     const gw_spinor_ztensor_maps_t& tensors_ir_channels,
     const SymmetryContext& symmetry_ctx,
     const symmetry_rspace_sector_stars_t& sector_stars,
+    const symmetry_rspace_sector_stars_t& stabilizers,
+    const Vector3_Order<int>& period,
     const AtomicBasis& atbasis_wfc)
 {
     const auto wfc_layouts = atbasis_wfc.build_species_basis_layouts(symmetry_ctx.atom_to_type);
@@ -613,8 +616,12 @@ static gw_spinor_ztensor_maps_t restore_symmetry_spinor_ao_rspace_tensor_map_gw(
         }
     }
 
+    if (!stabilizers.empty())
+        project_spinor_sector_seeds(blocks_ir, symmetry_ctx, stabilizers, wfc_layouts, atom_nb, true);
     auto blocks_full = restore_symmetry_spinor_rspace_blocks(
         blocks_ir, symmetry_ctx, sector_stars, wfc_layouts, atom_nb);
+    if (!stabilizers.empty())
+        pair_spinor_rspace_adjoint(blocks_full, period);
 
     gw_spinor_ztensor_maps_t tensors_full;
     for (std::size_t channel = 0; channel != 4; ++channel)
@@ -1802,6 +1809,7 @@ void G0W0::build_spacetime(
         static_cast<std::size_t>(natom) * static_cast<std::size_t>(natom) * pbc.Rlist.size();
     const bool symmetry_reduces_rspace =
         symmetry_ctx.count_irreducible_blocks() < n_full_rspace_blocks;
+    const bool project_sectors = soc_sector_projection_requested(comm_h.comm);
     const bool sigc_rspace_symmetry_available =
         this->use_symmetry_context
         && symmetry_ctx.available
@@ -1812,13 +1820,22 @@ void G0W0::build_spacetime(
         && !symmetry_ctx.rspace_operations.empty()
         && symmetry_ctx.atom_to_type.size() == static_cast<std::size_t>(natom)
         && symmetry_ctx.input_coord_frac.size() == static_cast<std::size_t>(natom)
-        && symmetry_reduces_rspace;
+        && (symmetry_reduces_rspace || project_sectors);
     const bool sigc_band_space_complete =
         rspace_symmetry_has_complete_band_space(mf, -1);
     const bool use_gf_symmetry = this->use_symmetry_context &&
         symmetry_allows_gf_reuse(mf, symmetry_ctx, pbc.kfrac_list);
     const bool use_input_sigc_symmetry =
         sigc_rspace_symmetry_available && sigc_band_space_complete;
+    if (project_sectors && (!use_input_sigc_symmetry || mf.get_n_spinor() != 2 || !use_complex_tensor))
+        throw std::invalid_argument(
+            "Spinor sector projection requires symmetry-enabled SOC GW with complete band space");
+    const auto stabilizers = project_sectors
+        ? build_spinor_sector_stabilizers(symmetry_ctx, pbc) : symmetry_rspace_sector_stars_t{};
+    if (project_sectors)
+        printf_comm_root(comm_h, "SOC sector projection GW: %zu seeds, %zu targets, %zu operations\n",
+                         symmetry_ctx.count_irreducible_blocks(), n_full_rspace_blocks,
+                         symmetry_ctx.spin_operations.size());
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::GW> gw_gdla;
     using SpinorGW = gdla::contractions::PeriodicGW<cplxdb>;
@@ -2673,12 +2690,12 @@ void G0W0::build_spacetime(
                 auto sigc_posi_tau_full_channels =
                     restore_symmetry_spinor_ao_rspace_tensor_map_gw(
                         sigc_posi_tau_ir_channels, symmetry_ctx,
-                        symmetry_sector_stars, this->atbasis_wfc);
+                        symmetry_sector_stars, stabilizers, pbc.period, this->atbasis_wfc);
+                sigc_posi_tau_ir_channels = {};
                 auto sigc_nega_tau_full_channels =
                     restore_symmetry_spinor_ao_rspace_tensor_map_gw(
                         sigc_nega_tau_ir_channels, symmetry_ctx,
-                        symmetry_sector_stars, this->atbasis_wfc);
-                sigc_posi_tau_ir_channels = {};
+                        symmetry_sector_stars, stabilizers, pbc.period, this->atbasis_wfc);
                 sigc_nega_tau_ir_channels = {};
                 for (int ispinor_bra = 0; ispinor_bra != n_spinor; ispinor_bra++)
                 {
@@ -2686,6 +2703,17 @@ void G0W0::build_spacetime(
                     {
                         const auto channel =
                             static_cast<std::size_t>(ispinor_bra * 2 + ispinor_ket);
+                        if (project_sectors)
+                        {
+                            // Retain the union of the two signed supports. Each
+                            // rank contributes additively, including zero partners.
+                            std::array<ztensor_map, 2> signs{
+                                std::move(sigc_posi_tau_full_channels[channel]),
+                                std::move(sigc_nega_tau_full_channels[channel])};
+                            align_gdla_signed_blocks(comm_h.comm, natom, true, signs);
+                            sigc_posi_tau_full_channels[channel] = std::move(signs[0]);
+                            sigc_nega_tau_full_channels[channel] = std::move(signs[1]);
+                        }
                         flush_sigc_channel(ispinor_bra, ispinor_ket,
                                            sigc_posi_tau_full_channels[channel],
                                            sigc_nega_tau_full_channels[channel],
