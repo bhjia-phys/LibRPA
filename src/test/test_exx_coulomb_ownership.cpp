@@ -256,6 +256,7 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
             // Rebuild the local real-space blocks as a boundary-image fixture
             // after the on-disk ownership check. R=2 has both +2 and -2 BvK
             // images; the remap must average them before the k-local projection.
+            int owns_blocks = 0;
             for (auto &spin : all_channels)
                 for (auto &bra : spin.second)
                     for (auto &ket : bra.second)
@@ -264,6 +265,7 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
                             {
                                 auto &Rmap = J.second;
                                 if (Rmap.empty()) continue;
+                                owns_blocks = 1;
                                 using Matrix = typename std::decay_t<decltype(Rmap)>::mapped_type;
                                 using Value = typename Matrix::type;
                                 const Matrix base = Rmap.begin()->second;
@@ -278,6 +280,12 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
                                     Rmap.emplace(r, std::move(block));
                                 }
                             }
+
+            // The FFT timer is rank-local. Empty owners still participate in
+            // both projections and in the global comparison below.
+            int owners = 0;
+            MPI_Allreduce(&owns_blocks, &owners, 1, MPI_INT, MPI_SUM, comm.comm);
+            if (owners == 0) throw std::runtime_error("No real-space blocks for EXX FFT test");
 
             auto compare = [&](const Matz &fft, const Matz &direct)
             {
@@ -301,7 +309,7 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
             check_shifted_projections("exx_projection_fft", exx.exx_KS,
                 [&](const auto &ks) {
                     exx.build_KS_band_blacs(local_wfc, ks, boundary_remap, blacs);
-                }, compare);
+                }, compare, owns_blocks != 0);
 
             mf.get_eigenvectors() = local_wfc;
             const auto original_kfrac = pbc.kfrac_list;
@@ -309,7 +317,7 @@ static double exchange(const bool qstar, const bool clear_sector, const bool inv
                 [&](const auto &ks) {
                     pbc.kfrac_list = ks;
                     exx.build_KS_kgrid_blacs(blacs);
-                }, compare);
+                }, compare, owns_blocks != 0);
             pbc.kfrac_list = original_kfrac;
         };
         if (n_spinor == 1)
