@@ -26,6 +26,7 @@
 #include "../utils/libri_utils.h"
 #include "../utils/profiler.h"
 #include "symmetry_context.h"
+#include "soc_sector_projection.h"
 #include "bvk_fft.h"
 #include "../utils/utils_mem.h"
 #include "atomic_basis.h"
@@ -667,6 +668,7 @@ void Exx::build(const LibrpaParallelRouting routing,
         static_cast<std::size_t>(n_atoms) * static_cast<std::size_t>(n_atoms) * Rlist.size();
     const bool symmetry_reduces_rspace =
         symmetry_ctx.count_irreducible_blocks() < n_full_rspace_blocks;
+    const bool project_sectors = soc_sector_projection_requested(comm_h.comm);
     const bool use_symmetry_exx =
         this->use_symmetry_context
         && symmetry_ctx.available
@@ -677,7 +679,15 @@ void Exx::build(const LibrpaParallelRouting routing,
         && !symmetry_ctx.rspace_operations.empty()
         && symmetry_ctx.atom_to_type.size() == static_cast<std::size_t>(n_atoms)
         && symmetry_ctx.input_coord_frac.size() == static_cast<std::size_t>(n_atoms)
-        && symmetry_reduces_rspace;
+        && (symmetry_reduces_rspace || project_sectors);
+    if (project_sectors && (!use_symmetry_exx || n_spinor != 2 || !use_complex_exx_r))
+        throw std::invalid_argument("Spinor sector projection requires symmetry-enabled SOC EXX");
+    const auto stabilizers = project_sectors
+        ? build_spinor_sector_stabilizers(symmetry_ctx, pbc) : symmetry_rspace_sector_stars_t{};
+    if (project_sectors)
+        printf_comm_root(comm_h, "SOC sector projection EXX: %zu seeds, %zu targets, %zu operations\n",
+                         symmetry_ctx.count_irreducible_blocks(), n_full_rspace_blocks,
+                         symmetry_ctx.spin_operations.size());
 
 #ifdef LIBRPA_USE_LIBGDLA
     // EXX has the same contraction as CWCG, with bare V and one density
@@ -1286,8 +1296,12 @@ void Exx::build(const LibrpaParallelRouting routing,
             {
                 atom_nb[atom] = as_int(ab_wfc.get_atom_nb(atom));
             }
-            const auto blocks_full = restore_symmetry_spinor_rspace_blocks(
+            if (project_sectors)
+                project_spinor_sector_seeds(blocks_ir, symmetry_ctx, stabilizers, wfc_layouts, atom_nb, true);
+            auto blocks_full = restore_symmetry_spinor_rspace_blocks(
                 blocks_ir, symmetry_ctx, symmetry_sector_stars, wfc_layouts, atom_nb);
+            if (project_sectors)
+                pair_spinor_rspace_adjoint(blocks_full, pbc.period);
             exx_hs_ir_channels = {};
             for (int bra = 0; bra != n_spinor; ++bra)
             {

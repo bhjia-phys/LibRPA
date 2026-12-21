@@ -32,6 +32,19 @@ namespace localized_operator
 Matz zero_matrix(int n);
 double maximum_entry(const Matz& matrix);
 cplxdb phase(const Vector3_Order<double>& k, const Vector3_Order<int>& r);
+// Coefficients for one translation. The receiving matrices are initialized
+// with zero_matrix and may be shared across successive additions.
+struct FourierWeights
+{
+    cplxdb value;
+    std::array<cplxdb, 3> gradient{};
+    FourierWeights(const Vector3_Order<double>& k, const Vector3_Order<int>& r,
+                   const Matrix3& lattice, bool derivatives);
+    void add(const Matz& block, Matz& result, std::array<Matz, 3>* grad = nullptr,
+             int derivative = -1) const;
+};
+void validate_block(const Matz& block, int dimension);
+
 // A checked view for repeated transforms of immutable R blocks. The caller
 // owns the blocks for the lifetime of the view.
 class FourierSum

@@ -7,6 +7,8 @@
 #include <complex>
 #include <cstdlib>
 #include <string_view>
+#include <new>
+#include <vector>
 
 namespace librpa_int::soc_tr
 {
@@ -77,6 +79,20 @@ inline bool agree(MPI_Comm comm, Residual a, Residual b = {})
     return Residual{values[0], values[1]}.fits() && Residual{values[2], values[3]}.fits();
 }
 
+// Skip hypot only when the triangle inequality proves the current peak
+// cannot increase. The comparison near the screening cutoff still uses
+// exactly the same complex modulus as the backend, including tiny values.
+inline bool update_peak(std::complex<double> z, double &peak)
+{
+    const double x = std::abs(z.real()), y = std::abs(z.imag());
+    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+    if (x + y < peak) return true;
+    const double a = std::abs(z);
+    if (!std::isfinite(a)) return false;
+    peak = std::max(peak, a);
+    return true;
+}
+
 // W must be real in the time and cell representation, before the frequency
 // transform. An arbitrary complex screened interaction cannot be conjugated.
 template<class Blocks>
@@ -93,14 +109,95 @@ bool real_interaction(MPI_Comm comm, const Blocks &w)
             if (!tile.data) return agree(comm, {1, 0});
             for (const auto &v : *tile.data)
             {
-                if (!std::isfinite(v.real()) || !std::isfinite(v.imag()) ||
-                    std::abs(v.imag()) > Residual::absolute_limit)
+                if (std::abs(v.imag()) > Residual::absolute_limit || !update_peak(v, r.scale))
                     return agree(comm, {1, 0});
                 r.error = std::max(r.error, std::abs(v.imag()));
-                r.scale = std::max(r.scale, std::abs(v));
             }
         }
     return agree(comm, r);
+}
+
+struct ScreenedReality
+{
+    Residual kept;
+    bool unique;
+    Residual raw{1, 0};
+    int tiles = 0;
+    int retained = 0;
+};
+
+// LibGDLA folds aliases and sums contributions *before* screening a W tile.
+// Only a unique contributor per periodic key permits a local screening test.
+// Scan both populations together. Unverified layouts use the raw route.
+template<class Blocks>
+ScreenedReality screened_reality(MPI_Comm comm, const Blocks &w, int atoms,
+                                 const std::array<int, 3> &period, double threshold)
+{
+    // Bound temporary memory. Inconsistent layouts must not change collective counts.
+    constexpr int limit = 1 << 20;
+    int count = 1;
+    for (int n : {atoms, atoms, period[0], period[1], period[2]})
+    {
+        if (n <= 0 || count > limit / n) { count = 0; break; }
+        count *= n;
+    }
+    std::array<int, 5> layout{atoms, period[0], period[1], period[2], count};
+    auto root = layout;
+    MPI_Bcast(root.data(), 5, MPI_INT, 0, comm);
+    double cutoff = threshold;
+    MPI_Bcast(&cutoff, 1, MPI_DOUBLE, 0, comm);
+    int ok = count && layout == root && cutoff == threshold && std::isfinite(cutoff) && cutoff > 0;
+    std::vector<int> owners;
+    if (ok)
+    {
+        try { owners.assign(count, 0); }
+        catch (const std::bad_alloc &) { ok = 0; }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
+    if (!ok) return {{1, 0}, false};
+
+    Residual kept, raw;
+    int valid = 1, tiles = 0, retained = 0;
+    for (const auto &[i, row] : w)
+        for (const auto &[jr, tile] : row)
+        {
+            if (i < 0 || i >= atoms || jr.first < 0 || jr.first >= atoms ||
+                !tile.data || tile.data->size() == 0)
+            {
+                valid = 0;
+                continue;
+            }
+            int index = i * atoms + jr.first;
+            for (int d = 0; d < 3; ++d)
+            {
+                const int n = period[d];
+                index = index * n + (jr.second[d] % n + n) % n;
+            }
+            if (owners[index]) valid = 0;
+            owners[index] = 1;
+            ++tiles;
+            double magnitude = 0, imaginary = 0;
+            for (const auto &v : *tile.data)
+            {
+                if (!update_peak(v, magnitude)) valid = 0;
+                imaginary = std::max(imaginary, std::abs(v.imag()));
+            }
+            raw.error = std::max(raw.error, imaginary);
+            raw.scale = std::max(raw.scale, magnitude);
+            if (magnitude > cutoff)
+            {
+                ++retained;
+                kept.error = std::max(kept.error, imaginary);
+                kept.scale = std::max(kept.scale, magnitude);
+            }
+        }
+    MPI_Allreduce(MPI_IN_PLACE, owners.data(), count, MPI_INT, MPI_SUM, comm);
+    int counts[] = {1 - valid, tiles, retained};
+    MPI_Allreduce(MPI_IN_PLACE, counts, 3, MPI_INT, MPI_SUM, comm);
+    double values[] = {kept.error, kept.scale, raw.error, raw.scale};
+    MPI_Allreduce(MPI_IN_PLACE, values, 4, MPI_DOUBLE, MPI_MAX, comm);
+    const bool unique = !counts[0] && *std::max_element(owners.begin(), owners.end()) <= 1;
+    return {{values[0], values[1]}, unique, {values[2], values[3]}, counts[1], counts[2]};
 }
 
 // Theta maps 00 to 11 with a plus and 01 to 10 with a minus. RI tensors

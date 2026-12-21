@@ -142,7 +142,8 @@ bool symmetry_spin_u_equal(const std::array<std::complex<double>, 4>& u1,
  * @brief Validate spin operations against the spatial operation pool.
  *
  * Every spatial_id must reference an existing pool entry and every spin_u must
- * be unitary (|U^dagger U - I| < 1e-10 elementwise). Throws std::invalid_argument
+ * be unitary (|U^dagger U - I| < 1e-10 elementwise). A nonempty magnetic
+ * table needs at least one unitary operation. Throws std::invalid_argument
  * naming the offending operation index and the reason.
  */
 void validate_symmetry_spin_operations(
@@ -270,6 +271,12 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
     const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
     const AtomicBasis& right);
 
+// Check the entire q grid before reusing existing buffers or adding missing images.
+void ensure_symmetry_rectangular_q_map(
+    std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+    const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
+    const AtomicBasis& right);
+
 ComplexMatrix rotate_symmetry_kspace_matrix(const SymmetryContext& ctx,
                                           const std::vector<SpeciesBasisLayout>& layouts,
                                           const SymmetryKStarMember& member,
@@ -344,6 +351,30 @@ void build_symmetry_rspace_sector_stars(
     const std::vector<Vector3_Order<int>>& Rlist,
     symmetry_rspace_sector_stars_t& sector_stars,
     std::ostream* log = nullptr);
+
+//! Four spin channels in bra-major order. Use the projector only for static
+//! or imaginary-time bilinears, never for a single positive frequency.
+using SpinorRSpaceBlocks = std::array<symmetry_rspace_block_map_t, 4>;
+
+//! Collect the operations fixing each representative, including spin-only
+//! actions. The unique targets used for expansion are not changed.
+symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
+    const SymmetryContext& ctx, const PeriodicBoundaryData& pbc);
+
+//! Average each irreducible block over its stabilizer before unique expansion.
+//! Excluding antiunitary operations is useful as a spatial-only control.
+void project_spinor_sector_seeds(SpinorRSpaceBlocks& channels,
+                                 const SymmetryContext& ctx,
+                                 const symmetry_rspace_sector_stars_t& stabilizers,
+                                 const std::vector<SpeciesBasisLayout>& layouts,
+                                 const std::vector<int>& atom_nb,
+                                 bool include_antiunitary);
+
+//! Hermitize the expanded static or fixed-tau spinor operator. Each rank
+//! emits its own two half-contributions, summed by the normal additive
+//! redistribution. A missing partner on this rank is not an error.
+void pair_spinor_rspace_adjoint(SpinorRSpaceBlocks& channels,
+                                const Vector3_Order<int>& period);
 
 /*!
  * @brief Rotate one dense atom-pair block between symmetry-related real-space sectors.

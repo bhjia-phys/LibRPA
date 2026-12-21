@@ -639,21 +639,22 @@ void librpa_set_symmetry_spin_operations(
     // SymmetryContext as U_s = U[det(Q) Q] from the Cartesian axial rotation;
     // when spin_u is provided it is used as given (upstream authority).
 
-    const std::string tname = "api_set_symmetry_spin_operations";
-    profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
-
     const auto source = static_cast<SymmetrySpinActionSource>(spin_action_source);
     auto pds = librpa_int::api::get_dataset_instance(h);
-    auto &ops = pds->spg_symops;
-    auto &spin_ops = pds->spg_spin_ops;
+    // Validate a complete replacement before exposing either table to a handler.
+    decltype(pds->spg_symops) ops;
+    decltype(pds->spg_spin_ops) spin_ops;
 
     // Spatial part: identical normalization to librpa_set_symmetry_operations.
-    ops.clear();
     ops.reserve(static_cast<std::size_t>(n_ops));
-    spin_ops.clear();
     spin_ops.reserve(static_cast<std::size_t>(n_ops));
     for (int isym = 0; isym != n_ops; ++isym)
     {
+        if (antiunitary && antiunitary[isym] != 0 && antiunitary[isym] != 1)
+            throw LIBRPA_RUNTIME_ERROR("antiunitary must be 0 or 1");
+        for (int d = 0; trans && d < 3; ++d)
+            if (!std::isfinite(trans[3 * isym + d]))
+                throw LIBRPA_RUNTIME_ERROR("non-finite symmetry translation");
         const int* rot = rotmats + 9 * isym;
         std::array<double, 9> array_rotmt{
             static_cast<double>(rot[0]), static_cast<double>(rot[1]), static_cast<double>(rot[2]),
@@ -686,6 +687,10 @@ void librpa_set_symmetry_spin_operations(
     }
     // Unitarity of every provided spin_u (identity by default trivially passes).
     librpa_int::validate_symmetry_spin_operations(spin_ops, ops.size());
+    const std::string tname = "api_set_symmetry_spin_operations";
+    profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
+    pds->spg_symops.swap(ops);
+    pds->spg_spin_ops.swap(spin_ops);
     pds->spg_spin_ops_explicit = true;
     pds->spg_grey_group = grey_group != 0;
     pds->invalidate_compute_objects();

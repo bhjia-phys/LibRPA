@@ -1,4 +1,5 @@
 #include "fixed_basis.h"
+#include "../hartree_density.h"
 #include "../../mpi/collective_stage.h"
 
 #include <algorithm>
@@ -497,6 +498,43 @@ Matz project_to_nearest_unitary(const Matz& transform)
     return result;
 }
 
+void solve_fixed_pair(MeanField& next_live, const MeanField& reference, const Matz& matrix,
+                      int spin, int kpoint, Matz& unitary)
+{
+    std::vector<double> eigenvalues;
+    diagonalize_hermitian(matrix, eigenvalues, unitary);
+
+    for (int band = 0; band < reference.get_n_bands(); ++band)
+    {
+        next_live.get_eigenvals()[spin](kpoint, band) =
+            eigenvalues.at(band);
+    }
+
+    const Matz reference_rows = collect_reference_wfc_rows(
+        reference, spin, kpoint, unitary.major());
+    const Matz rotated_rows =
+        transpose(unitary, false) * reference_rows;
+    store_wfc_rows(next_live, spin, kpoint, rotated_rows);
+}
+
+void share_fixed_pairs(MeanField& next_live, FixedBasisDiagonalizationResult& result,
+                       const MpiCommHandler& comm)
+{
+    for (int spin = 0; spin < next_live.get_n_spins(); ++spin)
+        for (int k = 0; k < next_live.get_n_kpoints(); ++k)
+        {
+            const int owner = k % comm.nprocs;
+            auto& u = result.unitary.at(spin).at(k);
+            comm.bcast_large(u.ptr(), u.size(), owner);
+            comm.bcast(&next_live.get_eigenvals()[spin](k, 0), next_live.get_n_bands(), owner);
+            for (int c = 0; c < next_live.get_n_spinor(); ++c)
+            {
+                auto& block = next_live.get_eigenvectors().at(spin).at(c).at(k);
+                comm.bcast_large(block.c, block.size, owner);
+            }
+        }
+}
+
 } // namespace
 
 ScopedReferenceEigenvectors::ScopedReferenceEigenvectors(
@@ -869,22 +907,8 @@ FixedBasisDiagonalizationResult diagonalize_in_reference_basis(
                     result.unitary[spin][kpoint] = Matz(matrix.nr(), matrix.nc(), matrix.major());
                     continue;
                 }
-                std::vector<double> eigenvalues;
-                Matz unitary;
-                diagonalize_hermitian(matrix, eigenvalues, unitary);
-                result.unitary[spin][kpoint] = unitary;
-
-                for (int band = 0; band < reference.get_n_bands(); ++band)
-                {
-                    next_live.get_eigenvals()[spin](kpoint, band) =
-                        eigenvalues.at(band);
-                }
-
-                const Matz reference_rows = collect_reference_wfc_rows(
-                    reference, spin, kpoint, unitary.major());
-                const Matz rotated_rows =
-                    transpose(unitary, false) * reference_rows;
-                store_wfc_rows(next_live, spin, kpoint, rotated_rows);
+                solve_fixed_pair(next_live, reference, matrix, spin, kpoint,
+                                 result.unitary[spin][kpoint]);
             }
         }
     };
@@ -892,25 +916,126 @@ FixedBasisDiagonalizationResult diagonalize_in_reference_basis(
     {
         // An eigensolver error on any owner must interrupt all ranks before broadcasts.
         collective_all_stage(*comm, "QSGW local eigensystems", solve);
-        for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-            for (int k = 0; k < reference.get_n_kpoints(); ++k)
-            {
-                const int owner = k % comm->nprocs;
-                auto& u = result.unitary.at(spin).at(k);
-                comm->bcast_large(u.ptr(), u.size(), owner);
-                comm->bcast(&next_live.get_eigenvals()[spin](k, 0), reference.get_n_bands(), owner);
-                for (int c = 0; c < reference.get_n_spinor(); ++c)
-                {
-                    auto& block = next_live.get_eigenvectors().at(spin).at(c).at(k);
-                    comm->bcast_large(block.c, block.size, owner);
-                }
-            }
+        share_fixed_pairs(next_live, result, *comm);
     }
     else
         solve();
 
     live = std::move(next_live);
     return result;
+}
+
+std::vector<Matz> HartreeTrial::evaluate(
+    const MeanField& live, const SpinKMatrixMap& h, const std::vector<double>& weights,
+    double electrons, OccupationResult& occupations)
+{
+    ready_ = false;
+    const auto& ref = reference_;
+    const auto& comm = comm_;
+    const int nk = ref.get_n_kpoints(), ns = ref.get_n_spins(), nb = ref.get_n_bands();
+    const int nao = ref.get_n_aos();
+    collective_all_stage(comm, "QSGW Hartree local eigensystems", [&] {
+        if (&live == &ref || !live.initialized() || !ref.initialized() || ref.get_n_spinor() < 1)
+            throw std::invalid_argument("Invalid Hartree trial mean fields");
+        require_same_meanfield_shape(live, ref);
+        if (!state_.initialized())
+        {
+            require_valid_wfc(ref, "reference");
+            require_valid_wfc(live, "live");
+            for (const auto& levels : live.get_eigenvals())
+                if (levels.nr != nk || levels.nc != nb)
+                    throw std::invalid_argument("Invalid Hartree trial spectrum");
+            state_ = live;
+        }
+        require_valid_hamiltonian(h, ref);
+        for (int s = 0; s < ns; ++s)
+            for (int k = 0; k < nk; ++k)
+            {
+                auto& u = rotations_.unitary[s][k];
+                const auto& block = h.at(s).at(k);
+                if (k % comm.nprocs == comm.myid)
+                    solve_fixed_pair(state_, ref, block, s, k, u);
+                else
+                {
+                    if (u.nr() != nb || u.nc() != nb || u.major() != block.major())
+                        u = Matz(nb, nb, block.major());
+                    for (int b = 0; b < nb; ++b) state_.get_eigenvals()[s](k, b) = 0;
+                }
+            }
+    });
+    // Only one contributor per k. Occupations still use the entire spectrum
+    // and the same degeneracy, fractional filling and electron-count rules.
+    for (auto& levels : state_.get_eigenvals())
+        for (std::size_t begin = 0; begin < std::size_t(nk) * nb;)
+        {
+            const int n = std::min<std::size_t>(1u << 22, std::size_t(nk) * nb - begin);
+            comm.allreduce(MPI_IN_PLACE, levels.c + begin, n, MPI_SUM);
+            begin += n;
+        }
+    std::vector<Matz> density;
+    std::vector<cplxdb> panel;
+    constexpr std::size_t cap = (16u << 20) / sizeof(cplxdb);
+    const std::size_t width = std::size_t(nao) * nao;
+    collective_all_stage(comm, "QSGW Hartree owner density", [&] {
+        occupations = update_qsgw_occupations(state_, ref, weights, electrons);
+        density.reserve(nk);
+        for (int k = 0; k < nk; ++k)
+        {
+            density.emplace_back(nao, nao, MAJOR::COL);
+            if (k % comm.nprocs != comm.myid) continue;
+            for (int s = 0; s < ns; ++s)
+            {
+                for (int b = 0; b < nb; ++b)
+                {
+                    const double w = state_.get_weight()[s](k, b);
+                    if (!std::isfinite(w) || w < 0)
+                        throw std::invalid_argument("Invalid Hartree trial occupation");
+                }
+                for (int c = 0; c < ref.get_n_spinor(); ++c)
+                {
+                    const auto& channel = state_.get_eigenvectors().at(s).at(c).at(k);
+                    for (int i = 0; i < channel.size; ++i)
+                        if (!std::isfinite(channel.c[i].real()) || !std::isfinite(channel.c[i].imag()))
+                            throw std::invalid_argument("Non-finite Hartree trial wavefunction");
+                    Matz coefficients(nao, nb, channel.c, MAJOR::COL);
+                    add_hartree_channel(density.back(), coefficients, state_, s, k);
+                }
+            }
+        }
+        if (width <= cap) panel.resize(std::min<std::size_t>(nk, cap / width) * width);
+    });
+    for (int first = 0; first < nk;)
+    {
+        if (width > cap)
+        {
+            for (std::size_t i = 0; i < width; i += cap)
+                comm.allreduce(MPI_IN_PLACE, density[first].ptr() + i,
+                               static_cast<int>(std::min(cap, width - i)), MPI_SUM);
+            ++first;
+            continue;
+        }
+        const int n = std::min(nk - first, static_cast<int>(panel.size() / width));
+        for (int i = 0; i < n; ++i)
+            std::copy_n(density[first + i].ptr(), width, panel.data() + i * width);
+        comm.allreduce(MPI_IN_PLACE, panel.data(), static_cast<int>(n * width), MPI_SUM);
+        for (int i = 0; i < n; ++i)
+            std::copy_n(panel.data() + i * width, width, density[first + i].ptr());
+        first += n;
+    }
+    ready_ = true;
+    return density;
+}
+
+FixedBasisDiagonalizationResult HartreeTrial::publish(MeanField& live)
+{
+    collective_all_stage(comm_, "QSGW Hartree accepted eigensystems", [&] {
+        if (!ready_ || &live == &reference_)
+            throw std::logic_error("Missing or aliased Hartree trial");
+    });
+    share_fixed_pairs(state_, rotations_, comm_);
+    ready_ = false;
+    live = std::move(state_);
+    return std::move(rotations_);
 }
 
 } // namespace qsgw

@@ -35,6 +35,32 @@
 
 ### Added
 
+- An opt-in magnetic projection for periodic SOC EXX and GW uses the
+  spinor block operations below before the band transformation. QSGW
+  checks the projection setting on restart. See the developer options.
+  Projection rejects non-closed magnetic actions and non-uniform copies
+  of equivalent spinor operations, including on a one-point mesh.
+  It also rejects rotations that do not preserve the mesh periods,
+  even when every stored translation appears to map to itself.
+
+- Added a spinor real-space stabilizer average for explicit magnetic
+  groups. It retains all operations that fix an irreducible block while
+  keeping one independent restore route per output block.
+
+- Added adjoint pairing of spinor real-space blocks at fixed imaginary
+  time or for static operators, including screened and rank-split pairs.
+
+- QSGW can use shortest atom-pair images for the sampled correction
+  in H(R) export and live velocities with `qsgw_hr_atom_pair_images`.
+  The default preserves the original cell-based interpolation. Live
+  current-HR checkpoints bind the image choice and fractional centers.
+
+- An internal full-grid spinor response builder retains both time parities
+  and ordered atom pairs. This fixes the response in nonreciprocal models
+  when called directly. The existing GW and QSGW screening path still
+  assumes reciprocity and reports the imaginary part of the real-space
+  charge response. General nonreciprocal screening is unsupported.
+
 - QSGW supports three-dimensional analytic head and wing option 53 with
   `current_hr` or `rotate_reference`. The s-subspace and Wc requirements
   are the same as for G0W0. Existing input defaults are unchanged.
@@ -126,6 +152,38 @@
 - GW now rejects duplicate or nonfinite time and frequency nodes before
   building the response. This prevents invalid buffer reuse and lets a
   caller retry with corrected options on the same handler.
+
+- Magnetic covariance checks now reject malformed or non-finite endpoint
+  weights and non-finite sewing residuals. Failures identify the spatial
+  and antiunitary action, individual residuals and affected bands without
+  changing the acceptance tolerance.
+
+- Shortest-image BvK remapping (option 1) could lose the true nearest
+  atom pair in a skew cell. Bound the search in the lattice metric and
+  select ties relative to the final minimum in both directions.
+
+- The QSGW restart verifier rejected a valid Hartree checkpoint because it
+  compared the outgoing and entering field labels literally. Match the
+  field at the same state index, verify serialized elements exactly,
+  check the recomputed grid and path fields to roundoff, and check any
+  additional copy in the uninterrupted trajectory.
+
+- QSGW on the pre-release fixed-frame implementation at b5f6ffaf used
+  different target energies for entries of one degenerate block. A two-level
+  pole model changed by 0.001 Ha under rotation. Use whole level blocks and
+  invariant sample coordinates, protect the shifted cut and report the
+  Hermiticity defect before completing the upper triangle. For affected
+  systems start a new trajectory when comparing old and new results.
+
+- Check the accepted QSGW state against the enabled magnetic symmetries
+  before publishing an export or checkpoint, including the last update.
+  Previously a failing one-shot state could be detected only at restart.
+  In shifted-cut calculations without a full matrix trace, fit only the
+  retained part of the static correlation potential.
+
+- Reject non-finite magnetic symmetry data and invalid operation flags before
+  replacing the active table. Previously, a NaN could pass the unitarity test
+  and a failed update could leave partially installed symmetry operations.
 
 - Fixed Gamma screening of Hermitian complex Coulomb matrices and complex
   macroscopic head values in the internal Wc interface. Before this fix,

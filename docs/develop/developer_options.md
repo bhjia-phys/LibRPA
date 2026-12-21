@@ -55,6 +55,48 @@ root after analytic continuation. Check the full spectrum as well as the
 band edges. For a numerical audit, compare each restored tile with a
 direct contraction of the same screened inputs before using it in GW.
 
+### Magnetic projection of real-space SOC operators
+
+For an explicit magnetic operation table and an unshifted periodic mesh,
+set `LIBRPA_SOC_SECTOR_PROJECTION=1` on every rank to test projection
+before the EXX and GW operators enter the band basis. The default is off.
+Enable the crystal symmetry routes for EXX and GW. Supply both spinor
+components and the complete band space to GW. A missing spin table,
+incomplete periodic coverage, or inconsistent switch values are errors.
+The active magnetic actions must form a group, including the spin part
+up to a global phase. Equivalent copies must have equal multiplicities.
+Each active rotation must preserve the Born-von Karman translation
+lattice. For a row rotation \(g\) and periods \(n_i\), each
+\(n_i g_{ij}/n_j\) must be integral. Otherwise the same periodic block
+would acquire different images depending on which copy was rotated.
+Only the supplied group acts on the spin channels. A magnetic subgroup
+without time reversal retains its spin polarization.
+
+Let \(b=(I,J,R)\), and let \(H_b\) be the operations that fix this label
+modulo the simulation cell. Average each representative over \(H_b\),
+including the orbital rotation, spin mixing and, for an antiunitary
+operation, the conjugation and spin reversal. Expand the resulting block
+once to each distinct target. For any target \(g b\), all operations
+taking \(b\) there are \(gH_b\). This gives the same average as projecting
+the expanded operator on the full group. It cannot recover independent
+contributions discarded by screening the representative.
+
+Pair the expanded spinor blocks by
+\[
+   X_{IJ}^{ab}(R) \gets
+   \tfrac12 [X_{IJ}^{ab}(R) + X_{JI}^{ba}(-R)^\dagger].
+\]
+Each process supplies both halves to the additive redistribution. The two
+signs of imaginary time are handled separately. Neither operation makes
+a positive-frequency self-energy Hermitian. Raw per-rank time files can
+contain partial contributions and must be summed by key.
+
+This switch changes the computed operator. QSGW checkpoints record it
+and reject a mismatch on restart. Compare runs with and without projection
+and check the changes to spectral quantities. Keep the independent
+endpoint covariance test enabled. The separate time-reversal reuse
+switch can save contractions without changing the chosen projector.
+
 ### Time-reversed spin channels in periodic SOC calculations
 
 Set the internal environment variable `LIBRPA_SOC_TR_REUSE=1` on every
@@ -106,6 +148,41 @@ Count successful checks on **one** rank and confirm the counts against
 self-energy and quasiparticle root with a run omitting the variable.
 Analytic continuation may amplify small changes in the imaginary-axis data.
 
+For periodic complex GW with a positive W threshold, read
+`SOC TR screened Wc` once per time node. `tiles` counts all blocks and
+`retained` counts those whose largest magnitude exceeds that threshold.
+With one contributor per periodic atom-pair image, either the raw or
+retained set may pass the reality check. On aliasing or unsupported
+layouts the solver uses the original full-field check. The G check
+still applies. An empty retained set can save calls without saving
+appreciable time.
+
+### Spinor C-G products from a fixed-site operation
+
+Set `LIBRPA_SOC_X_REUSE=1` on all ranks to request this independent
+optimization (default off). Use a periodic complex LibGDLA build with
+conjugating X images, explicit SOC actions and AO and auxiliary shells.
+The corresponding real-space symmetry route must be active. Use one
+spin channel, two components, k-distributed states, complete bands and
+zero G threshold. The response also requires unordered, unmasked bands.
+
+The solver selects a site-preserving involution with real diagonal
+orbital signs. The spin action, including time reversal for an
+antiunitary operation, must preserve each channel up to a real sign.
+For such an operation, write \(s_a\) for the AO signs and \(\eta\)
+for the channel sign. The G test compares the mapped block to
+\(\eta s_a s_b G_{ab}\), conjugating G for an antiunitary operation.
+C has a third (auxiliary) sign and no spin sign. Periodic ownership and
+support must match after screening. C must meet an additional absolute
+bound of `1e-12`. G must pass the spin-pair bounds above at both time
+signs. Failure clears the active image plan before the next contraction.
+
+Inspect `SOC X C` for the chosen operation and `SOC X G` for each
+channel tested. A zero phase selects direct products. Local error
+prints can stop after the first failed tile. A nonzero phase permits
+reuse in compatible batches. Check backend counters and wall time to
+measure actual savings.
+
 ### Full-grid Green's functions with irreducible k points
 
 The scalar kBLACS path uses representatives for one spin, one process
@@ -127,6 +204,37 @@ Full-grid occupations already have per-member weights. The separate path
 for input files containing only irreducible k points retains its original
 star weights. Spinors, masked full-grid calculations and matrices split
 across BLACS ranks keep their existing routes.
+
+## Distributed QSGW work
+
+The following internal environment switches default to off. Set each
+one consistently across MPI ranks. For a control, omit that variable
+and keep inputs, cutoffs, MPI layout and other switches fixed.
+
+- `LIBRPA_SIGC_K_BATCH=1` groups the real-space self-energy transform
+  and projection onto complete target k points. It requires replicated
+  target wavefunctions, full matrix storage, more than one k point and
+  no simultaneous AO matrix dump. Existing k-local and dense root
+  projection paths take precedence. For coefficients stored as
+  (band, AO), the product is
+  \(\overline C_a\,\Sigma^{ab}\,C_b^T\), including the off-diagonal
+  spin components. The solver restores distributed matrix ownership
+  and gathers only the band diagonals to the root. A 64 MiB limit
+  applies to each packing array. Large layouts or Fourier support keep
+  the previous path. `Sigma rotation batched over` records eligible
+  targets. Check the timer as an individual transform can fall back.
+- `LIBRPA_HARTREE_K_OWNER=1` requires an active Hartree inner loop and
+  multiple ranks. Each owner diagonalizes its trial k points. Ranks
+  determine occupations from the complete spectrum and reduce the AO
+  density over owners. The periodic Hartree kernel receives the same
+  grid and reference density. Intermediate potential projections use
+  bounded panels on eligible layouts. The residual test still includes
+  both AO and reference-band matrices on the mesh and requested path.
+  The solver publishes a full set of trial eigenvectors only on
+  acceptance. Include `QSGW Hartree accepted eigenpair sync_s` in the
+  timing in addition to the per-step grid, field and feedback timers.
+  Check each residual, gap and acceptance decision, both exported
+  Hartree representations and the first step after a restart.
 
 ## Real FP64 Gamma screening
 

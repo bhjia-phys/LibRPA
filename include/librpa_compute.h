@@ -386,6 +386,10 @@ LibrpaQsgwTask *librpa_create_qsgw_task(LibrpaHandler *, const LibrpaOptions *,
  * Supply Vxc for the original source grid and gauge; retain its dimensions
  * before preparation if needed. */
 void librpa_prepare_qsgw_task(LibrpaQsgwTask *);
+/** Split the mesh correction over shortest atom-pair images in exported
+ * H(R) and current_hr velocities. Call collectively before preparation.
+ * Disabled by default, preserving the existing cell-boundary splitting. */
+void librpa_set_qsgw_hr_atom_pair_images(LibrpaQsgwTask *, int enabled);
 void librpa_set_qsgw_output_sink(LibrpaQsgwTask *, LibrpaQsgwOutputSink, void *user_data);
 void librpa_run_qsgw_task(LibrpaQsgwTask *);
 void librpa_delete_qsgw_task(LibrpaQsgwTask *);

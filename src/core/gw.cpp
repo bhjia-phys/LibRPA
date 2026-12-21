@@ -58,6 +58,9 @@
 #include "../utils/libri_contraction_device.h"
 #include <RI/global/Tensor.h>
 #include <RI/physics/GW.h>
+#include "soc_sector_projection.h"
+#include "gdla_signed_blocks.h"
+#include "sigma_k_batch.h"
 #include "../utils/libri_output_filter.h"
 using RI::Tensor;
 using RI::Communicate_Tensors_Map_Judge::comm_map2;
@@ -68,7 +71,7 @@ using RI::Communicate_Tensors_Map_Judge::comm_map2_first;
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
 #include "soc_time_reversal.h"
-#include "gdla_signed_blocks.h"
+#include "soc_x_stars.h"
 #endif
 
 namespace librpa_int
@@ -593,6 +596,8 @@ static gw_spinor_ztensor_maps_t restore_symmetry_spinor_ao_rspace_tensor_map_gw(
     const gw_spinor_ztensor_maps_t& tensors_ir_channels,
     const SymmetryContext& symmetry_ctx,
     const symmetry_rspace_sector_stars_t& sector_stars,
+    const symmetry_rspace_sector_stars_t& stabilizers,
+    const Vector3_Order<int>& period,
     const AtomicBasis& atbasis_wfc)
 {
     const auto wfc_layouts = atbasis_wfc.build_species_basis_layouts(symmetry_ctx.atom_to_type);
@@ -617,8 +622,12 @@ static gw_spinor_ztensor_maps_t restore_symmetry_spinor_ao_rspace_tensor_map_gw(
         }
     }
 
+    if (!stabilizers.empty())
+        project_spinor_sector_seeds(blocks_ir, symmetry_ctx, stabilizers, wfc_layouts, atom_nb, true);
     auto blocks_full = restore_symmetry_spinor_rspace_blocks(
         blocks_ir, symmetry_ctx, sector_stars, wfc_layouts, atom_nb);
+    if (!stabilizers.empty())
+        pair_spinor_rspace_adjoint(blocks_full, period);
 
     gw_spinor_ztensor_maps_t tensors_full;
     for (std::size_t channel = 0; channel != 4; ++channel)
@@ -1808,6 +1817,7 @@ void G0W0::build_spacetime(
         static_cast<std::size_t>(natom) * static_cast<std::size_t>(natom) * pbc.Rlist.size();
     const bool symmetry_reduces_rspace =
         symmetry_ctx.count_irreducible_blocks() < n_full_rspace_blocks;
+    const bool project_sectors = soc_sector_projection_requested(comm_h.comm);
     const bool sigc_rspace_symmetry_available =
         this->use_symmetry_context
         && symmetry_ctx.available
@@ -1818,13 +1828,22 @@ void G0W0::build_spacetime(
         && !symmetry_ctx.rspace_operations.empty()
         && symmetry_ctx.atom_to_type.size() == static_cast<std::size_t>(natom)
         && symmetry_ctx.input_coord_frac.size() == static_cast<std::size_t>(natom)
-        && symmetry_reduces_rspace;
+        && (symmetry_reduces_rspace || project_sectors);
     const bool sigc_band_space_complete =
         rspace_symmetry_has_complete_band_space(mf, -1);
     const bool use_gf_symmetry = this->use_symmetry_context &&
         symmetry_allows_gf_reuse(mf, symmetry_ctx, pbc.kfrac_list);
     const bool use_input_sigc_symmetry =
         sigc_rspace_symmetry_available && sigc_band_space_complete;
+    if (project_sectors && (!use_input_sigc_symmetry || mf.get_n_spinor() != 2 || !use_complex_tensor))
+        throw std::invalid_argument(
+            "Spinor sector projection requires symmetry-enabled SOC GW with complete band space");
+    const auto stabilizers = project_sectors
+        ? build_spinor_sector_stabilizers(symmetry_ctx, pbc) : symmetry_rspace_sector_stars_t{};
+    if (project_sectors)
+        printf_comm_root(comm_h, "SOC sector projection GW: %zu seeds, %zu targets, %zu operations\n",
+                         symmetry_ctx.count_irreducible_blocks(), n_full_rspace_blocks,
+                         symmetry_ctx.spin_operations.size());
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::GW> gw_gdla;
     using SpinorGW = gdla::contractions::PeriodicGW<cplxdb>;
@@ -1973,6 +1992,15 @@ void G0W0::build_spacetime(
         else
             gw_libri.set_symmetry(false, {});
     }
+#ifdef LIBRPA_HAS_SOC_X_STARS
+    soc_x::Reuse soc_x_plan;
+    if (mf.get_n_spinor() == 2)
+        soc_x_plan.prepare(comm_h.comm, gw_gdla_cplx && periodic_gdla && use_input_sigc_symmetry &&
+                          this->is_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+                          sigc_band_space_complete && libri_threshold_G == 0,
+                          symmetry_ctx, atbasis_abf, atbasis_wfc, pbc.period_array, LRI_Cs.data_libri,
+                          libri_threshold_C, global::ofs_myid);
+#endif
     profiler.stop("g0w0_build_spacetime_2");
     lib_printf_root("Time for %s G0W0 setup (seconds, Wall/CPU): %f %f\n",
             request_gdla ? "LibGDLA" : "LibRI",
@@ -2088,7 +2116,8 @@ void G0W0::build_spacetime(
         if (use_complex_tensor)
         {
             auto it = tau_Wc_libri_cplx.find(tau);
-            const auto &Wc_libri = (it == tau_Wc_libri_cplx.end())? ztensor_map{} : it->second;
+            const ztensor_map empty;
+            const auto &Wc_libri = (it == tau_Wc_libri_cplx.end()) ? empty : it->second;
             for (const auto &w: Wc_libri)
             {
                 n_obj_wc_libri += w.second.size();
@@ -2096,7 +2125,21 @@ void G0W0::build_spacetime(
 #ifdef LIBRPA_USE_LIBGDLA
             if (check_soc_pair)
             {
-                real_wc = soc_tr::real_interaction(comm_h.comm, Wc_libri);
+                if (periodic_gdla && gw_gdla_cplx)
+                {
+                    const auto check = soc_tr::screened_reality(
+                        comm_h.comm, Wc_libri, natom, pbc.period_array, libri_threshold_Wc);
+                    // Preserve the unscreened fallback on aliases and unsupported layouts.
+                    real_wc = check.unique ? (check.raw.fits() || check.kept.fits())
+                                           : soc_tr::real_interaction(comm_h.comm, Wc_libri);
+                    global::ofs_myid << "SOC TR screened Wc tau=" << itau + 1
+                                     << " unique=" << check.unique << " imag=" << check.kept.error
+                                     << " peak=" << check.kept.scale << " reuse=" << real_wc
+                                     << " raw_imag=" << check.raw.error << " raw_peak=" << check.raw.scale
+                                     << " retained=" << check.retained << " tiles=" << check.tiles << "\n";
+                }
+                else
+                    real_wc = soc_tr::real_interaction(comm_h.comm, Wc_libri);
                 global::ofs_myid << "SOC TR Wc tau=" << itau + 1 << " real=" << real_wc << "\n";
             }
             if (gw_gdla_cplx)
@@ -2109,7 +2152,8 @@ void G0W0::build_spacetime(
         else
         {
             auto it = tau_Wc_libri.find(tau);
-            const auto &Wc_libri = (it == tau_Wc_libri.end())? dtensor_map{} : it->second;
+            const dtensor_map empty;
+            const auto &Wc_libri = (it == tau_Wc_libri.end()) ? empty : it->second;
             for (const auto &w: Wc_libri)
             {
                 n_obj_wc_libri += w.second.size();
@@ -2290,6 +2334,9 @@ void G0W0::build_spacetime(
             };
 
             std::array<bool, 2> paired_spin{};
+            // Preserve the actual tested G(+/-tau) on a global TR rejection,
+            // including an empty contribution on a rank without local tiles.
+            std::array<std::optional<std::map<double, ztensor_map>>, 2> fallback;
             for (int ispinor_bra = 0; ispinor_bra < n_spinor; ispinor_bra++)
             {
                 for (int ispinor_ket = 0; ispinor_ket < n_spinor; ispinor_ket++)
@@ -2318,7 +2365,13 @@ void G0W0::build_spacetime(
                                     ispin, bra, ket, this->pbc, this->symmetry_context, use_gf_symmetry,
                                     this->pbc.kfrac_list, taus, Rs_gf, greens);
                             };
-                            build_pair(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
+                            if (ispinor_bra == 1 && fallback[ispinor_ket])
+                            {
+                                tau_gf_libri_cplx.swap(*fallback[ispinor_ket]);
+                                fallback[ispinor_ket].reset();
+                            }
+                            else
+                                build_pair(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
 #ifdef LIBRPA_USE_LIBGDLA
                             if (real_wc && ispinor_bra == 0)
                             {
@@ -2328,6 +2381,8 @@ void G0W0::build_spacetime(
                                 paired_spin[ispinor_ket] = soc_tr::agree(comm_h.comm,
                                     soc_tr::compare(tau_gf_libri_cplx.at(tau), other.at(tau), sign),
                                     soc_tr::compare(tau_gf_libri_cplx.at(-tau), other.at(-tau), sign));
+                                if (!paired_spin[ispinor_ket])
+                                    fallback[1 - ispinor_ket].emplace(std::move(other));
                                 global::ofs_myid << "SOC TR GW tau=" << itau + 1 << " ket=" << ispinor_ket
                                                  << " reuse=" << paired_spin[ispinor_ket] << "\n";
                             }
@@ -2405,10 +2460,9 @@ void G0W0::build_spacetime(
                             align_gdla_signed_blocks(comm_h.comm, natom, use_input_sigc_symmetry, sigma);
                         }
 #if __has_include(<gdla/contractions/detail/periodic_gw_stars.hpp>)
-                        if constexpr (std::is_same_v<std::decay_t<decltype(solver)>, gdla::contractions::GW>)
-                            if (solver.restored_x_blocks())
-                                global::ofs_myid << "LibGDLA GW X stars restored_local_last_call="
-                                                 << solver.restored_x_blocks() << std::endl;
+                        if (solver.restored_x_blocks())
+                            global::ofs_myid << "LibGDLA GW X stars restored_local_last_call="
+                                             << solver.restored_x_blocks() << std::endl;
 #endif
                         if (restore_input_sigc_output && !defer_spinor_sigc_restore)
                             for (auto &blocks : sigma)
@@ -2432,6 +2486,12 @@ void G0W0::build_spacetime(
                     };
                     if (gw_gdla_cplx)
                     {
+#ifdef LIBRPA_HAS_SOC_X_STARS
+                        if (soc_x_plan)
+                            soc_x_plan.apply(comm_h.comm, *gw_gdla_cplx, tau_gf_libri_cplx.at(tau),
+                                             tau_gf_libri_cplx.at(-tau), ispinor_bra, ispinor_ket,
+                                             global::ofs_myid);
+#endif
                         contract_signed(*gw_gdla_cplx, tau_gf_libri_cplx, sigc_posi_tau_cplx, sigc_nega_tau_cplx);
                         // Reconstruct in tau before the complex sine transform. In the
                         // sector path all four components still undergo the joint lift.
@@ -2665,12 +2725,12 @@ void G0W0::build_spacetime(
                 auto sigc_posi_tau_full_channels =
                     restore_symmetry_spinor_ao_rspace_tensor_map_gw(
                         sigc_posi_tau_ir_channels, symmetry_ctx,
-                        symmetry_sector_stars, this->atbasis_wfc);
+                        symmetry_sector_stars, stabilizers, pbc.period, this->atbasis_wfc);
+                sigc_posi_tau_ir_channels = {};
                 auto sigc_nega_tau_full_channels =
                     restore_symmetry_spinor_ao_rspace_tensor_map_gw(
                         sigc_nega_tau_ir_channels, symmetry_ctx,
-                        symmetry_sector_stars, this->atbasis_wfc);
-                sigc_posi_tau_ir_channels = {};
+                        symmetry_sector_stars, stabilizers, pbc.period, this->atbasis_wfc);
                 sigc_nega_tau_ir_channels = {};
                 for (int ispinor_bra = 0; ispinor_bra != n_spinor; ispinor_bra++)
                 {
@@ -2678,6 +2738,17 @@ void G0W0::build_spacetime(
                     {
                         const auto channel =
                             static_cast<std::size_t>(ispinor_bra * 2 + ispinor_ket);
+                        if (project_sectors)
+                        {
+                            // Retain the union of the two signed supports. Each
+                            // rank contributes additively, including zero partners.
+                            std::array<ztensor_map, 2> signs{
+                                std::move(sigc_posi_tau_full_channels[channel]),
+                                std::move(sigc_nega_tau_full_channels[channel])};
+                            align_gdla_signed_blocks(comm_h.comm, natom, true, signs);
+                            sigc_posi_tau_full_channels[channel] = std::move(signs[0]);
+                            sigc_nega_tau_full_channels[channel] = std::move(signs[1]);
+                        }
                         flush_sigc_channel(ispinor_bra, ispinor_ket,
                                            sigc_posi_tau_full_channels[channel],
                                            sigc_nega_tau_full_channels[channel],
@@ -2972,6 +3043,12 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                 sigc_ijk_s1.insert({IJ.second, ik});
         }
     }
+    SigmaKBatch batch(comm_h);
+    batch.prepare(!use_klocal_rotation && !use_root_dense_projection && keep_full &&
+                  !output_sigc_mat_kf, n_target_kpoints, n_spins, n_spinor, atbasis_wfc,
+                  desc_nao_nao, desc_nband_nband_opt, wfc_target);
+    if (batch.active())
+        global::ofs_myid << "Sigma rotation batched over " << n_target_kpoints << " k points\n";
     auto collect_sigc_nao_from_ijk =
         [this, &desc_nao_nao](Matz &sigc_nao_nao,
                               const std::map<int, std::map<int, Matz>> &sigc_ij)
@@ -3302,11 +3379,23 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                     }
                     global::profiler.stop("g0w0_build_sigc_KS_find_bvk");
 
-                    global::profiler.start("g0w0_build_sigc_KS_rotate_kserial");
+                    const auto rotation_timer = batch.active() ? "g0w0_build_sigc_KS_rotate_kbatch"
+                                                               : "g0w0_build_sigc_KS_rotate_kserial";
+                    global::profiler.start(rotation_timer);
                     desc_nband_nband_fb.init(n_bands, n_bands, n_bands, n_bands, 0, 0);
                     auto sigc_nband_nband_fb = init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
                     for (const auto& freq: this->tfg.get_freq_nodes())
                     {
+                        if (batch.active() && batch.apply(
+                                sigc_isp_local.at(freq), kfrac_target, wfc_target.at(isp).at(ispn_bra),
+                                wfc_target.at(isp).at(ispn_ket), sigc_nband_nband_opt,
+                                [&](int k, const Matz &matrix) { store_sigc_local(isp, k, freq, matrix); },
+                                [&](int k, const cplxdb *diag) {
+                                    auto &values = sigc_diag_is_ik_f_KS[isp][k][freq];
+                                    if (values.empty()) values.resize(n_bands);
+                                    for (int b = 0; b < n_bands; ++b) values[b] += diag[b];
+                                }))
+                            continue;
                         // Perform Fourier transform and rotate
                         for (size_t ik = 0; ik < kfrac_target.size(); ik++)
                         {
@@ -3439,7 +3528,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                             }
                         }
                     }
-                    global::profiler.stop("g0w0_build_sigc_KS_rotate_kserial");
+                    global::profiler.stop(rotation_timer);
                 }
             }
         }

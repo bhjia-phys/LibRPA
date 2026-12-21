@@ -73,6 +73,7 @@ public:
     Task(std::shared_ptr<TaskContext> dataset, const LibrpaOptions&, TaskControls);
     // Validate controls before ordinary numerical input is installed.
     void prepare();
+    void set_hr_atom_pair_images(bool enabled);
     void set_input(TaskInput input);
     void set_output(std::function<void(const TaskOutput&)> sink);
     void set_extension(std::shared_ptr<TaskExtension> extension);
@@ -91,5 +92,6 @@ private:
     std::optional<MeanField> ibz_reference_;
     std::optional<SymmetryExpandedMeanField> expanded_reference_;
     bool prepared_ = false, input_set_ = false, ran_ = false;
+    bool hr_atom_pair_images_ = false;
 };
 }  // namespace librpa_int::qsgw

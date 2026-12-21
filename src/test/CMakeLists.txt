@@ -158,6 +158,10 @@ if(LIBRPA_USE_LIBRI)
   add_test(NAME test_soc_time_reversal_mpi COMMAND mpirun -np 4 $<TARGET_FILE:test_soc_time_reversal>)
   set_tests_properties(test_soc_time_reversal_mpi PROPERTIES TIMEOUT 60)
   config_test(test_magnetic_gw_model 1)
+  config_test(test_chi0_signed_soc 1)
+  add_test(NAME test_chi0_signed_soc_mpi COMMAND mpirun -np 4 $<TARGET_FILE:test_chi0_signed_soc>)
+  set_tests_properties(test_chi0_signed_soc test_chi0_signed_soc_mpi PROPERTIES
+    TIMEOUT 180 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
   add_test(NAME test_magnetic_gw_model_mpi COMMAND mpirun -np 4 $<TARGET_FILE:test_magnetic_gw_model>)
 endif()
 

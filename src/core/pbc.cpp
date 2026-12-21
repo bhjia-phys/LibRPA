@@ -618,37 +618,73 @@ std::vector<Vector3_Order<int>> find_nearest_bvk_cells(const Vector3<double> &co
                                                        const Vector3_Order<int> &period,
                                                        const Matrix3 &latvec)
 {
-    auto distsq = std::numeric_limits<double>::max();
-    std::vector<Vector3_Order<int>> R_bvks;
-    Vector3<int> R_IJ;
-    const auto &R = bvk_direct;
-    const auto diff_IJ0 = coord_frac_I - coord_frac_J;
-    for (int i = -1; i < 2; i++)
+    // For a skew cell the nearest image may lie beyond one supercell.
+    // Bound each fractional component by |d_cart| times the corresponding
+    // inverse-lattice column norm. Include all ties, also for reversed pairs.
+    const std::array<int, 3> r{bvk_direct.x, bvk_direct.y, bvk_direct.z};
+    const std::array<int, 3> n{period.x, period.y, period.z};
+    const std::array<double, 3> d{r[0] + coord_frac_J.x - coord_frac_I.x,
+                                  r[1] + coord_frac_J.y - coord_frac_I.y,
+                                  r[2] + coord_frac_J.z - coord_frac_I.z};
+    if (!std::isfinite(latvec.Det()) || latvec.Det() == 0.0)
+        throw std::invalid_argument("Periodic images require a nonsingular finite lattice");
+    const Matrix3 inverse = latvec.Inverse();
+    const std::array<double, 3> reciprocal_norm{std::hypot(inverse.e11, inverse.e21, inverse.e31),
+                                                std::hypot(inverse.e12, inverse.e22, inverse.e32),
+                                                std::hypot(inverse.e13, inverse.e23, inverse.e33)};
+    const auto distance_squared = [&](const std::array<int, 3>& shift)
     {
-        R_IJ.x = i * period.x + R.x;
-        for (int j = -1; j < 2; j++)
-        {
-            R_IJ.y = j * period.y + R.y;
-            for (int k = -1; k < 2; k++)
-            {
-                R_IJ.z = k * period.z + R.z;
-                const auto diff = (diff_IJ0 - Vector3<double>(R_IJ.x, R_IJ.y, R_IJ.z)) * latvec;
-                const auto norm2 = diff.norm2();
-                const auto tol = 1.0e-10 * std::max(1.0, std::max(std::abs(norm2), std::abs(distsq)));
-                if (norm2 + tol < distsq)
-                {
-                    distsq = norm2;
-                    R_bvks.clear();
-                    R_bvks.emplace_back(R_IJ);
-                }
-                else if (std::abs(norm2 - distsq) <= tol)
-                {
-                    R_bvks.emplace_back(R_IJ);
-                }
-            }
-        }
+        const Vector3<double> fractional(d[0] + n[0] * double(shift[0]),
+                                         d[1] + n[1] * double(shift[1]),
+                                         d[2] + n[2] * double(shift[2]));
+        const double value = (fractional * latvec).norm2();
+        if (!std::isfinite(value))
+            throw std::invalid_argument("Periodic image distance is not finite");
+        return value;
+    };
+    const auto checked_integer = [](const double value)
+    {
+        // Leave loop increment and integer R construction away from overflow.
+        if (!std::isfinite(value) || value < std::numeric_limits<int>::min() + 1.0 ||
+            value > std::numeric_limits<int>::max() - 1.0)
+            throw std::invalid_argument("Periodic image search exceeds integer range");
+        return static_cast<int>(value);
+    };
+    std::array<int, 3> initial{}, lower{}, upper{};
+    for (int a = 0; a < 3; ++a)
+    {
+        if (n[a] <= 0 || !std::isfinite(d[a]) || !std::isfinite(reciprocal_norm[a]))
+            throw std::invalid_argument(
+                "Periodic images require positive periods and finite centers");
+        initial[a] = checked_integer(std::round(-d[a] / n[a]));
     }
-    return R_bvks;
+    const double initial_distance = distance_squared(initial);
+    const double radius = std::sqrt(initial_distance + 1e-10 * std::max(1.0, initial_distance));
+    for (int a = 0; a < 3; ++a)
+    {
+        const double extent = radius * reciprocal_norm[a] / n[a];
+        const double center = -d[a] / n[a];
+        lower[a] = checked_integer(std::ceil(center - extent - 1e-12));
+        upper[a] = checked_integer(std::floor(center + extent + 1e-12));
+    }
+    double best = initial_distance;
+    for (int x = lower[0]; x <= upper[0]; ++x)
+        for (int y = lower[1]; y <= upper[1]; ++y)
+            for (int z = lower[2]; z <= upper[2]; ++z)
+                best = std::min(best, distance_squared({x, y, z}));
+    // Determine the minimum first: incremental tie selection can depend on
+    // enumeration order and fail the atom-pair reversal identity.
+    const double tolerance = 1e-10 * std::max(1.0, best);
+    std::vector<Vector3_Order<int>> result;
+    for (int x = lower[0]; x <= upper[0]; ++x)
+        for (int y = lower[1]; y <= upper[1]; ++y)
+            for (int z = lower[2]; z <= upper[2]; ++z)
+                if (distance_squared({x, y, z}) <= best + tolerance)
+                    result.emplace_back(checked_integer(r[0] + double(n[0]) * x),
+                                        checked_integer(r[1] + double(n[1]) * y),
+                                        checked_integer(r[2] + double(n[2]) * z));
+    if (result.empty()) throw std::runtime_error("Periodic image search found no nearest image");
+    return result;
 }
 
 // int kv_nmp[3] = {1, 1, 1};

@@ -58,6 +58,7 @@
 #include <gdla/contractions.hpp>
 #include "gdla_backend.h"
 #include "soc_time_reversal.h"
+#include "soc_x_stars.h"
 #endif
 
 namespace librpa_int {
@@ -1094,6 +1095,38 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
                  const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu, bool store_real_gamma)
 {
+    build_impl(routing, method, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h, use_gpu,
+               store_real_gamma, false);
+}
+
+Chi0QMap Chi0::build_ordered_soc(LibrpaParallelRouting routing, const Cs_LRI &Cs,
+                                 const AtomicBasis &abf_Cs,
+                                 std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                                 const BlacsCtxtHandler &blacs, bool use_gpu)
+{
+    const bool supported = uses_libri_layout(routing) && mf.get_n_spinor() == 2 &&
+        mf.get_n_spins() == 1 && !use_symmetry_context &&
+        mf.get_n_kpoints() == pbc.get_n_cells_bvk() &&
+        active_qpoints().size() == pbc.get_n_cells_bvk() &&
+        tfg.get_grid_type() == LIBRPA_TFGRID_MINIMAX && tfg.has_time_grids();
+    check_chi0_collective_error(comm_h, supported ? "" :
+        "Ordered SOC chi0 needs full k/q grids, no symmetry reduction and minimax LibRI or LibGDLA");
+    const auto upper = dispatch_upper_triangular_tasks(
+        atbasis_abf.n_atoms, blacs.myid, blacs.nprows, blacs.npcols, blacs.myprow, blacs.mypcol);
+    std::vector<atpair_t> pairs(upper.begin(), upper.end());
+    for (const auto &ij : upper)
+        if (ij.first != ij.second) pairs.emplace_back(ij.second, ij.first);
+    build_impl(routing, LIBRPA_METHOD_SPACE_TIME, Cs, pairs, abf_Cs, sinvS, blacs, use_gpu,
+               false, true);
+    return take_chi0_q();
+}
+
+void Chi0::build_impl(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LRI &Cs,
+                      const std::vector<atpair_t> &atpairs_ABF, const AtomicBasis &abf_Cs,
+                      std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+                      const BlacsCtxtHandler &blacs_ctxt_h, bool use_gpu, bool store_real_gamma,
+                      bool ordered)
+{
     using librpa_int::global::lib_printf;
 
     configure_q_batch(routing, use_gpu);
@@ -1198,8 +1231,13 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
                 global::lib_printf("| Discarded Green's function: %zu\n\n", gf_discard);
             }
         }
-        build_chi0_q_space_time(routing, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h, use_gpu,
-                               store_real_gamma);
+        if (ordered)
+            build_chi0_q_space_time_LibRI_routing<std::complex<double>>(
+                Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h, routing == LIBRPA_ROUTING_LIBGDLA,
+                use_gpu, false, true);
+        else
+            build_chi0_q_space_time(routing, Cs, atpairs_ABF, abf_Cs, sinvS, blacs_ctxt_h,
+                                    use_gpu, store_real_gamma);
     }
     else
     {
@@ -1752,7 +1790,7 @@ static void chi_libri_ct_accumulate_R(
     const TFGrids &tfg,
     const Chi0CollectMap<Tdata> &chi0s_IJR,
     const vector<atpair_t> &atpairs_ABF,
-    map<double, Chi0CollectMap<Tdata>> &chi0_freq_R)
+    map<double, Chi0CollectMap<Tdata>> &chi0_freq_R, bool ordered)
 {
     const bool use_soc = std::is_same<Tdata, std::complex<double>>::value;
     const auto tau = tfg.get_time_nodes()[it];
@@ -1799,6 +1837,20 @@ static void chi_libri_ct_accumulate_R(
         for (std::size_t ifreq = 0; ifreq != freqs.size(); ++ifreq)
         {
             const double trans = tfg.get_costrans_t2f()(as_int(ifreq), it);
+            if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+            {
+                if (ordered)
+                {
+                    // Real local charge probes give P(R,-t) = conj(P(R,t)).
+                    // Keep both time parities before the spatial FFT and U(q).
+                    const double sine = tfg.get_sintrans_t2f()(as_int(ifreq), it);
+                    auto &dst = *task.dst_by_freq[ifreq]->data;
+                    const auto &src = *task.src->data;
+                    for (std::size_t i = 0; i < src.size(); ++i)
+                        dst[i] += trans * src[i].real() - sine * src[i].imag();
+                    continue;
+                }
+            }
             const Tdata scale = use_soc ? Tdata(trans) : Tdata(2.0 / nspins * trans);
             *task.dst_by_freq[ifreq]->data += scale * *task.src->data;
         }
@@ -1909,7 +1961,7 @@ static void shrink_abfs_chi0(
     map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old> &chi0_q_in,
     map<Vector3_Order<double>, ComplexMatrix> &sinvS, const vector<Vector3_Order<double>> &qlist,
     const AtomicBasis &abf_large, const AtomicBasis &abf_small,
-    const BlacsCtxtHandler &blacs_ctxt_h)
+    const BlacsCtxtHandler &blacs_ctxt_h, bool ordered = false)
 {
     // before reset atom_mu: large abfs
     int all_mu = abf_large.nb_total;
@@ -1929,8 +1981,9 @@ static void shrink_abfs_chi0(
     desc_nabf_nabf_ll.init_square_blk_capped(all_mu, all_mu, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
     desc_nabf_nabf_sl.init_square_blk_capped(all_mu_s, all_mu, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
     desc_nabf_nabf_ss.init_square_blk_capped(all_mu_s, all_mu_s, SHRINK_SCALAPACK_BLOCK_CAP, 0, 0);
-    const auto set_IJ_nabf_nabf =
-        get_necessary_IJ_from_block_2D_sy('U', abf_large, desc_nabf_nabf_ll);
+    const auto set_IJ_nabf_nabf = ordered
+        ? get_necessary_IJ_from_block_2D(abf_large, abf_large, desc_nabf_nabf_ll)
+        : get_necessary_IJ_from_block_2D_sy('U', abf_large, desc_nabf_nabf_ll);
     const auto s0_s1 = get_s0_s1_for_comm_map2_first(set_IJ_nabf_nabf);
     auto chi0_block = init_local_mat<complex<double>>(desc_nabf_nabf_ll, MAJOR::COL);
     auto chi0ss_block = init_local_mat<complex<double>>(desc_nabf_nabf_ss, MAJOR::COL);
@@ -1961,6 +2014,11 @@ static void shrink_abfs_chi0(
     {
         Iset_Jset_c.first.insert(ap.first);
         Iset_Jset_c.second.insert(ap.second);
+        if (ordered)
+        {
+            Iset_Jset_c.first.insert(ap.second);
+            Iset_Jset_c.second.insert(ap.first);
+        }
     }
     for (std::size_t iq = 0; iq < qlist.size(); iq++)
     {
@@ -2004,9 +2062,13 @@ static void shrink_abfs_chi0(
                 comm_h.comm, chi0_libri, s0_s1.first, s0_s1.second);
             // profiler.stop("shrink_prepare_chi0_2d_comm_map2");
             // profiler.start("shrink_prepare_chi0_2d_collect_block");
-            collect_block_from_ALL_IJ_Tensor(chi0_block, desc_nabf_nabf_ll,
-                                             abf_large, qa, true, CONE, IJq_chi0,
-                                             MAJOR::ROW);
+            if (ordered)
+                collect_block_from_ordered_IJ_Tensor_sparse_zero_missing(
+                    chi0_block, desc_nabf_nabf_ll, abf_large, qa, CONE, IJq_chi0);
+            else
+                collect_block_from_ALL_IJ_Tensor(chi0_block, desc_nabf_nabf_ll,
+                                                 abf_large, qa, true, CONE, IJq_chi0,
+                                                 MAJOR::ROW);
             // profiler.stop("shrink_prepare_chi0_2d_collect_block");
         }
         // profiler.stop("shrink_prepare_chi0_2d");
@@ -2104,7 +2166,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                                  std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
                                                  const BlacsCtxtHandler &blacs_ctxt_h,
                                                  [[maybe_unused]] bool request_gdla,
-                                                 [[maybe_unused]] bool use_gpu, bool store_real_gamma)
+                                                 [[maybe_unused]] bool use_gpu, bool store_real_gamma,
+                                                 bool ordered)
 {
     using global::profiler;
     using global::lib_printf;
@@ -2115,7 +2178,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     throw LIBRPA_RUNTIME_ERROR("compilation");
 #else
     const bool use_shrink_chi = sinvS.size() > 0;
-    const bool use_delayed_ft_shrink = use_shrink_chi && global::dev_opts.use_delayed_ft_shrink;
+    const bool use_delayed_ft_shrink =
+        use_shrink_chi && (ordered || global::dev_opts.use_delayed_ft_shrink);
 #ifndef LIBRPA_USE_LIBGDLA
     if (request_gdla) throw LIBRPA_RUNTIME_ERROR("LibGDLA chi0 requires LIBRPA_USE_LIBGDLA=ON");
 #endif
@@ -2153,7 +2217,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             n_bands_used, this->mf.get_n_aos() * this->mf.get_n_spinor());
     }
     const bool use_q_uhap_split =
-        global::dev_opts.use_chi0_q_uhap_split && !use_shrink_chi &&
+        !ordered && global::dev_opts.use_chi0_q_uhap_split && !use_shrink_chi &&
         !chi0_rspace_symmetry_available &&
         comm_h.nprocs > 1 && q_uhap_process_shape.nprocs_outer > 1;
     TwoLevelParallelContext q_uhap_ctxt;
@@ -2433,7 +2497,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         : 0;
     const auto byte_collect_plan = collect_max_bytes > 0
         ? make_chi0_collect_plan_by_bytes<Tdata>(
-              atbasis_abf.n_atoms, Rlist_gf, atbasis_abf, collect_max_bytes)
+              atbasis_abf.n_atoms, Rlist_gf, ordered ? abf_Cs : atbasis_abf,
+              ordered ? std::max<std::size_t>(1, collect_max_bytes / 2) : collect_max_bytes)
         : Chi0CollectPlan{};
     // LibRI's map collectors gather a sparse nested map according to requested
     // atom or exact (atom, R) keys.  A full one-shot collect can briefly
@@ -2473,10 +2538,21 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     // int count_gf = 0;
 #ifdef LIBRPA_USE_LIBGDLA
     const bool check_soc_pair = n_soc == 2 && soc_tr::requested(comm_h.comm,
-        gdla_periodic_rpa && this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+        !ordered && gdla_periodic_rpa && this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
         chi0_band_space_complete && band_mask.empty() && libri_threshold_G == 0);
+#ifdef LIBRPA_HAS_SOC_X_STARS
+    soc_x::Reuse soc_x_plan;
+    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+        soc_x_plan.prepare(comm_h.comm, n_soc == 2 && !ordered && gdla_periodic_rpa &&
+                          use_chi0_rspace_symmetry && this->is_mf_eigvec_k_distributed_ &&
+                          mf.get_n_spins() == 1 && chi0_band_space_complete &&
+                          band_mask.empty() && band_selection_.empty() && libri_threshold_G == 0,
+                          symmetry_context, abf_Cs, atbasis_wfc, period_array, Cs.data_libri,
+                          libri_threshold_C, global::ofs_myid);
+#endif
 #endif
     map<double, Chi0CollectMap<Tdata>> chi0_freq_R;
+    double time_parity_max[2] = {};
     for (size_t it = 0; it != tfg.size(); it++)
     {
         const double tau = tfg.get_time_nodes()[it];
@@ -2487,6 +2563,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             std::clock_t cpu_clock_start_isp_tau = clock();
             double wtime_start_isp_tau = omp_get_wtime();
             std::array<bool, 2> paired_spin{};
+            // A failed TR check already built the exact other channel. Keep
+            // its two signs only until the second bra of this spin and tau.
+            // Empty local maps are valid on idle MPI ranks.
+            using Signs = std::pair<Chi0CollectMap<Tdata>, Chi0CollectMap<Tdata>>;
+            std::array<std::optional<Signs>, 2> fallback;
 #ifdef LIBRPA_USE_LIBGDLA
             Chi0CollectMap<Tdata> pending_bubble;
 #endif
@@ -2672,7 +2753,14 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 this->pbc.kfrac_list, Rs_gf, -tau,
                                 neg, this->band_mask);
                         };
-                        build_pair(is1, is2, gf_po_libri, gf_ne_libri);
+                        if (is1 == 1 && fallback[is2])
+                        {
+                            gf_po_libri.swap(fallback[is2]->first);
+                            gf_ne_libri.swap(fallback[is2]->second);
+                            fallback[is2].reset();
+                        }
+                        else
+                            build_pair(is1, is2, gf_po_libri, gf_ne_libri);
 #ifdef LIBRPA_USE_LIBGDLA
                         if constexpr (std::is_same_v<Tdata, std::complex<double>>)
                         {
@@ -2684,6 +2772,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 paired_spin[is2] = soc_tr::agree(comm_h.comm,
                                     soc_tr::compare(gf_po_libri, pos, sign),
                                     soc_tr::compare(gf_ne_libri, neg, sign));
+                                if (!paired_spin[is2])
+                                    fallback[1 - is2].emplace(std::move(pos), std::move(neg));
                                 global::ofs_myid << "SOC TR chi0 tau=" << it + 1 << " ket=" << is2
                                                  << " reuse=" << paired_spin[is2] << "\n";
                             }
@@ -2712,6 +2802,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             for (auto &[JR, tensor] : blocks)
                                 for (auto &value : *tensor.data) value = std::conj(value);
                     global::profiler.start("chi0_set_Gs");
+#ifdef LIBRPA_HAS_SOC_X_STARS
+                    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                        if (soc_x_plan)
+                            soc_x_plan.apply(comm_h.comm, *gdla_periodic_rpa, gf_po_libri, gf_ne_libri,
+                                             is1, is2, global::ofs_myid);
+#endif
                     with_chi0_solver([&](auto &solver) {
                         solver.set_Gs_pos(gf_po_libri, libri_threshold_G);
                         solver.set_Gs_neg(gf_ne_libri, libri_threshold_G);
@@ -2793,6 +2889,24 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 
             std::clock_t cpu_clock_done_chi0s = clock();
 
+            // Evaluate the total spin trace, not the individual complex
+            // spin blocks. No additional R-space copy or per-time reduction.
+            if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                if (!ordered)
+                    for (const auto &row : chi0s_IJR)
+                        for (const auto &block : row.second)
+                        {
+                            if (block.second.empty()) continue;
+                            const auto &data = *block.second.data;
+                            for (std::size_t element = 0; element < data.size(); ++element)
+                            {
+                                time_parity_max[0] = std::max(time_parity_max[0],
+                                                              std::abs(data[element].real()));
+                                time_parity_max[1] = std::max(time_parity_max[1],
+                                                              std::abs(data[element].imag()));
+                            }
+                        }
+
             if (use_chi0_rspace_symmetry && use_shrink_chi)
             {
                 profiler.start("chi0_libri_routing_symmetry_restore_R",
@@ -2824,6 +2938,15 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         if (batched) chi0s_IJR.clear();
                         else global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
                     }
+                }
+                else if (batch_chi0 && gdla_periodic_rpa && qlist.size() < pbc.Rlist.size())
+                {
+                    profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
+                    batched = chi0_q_batch::transform_spinor(
+                        chi0s_IJR, qlist, atpairs_ABF, pbc.latvec, sinvS, abf_Cs,
+                        atbasis_abf, blacs_ctxt_h, collect_max_bytes, chi0_tau_q[tau], device_batch);
+                    profiler.stop("chi0_q_batch");
+                    if (batched) chi0s_IJR.clear();
                 }
 #endif
                 if (!batched)
@@ -2867,7 +2990,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         ? symmetry_irreducible_atpairs
                         : atpairs_chi0;
                 chi_libri_ct_accumulate_R<Tdata>(
-                    isp, mf.get_n_spins(), it, tfg, chi0s_IJR, atpairs_ct, chi0_freq_R);
+                    isp, mf.get_n_spins(), it, tfg, chi0s_IJR, atpairs_ct, chi0_freq_R, ordered);
                 profiler.stop("chi0_libri_routing_ct_R");
                 chi0s_IJR.clear();
             }
@@ -2893,6 +3016,15 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         } // ispin
     } // itau
 
+    if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+        if (!ordered)
+        {
+            MPI_Allreduce(MPI_IN_PLACE, time_parity_max, 2, MPI_DOUBLE, MPI_MAX, comm_h.comm);
+            if (comm_h.is_root())
+                lib_printf("SOC chi0 reciprocal screening requires real charge response in R,t. "
+                           "max|Re P|=%.9e max|Im P|=%.9e. The odd time term is omitted.\n",
+                           time_parity_max[0], time_parity_max[1]);
+        }
     if (!use_shrink_chi || use_delayed_ft_shrink)
     {
         profiler.start("chi0_libri_routing_delayed_ft_Rq", "Delayed Fourier transform");
@@ -2942,7 +3074,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     chi0_q_large, freq_one, qlist_chi0, atpairs_chi0, abf_Cs);
                 profiler.start("shrink_chi0_abfs", "Do shrink transformation");
                 shrink_abfs_chi0(
-                    chi0_q_large[freq], sinvS, qlist_chi0, abf_Cs, atbasis_abf, blacs_ctxt_h);
+                    chi0_q_large[freq], sinvS, qlist_chi0, abf_Cs, atbasis_abf, blacs_ctxt_h,
+                    ordered);
                 profiler.stop("shrink_chi0_abfs");
                 chi0_q[freq] = std::move(chi0_q_large[freq]);
             }

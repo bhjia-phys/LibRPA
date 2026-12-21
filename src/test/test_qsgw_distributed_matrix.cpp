@@ -7,8 +7,10 @@
 #include <cassert>
 #include <complex>
 #include <iostream>
+#include <limits>
 
 #include "../core/qsgw/distributed_matrix.h"
+#include "../core/sigma_k_batch.h"
 #include "../io/global_io.h"
 #include "../math/lapack_connector.h"
 #include "../math/utils_matrix_m_mpi.h"
@@ -132,6 +134,115 @@ void test_spin_k_matrix_map_is_broadcast_with_layout(const librpa_int::MpiCommHa
     assert_close(second(0, 2), {-3.0, 2.5});
 }
 
+void test_sigma_k_batch(BlacsCtxtHandler &blacs)
+{
+    using namespace librpa_int;
+    const auto &comm = global::mpi_comm_global_h;
+    AtomicBasis basis(std::vector<std::size_t>{1, 2});
+    ArrayDesc ao(blacs), ks(blacs);
+    ao.init(3, 3, 2, 2, 0, 0);
+    ks.init(5, 5, 2, 2, 0, 0);
+    std::vector<Vector3_Order<double>> points{{.25, 0, 0}, {.11, .07, 0}, {-.3, .23, 0}};
+    std::map<int, std::map<int, std::map<int, ComplexMatrix>>> states;
+    for (int s : {0, 1})
+        for (int k = 0; k < 3; ++k)
+        {
+            ComplexMatrix w(5, 3);
+            for (int i = 0; i < 5; ++i)
+                for (int j = 0; j < 3; ++j)
+                    w(i, j) = cplxdb(.02 * (3 * i + j + k), .04 * (j - 2 * i + 3 * s));
+            states[0][s].emplace(k, std::move(w));
+        }
+    setenv("LIBRPA_SIGC_K_BATCH", comm.is_root() ? "0" : "1", 1);
+    SigmaKBatch rejected(comm);
+    rejected.prepare(true, 3, 1, 2, basis, ao, ks, states);
+    assert(!rejected.active());
+    setenv("LIBRPA_SIGC_K_BATCH", "1", 1);
+    SigmaKBatch batch(comm);
+    batch.prepare(true, 3, 1, 2, basis, ao, ks, states);
+    assert(batch.active());
+    auto local = init_local_mat<cplxdb>(ks, MAJOR::COL);
+    std::map<atom_t, std::map<atom_t, std::map<Vector3_Order<int>, Matz>>> src;
+    const auto matrix = [&](int k, int a, int b, int s) {
+        cplxdb total{};
+        for (const auto &[i, row] : src)
+            for (const auto &[j, boxes] : row)
+                for (const auto &[r, block] : boxes)
+                    for (int m = 0; m < block.nr(); ++m)
+                        for (int n = 0; n < block.nc(); ++n)
+                            total += std::conj(states[0][0].at(k)(a, int(i) + m)) * block(m, n) *
+                                     states[0][s].at(k)(b, int(j) + n) *
+                                     std::polar(1., TWO_PI * (points[k] * r));
+        return total;
+    };
+    // Empty support, a shifted image, changed values on identical support,
+    // and a changed image directory. Fewer k points than MPI ranks.
+    for (int pass = 0; pass < 4; ++pass)
+    {
+        if (pass > 0)
+            for (int i : {0, 1})
+                for (int j : {0, 1})
+                {
+                    Matz block(i + 1, j + 1, i == j ? MAJOR::COL : MAJOR::ROW);
+                    for (int m = 0; m <= i; ++m)
+                        for (int n = 0; n <= j; ++n)
+                            block(m, n) = cplxdb(.05 * (m + n + i + j), -.04 * (pass + 2 * n));
+                    src[i][j][{pass == 3 ? -2 : 1, j - i, 0}] = block;
+                }
+        int blocks = 0, diagonals = 0;
+        const int s = pass % 2;
+        const bool used = batch.apply(src, points, states[0][0], states[0][s], local,
+            [&](int k, const Matz &v) {
+                ++blocks;
+                for (int i = 0; i < ks.m_loc(); ++i)
+                    for (int j = 0; j < ks.n_loc(); ++j)
+                        assert_close(v(i, j), matrix(k, ks.indx_l2g_r(i), ks.indx_l2g_c(j), s));
+            },
+            [&](int k, const cplxdb *v) {
+                ++diagonals;
+                for (int b = 0; b < 5; ++b) assert_close(v[b], matrix(k, b, b, s));
+            });
+        assert(used && blocks == 3 && diagonals == (comm.is_root() ? 3 : 0));
+    }
+    unsetenv("LIBRPA_SIGC_K_BATCH");
+}
+void test_spin_k_panels(const librpa_int::MpiCommHandler& comm)
+{
+    // 16 MiB panel, oversized block, direct tail and a nonzero root.
+    const int root = comm.nprocs - 1;
+    SpinKMatrixMap blocks;
+    const int sizes[] = {257, 257, 1025, 719, 719, 719};
+    if (comm.myid == root)
+        for (int k = 0; k < 6; ++k)
+        {
+            Matz m(sizes[k], sizes[k], k % 2 ? MAJOR::COL : MAJOR::ROW);
+            for (std::size_t i = 0; i < m.size(); ++i)
+                m.ptr()[i] = cplxdb(double(k), double(i));
+            blocks[0][k] = std::move(m);
+        }
+    broadcast_spin_k_matrix_map(blocks, root, comm);
+    for (int k = 0; k < 6; ++k)
+    {
+        const auto& m = blocks.at(0).at(k);
+        assert(m.nr() == sizes[k] && m.nc() == sizes[k]);
+        assert(m.major() == (k % 2 ? MAJOR::COL : MAJOR::ROW));
+        for (std::size_t i = 0; i < m.size(); ++i)
+            assert(m.ptr()[i] == cplxdb(double(k), double(i)));
+    }
+    if (comm.myid == root)
+        blocks.at(0).at(5)(0, 0) = std::numeric_limits<double>::infinity();
+    bool rejected = false;
+    try
+    {
+        broadcast_spin_k_matrix_map(blocks, root, comm);
+    }
+    catch (const std::exception&)
+    {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -146,7 +257,9 @@ int main(int argc, char** argv)
     BlacsCtxtHandler blacs(librpa_int::global::mpi_comm_global);
     blacs.init();
     test_distributed_complex_matrix_is_collected_exactly_once_on_root(blacs);
+    test_sigma_k_batch(blacs);
     test_spin_k_matrix_map_is_broadcast_with_layout(librpa_int::global::mpi_comm_global_h);
+    test_spin_k_panels(librpa_int::global::mpi_comm_global_h);
     blacs.exit();
 
     const int rank = librpa_int::global::myid_global;

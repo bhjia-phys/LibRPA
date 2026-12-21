@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "../core/headwing_velocity.h"
 #include "../core/qsgw/fixed_basis.h"
 #include "../core/qsgw/vxc_projection.h"
 #include "../math/localized_operator.h"
@@ -30,6 +31,34 @@ namespace
 void assert_close(const cplxdb actual, const cplxdb expected, const double tolerance = 1.0e-12)
 {
     assert(std::abs(actual - expected) < tolerance);
+}
+
+void test_velocity_disjoint_translations()
+{
+    using namespace librpa_int;
+    HeadwingAoOperators ops;
+    ops.dimension = 2;
+    auto identity = localized_operator::zero_matrix(2);
+    identity(0, 0) = identity(1, 1) = 1.;
+    ops.overlap[{0, 0, 0}] = identity;
+    LocalizedMatrix h;
+    h[{0, 0, 0}] = identity.copy();
+    h.at({0, 0, 0})(1, 1) = 3.;
+    // A translation unique to r must survive even with no H or S there.
+    auto& r = ops.position[1][{0, 1, 0}];
+    r = localized_operator::zero_matrix(2);
+    r(0, 1) = {2., 1.};
+    const LocalizedVelocityPlan plan(h, ops, Matrix3::IDENTITY);
+    for (const double y : {0.25, -0.25})
+    {
+        auto v = plan.project({0., y, 0.}, {1., 3.}, identity);
+        assert_close(v.velocity_ha_bohr[1](0, 1), (8. * y) * r(0, 1));
+        assert_close(v.velocity_ha_bohr[1](1, 0), (8. * y) * std::conj(r(0, 1)));
+        assert_close(v.velocity_ha_bohr[0](0, 1), 0.);
+        assert_close(v.velocity_ha_bohr[2](0, 1), 0.);
+    }
+    assert_close(r(0, 1), {2., 1.});
+    assert_close(r(1, 0), 0.);
 }
 
 void test_localized_fourier_gradient()
@@ -511,6 +540,7 @@ void test_rectangular_reference_frame_preserves_saved_rotation()
 int main()
 {
     test_localized_fourier_gradient();
+    test_velocity_disjoint_translations();
     test_scoped_reference_eigenvectors_restores_live_state();
     test_fixed_reference_updates_live_wfc_from_mf0_each_iteration();
     test_complex_nao_projection_in_fixed_basis();

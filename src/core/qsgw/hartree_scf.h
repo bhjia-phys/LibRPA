@@ -2,6 +2,7 @@
 
 #include <deque>
 
+#include "../../mpi/base_mpi.h"
 #include "hamiltonian_cut.h"
 
 namespace librpa_int::qsgw
@@ -26,6 +27,10 @@ public:
 
 double hartree_error(const HartreeGrid& trial, const HartreeGrid& output);
 SpinKMatrixMap project_hartree(const HartreeGrid& ao, const MeanField& reference);
+// Root supplies the complete AO mesh. Each rank owns the same reference.
+// Only root receives the mesh in the reference basis.
+SpinKMatrixMap project_hartree_root(const HartreeGrid& ao, const MeanField& reference,
+                                    const MpiCommHandler& comm);
 SpinKMatrixMap replace_hartree(const SpinKMatrixMap& initial, const SpinKMatrixMap& entering,
                                const SpinKMatrixMap& trial, const SpinKMatrixMap& reference,
                                const MeanField& frozen, const HamiltonianCutOptions& cut);

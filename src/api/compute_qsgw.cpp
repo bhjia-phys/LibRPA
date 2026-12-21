@@ -347,6 +347,10 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
     result->task = std::make_unique<Task>(std::move(context), normalized, std::move(input));
     return result.release();
 }
+void librpa_set_qsgw_hr_atom_pair_images(LibrpaQsgwTask* task, int enabled)
+{
+    librpa_int::api::qsgw_task_instance(task).set_hr_atom_pair_images(enabled != 0);
+}
 void librpa_prepare_qsgw_task(LibrpaQsgwTask* task)
 {
     librpa_int::api::qsgw_task_instance(task).prepare();

@@ -123,8 +123,10 @@ SpinKMatrixMap assemble_effective_hamiltonian(const SpinKMatrixMap& reference_ha
                                               const SpinKMatrixMap& dft_vxc,
                                               const SpinKMatrixMap& exchange,
                                               const SpinKMatrixMap& correlation,
-                                              const SpinKMatrixMap* delta_hartree)
+                                              const SpinKMatrixMap* delta_hartree,
+                                              HermiticityResidual* before_upper)
 {
+    if (before_upper) *before_upper = {};
     validate_map(reference_hamiltonian, nullptr, "reference");
     validate_map(dft_vxc, &reference_hamiltonian, "DFT Vxc");
     validate_map(exchange, &reference_hamiltonian, "exchange");
@@ -153,6 +155,16 @@ SpinKMatrixMap assemble_effective_hamiltonian(const SpinKMatrixMap& reference_ha
             }
             for (int row = 0; row < assembled.nr(); ++row)
             {
+                if (before_upper)
+                    for (int column = row; column < assembled.nc(); ++column)
+                    {
+                        const auto delta = assembled(row, column) - std::conj(assembled(column, row));
+                        const double value = std::abs(delta);
+                        if (!std::isfinite(value))
+                            throw std::runtime_error("QSGW assembled Hamiltonian is non-finite");
+                        if (value > before_upper->maximum_ha)
+                            *before_upper = {value, spin, kpoint, row, column};
+                    }
                 // Legacy Scheme A diagonalizes with eigsh(UPLO='U'). Keep
                 // that upper triangle authoritative while materializing the
                 // same operator as an explicitly Hermitian matrix.

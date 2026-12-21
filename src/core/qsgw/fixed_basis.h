@@ -7,6 +7,7 @@
 #include "../../mpi/base_mpi.h"
 #include "../meanfield.h"
 #include "matrix_map.h"
+#include "occupation.h"
 
 namespace librpa_int
 {
@@ -82,6 +83,27 @@ FixedBasisDiagonalizationResult diagonalize_in_reference_basis(
     const MeanField& reference,
     const SpinKMatrixMap& hamiltonian,
     const MpiCommHandler* comm = nullptr);
+
+// The rejected samples of a Hartree fixed-point iteration need only an
+// eigenspectrum and a charge density. Never expose incomplete eigenvectors
+// through the live mean field, even on failure.
+class HartreeTrial
+{
+    const MeanField& reference_;
+    const MpiCommHandler& comm_;
+    MeanField state_;
+    FixedBasisDiagonalizationResult rotations_;
+    bool ready_ = false;
+
+public:
+    HartreeTrial(const MeanField& reference, const MpiCommHandler& comm)
+        : reference_(reference), comm_(comm)
+    {}
+    std::vector<Matz> evaluate(const MeanField& live, const SpinKMatrixMap& h,
+                               const std::vector<double>& weights, double electrons,
+                               OccupationResult& occupations);
+    FixedBasisDiagonalizationResult publish(MeanField& live);
+};
 
 // Recover C_live = C_reference U from saved eigenvectors, including the
 // checkpoint's phases/degenerate-block gauge, without diagonalizing again.

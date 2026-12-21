@@ -24,6 +24,7 @@
 #include "../utils/constants.h"
 #include "../utils/error.h"
 #include "qpoint_view.h"
+#include "sparse_symmetry_rotation.h"
 #include "symmetry_spin_kernel.h"
 
 namespace librpa_int
@@ -845,6 +846,10 @@ void validate_symmetry_spin_operations(
     const std::size_t spatial_operation_count)
 {
     constexpr double unitary_tol = 1e-10;
+    if (!spin_operations.empty() &&
+        std::none_of(spin_operations.begin(), spin_operations.end(),
+                     [](const auto& op) { return !op.antiunitary; }))
+        throw LIBRPA_INVALID_ARGUMENT("a magnetic group cannot contain only antiunitary operations");
     for (std::size_t iop = 0; iop != spin_operations.size(); ++iop)
     {
         const auto& spin_operation = spin_operations[iop];
@@ -866,7 +871,7 @@ void validate_symmetry_spin_operations(
         const std::array<std::complex<double>, 4> identity{1.0, 0.0, 0.0, 1.0};
         for (std::size_t i = 0; i != 4; ++i)
         {
-            if (std::abs(u_dagger_u[i] - identity[i]) >= unitary_tol)
+            if (!(std::abs(u_dagger_u[i] - identity[i]) < unitary_tol))
             {
                 throw LIBRPA_INVALID_ARGUMENT(
                     "spin operation " + std::to_string(iop)
@@ -2723,10 +2728,34 @@ SymmetrySpinOperation resolve_symmetry_kstar_member_spin_operation(
     return restore_op;
 }
 
-std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_map(
-    const std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+// Left and right act on different auxiliary bases. The shell rotations and atom
+// permutations are sparse even when the rectangular coefficient matrix is dense.
+// Keep every nonzero, including tiny elements and the reciprocal-gauge phases.
+static ComplexMatrix rotate_rectangular_coefficients(const ComplexMatrix& left,
+                                                      const ComplexMatrix& coefficients,
+                                                      const ComplexMatrix& right)
+{
+    const SparseSymmetryRotation a(left), b(right);
+    if (a.size() != coefficients.nr || b.size() != coefficients.nc)
+        throw LIBRPA_RUNTIME_ERROR("rectangular q restore has incompatible rotations");
+    ComplexMatrix result(coefficients.nr, coefficients.nc);
+    std::vector<std::complex<double>> scratch(coefficients.nc);
+#pragma omp parallel for schedule(static) firstprivate(scratch) if (coefficients.size >= 65536)
+    for (int i = 0; i < coefficients.nr; ++i)
+    {
+        a.multiply_row(i, coefficients.c, coefficients.nc, scratch.data());
+        for (int j = 0; j < coefficients.nc; ++j)
+            result(i, j) = b.multiply_adjoint_column(scratch.data(), j);
+    }
+    return result;
+}
+
+using RectangularQMap = std::map<Vector3_Order<double>, ComplexMatrix>;
+
+static void restore_rectangular_q_map_impl(
+    const RectangularQMap& input, const PeriodicBoundaryData& pbc,
     const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
-    const AtomicBasis& right)
+    const AtomicBasis& right, RectangularQMap& output)
 {
     const auto left_layouts = left.build_species_basis_layouts(context.atom_to_type);
     const auto right_layouts = right.build_species_basis_layouts(context.atom_to_type);
@@ -2748,7 +2777,10 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
                                                             right_counts, source,
                                                             member.time_reversal, &target)};
     };
-    std::map<Vector3_Order<double>, ComplexMatrix> result;
+    RectangularQMap result;
+    // Only move buffers after every star has passed. Representatives may still be read
+    // later, and an invalid map must leave the dataset untouched.
+    std::vector<std::pair<ComplexMatrix*, ComplexMatrix*>> retained;
     for (const auto& q : view.representatives)
     {
         const Vector3_Order<double> fractional{pbc.latvec * q};
@@ -2767,9 +2799,12 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
         const Vector3_Order<double> source_fractional{pbc.latvec * source->first};
         const auto [a_source, b_source] =
             transformations(*source_member, star.k_ibz, source_fractional);
-        const auto canonical =
-            transpose(a_source, true) *
-            (source_member->time_reversal ? conj(source->second) : source->second) * b_source;
+        // Undo the source action with A_s^dagger X B_s. For antiunitary
+        // members conjugate before the inverse and after the forward rotation.
+        const auto canonical = rotate_rectangular_coefficients(
+            transpose(a_source, true),
+            source_member->time_reversal ? conj(source->second) : source->second,
+            transpose(b_source, true));
         for (const auto& target : view.members.at(q))
         {
             const Vector3_Order<double> target_fractional{pbc.latvec * target};
@@ -2793,8 +2828,11 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
             const Vector3_Order<double> actual_target_fractional{pbc.latvec * *key};
             const auto [a, b] =
                 transformations(*target_member, star.k_ibz, actual_target_fractional);
-            auto restored = a * canonical * transpose(b, true);
+            auto restored = rotate_rectangular_coefficients(a, canonical, b);
             if (target_member->time_reversal) restored = conj(restored);
+            const auto [destination, inserted] = result.try_emplace(*key);
+            if (!inserted)
+                throw LIBRPA_RUNTIME_ERROR("rectangular q restore has a duplicate target");
             const auto original = match(input, target_fractional);
             if (original != input.end())
             {
@@ -2802,27 +2840,58 @@ std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_ma
                 if (original->second.nr != restored.nr || original->second.nc != restored.nc)
                     throw LIBRPA_RUNTIME_ERROR(
                         "rectangular q restore has inconsistent input dimensions");
+                int invalid = 0;
+#pragma omp parallel for schedule(static) reduction(max : residual, scale) reduction(| : invalid) if (restored.size >= 65536)
                 for (int i = 0; i < restored.size; ++i)
                 {
-                    residual = std::max(residual, std::abs(restored.c[i] - original->second.c[i]));
-                    scale = std::max(scale, std::abs(original->second.c[i]));
+                    const double error = std::abs(restored.c[i] - original->second.c[i]);
+                    const double magnitude = std::abs(original->second.c[i]);
+                    if (!std::isfinite(error) || !std::isfinite(magnitude)) invalid = 1;
+                    residual = std::max(residual, error);
+                    scale = std::max(scale, magnitude);
                 }
-                if (!std::isfinite(residual) || residual > 2e-7 * scale)
+                if (invalid || residual > 2e-7 * scale)
                     throw LIBRPA_RUNTIME_ERROR(
                         "auxiliary compression violates the supplied q-star symmetry");
-                restored = original->second;
+                // Fractionally equivalent keys can carry different reciprocal gauges.
+                // Keep a buffer only for an exact match to the requested Cartesian key.
+                const auto& k = original->first;
+                if (&input == &output && k.x == key->x && k.y == key->y && k.z == key->z)
+                    retained.emplace_back(&destination->second, &output.at(k));
+                else
+                    destination->second = original->second;
+                continue;
             }
             for (int i = 0; i < restored.size; ++i)
                 if (!std::isfinite(restored.c[i].real()) || !std::isfinite(restored.c[i].imag()))
                     throw LIBRPA_RUNTIME_ERROR(
                         "rectangular q restore contains non-finite coefficients");
-            if (!result.emplace(*key, std::move(restored)).second)
-                throw LIBRPA_RUNTIME_ERROR("rectangular q restore has a duplicate target");
+            destination->second = std::move(restored);
         }
     }
     if (result.size() != pbc.get_n_cells_bvk())
         throw LIBRPA_RUNTIME_ERROR("rectangular q restore does not cover the full grid");
+    if (retained.size() == result.size() && input.size() == result.size()) return;
+    for (const auto& buffers : retained) *buffers.first = std::move(*buffers.second);
+    output.swap(result);
+}
+
+std::map<Vector3_Order<double>, ComplexMatrix> restore_symmetry_rectangular_q_map(
+    const std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+    const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
+    const AtomicBasis& right)
+{
+    RectangularQMap result;
+    restore_rectangular_q_map_impl(input, pbc, view, context, left, right, result);
     return result;
+}
+
+void ensure_symmetry_rectangular_q_map(
+    std::map<Vector3_Order<double>, ComplexMatrix>& input, const PeriodicBoundaryData& pbc,
+    const SymmetryQPointView& view, const SymmetryContext& context, const AtomicBasis& left,
+    const AtomicBasis& right)
+{
+    restore_rectangular_q_map_impl(input, pbc, view, context, left, right, input);
 }
 
 ComplexMatrix rotate_symmetry_kspace_matrix(const SymmetryContext& ctx,
@@ -2955,11 +3024,12 @@ symmetry_irreducible_sector_t build_symmetry_rspace_irreducible_sector(
     return irreducible_sector;
 }
 
-void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
-                                        const Vector3_Order<int>& period,
-                                        const std::vector<Vector3_Order<int>>& Rlist,
-                                        symmetry_rspace_sector_stars_t& sector_stars,
-                                        std::ostream* log)
+static void collect_sector_stars(const SymmetryContext& ctx,
+                                 const Vector3_Order<int>& period,
+                                 const std::vector<Vector3_Order<int>>& Rlist,
+                                 symmetry_rspace_sector_stars_t& sector_stars,
+                                 std::ostream* log,
+                                 symmetry_rspace_sector_stars_t* stabilizers)
 {
     if (ctx.irreducible_sector.empty() || ctx.rspace_operations.empty())
     {
@@ -3053,6 +3123,14 @@ void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
                     continue;
                 }
 
+                // Collect *all* operations fixing the seed, before covered
+                // removes repeated routes to the same output. In particular,
+                // a grey group has both the identity and pure time reversal.
+                if (stabilizers && full_I == ir_pair.first && full_J == ir_pair.second &&
+                    full_R == ir_R)
+                    (*stabilizers)[ir_pair][ir_R].push_back(
+                        {static_cast<int>(isym), ir_pair, ir_R, operation_id});
+
                 saw_duplicate_member = saw_duplicate_member || is_duplicate;
                 if (covered.insert(full_key).second)
                 {
@@ -3094,6 +3172,15 @@ void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
                << ctx.count_irreducible_blocks() << " irreducible blocks (" << covered.size()
                << " unique full {atom pair, R} blocks)\n";
     }
+}
+
+void build_symmetry_rspace_sector_stars(const SymmetryContext& ctx,
+                                        const Vector3_Order<int>& period,
+                                        const std::vector<Vector3_Order<int>>& Rlist,
+                                        symmetry_rspace_sector_stars_t& sector_stars,
+                                        std::ostream* log)
+{
+    collect_sector_stars(ctx, period, Rlist, sector_stars, log, nullptr);
 }
 
 ComplexMatrix rotate_symmetry_rspace_block(const SymmetryContext& ctx,
@@ -3201,12 +3288,132 @@ SymmetrySpinOperation resolve_symmetry_rspace_restore_member_spin_operation(
     return restore_op;
 }
 
-std::array<symmetry_rspace_block_map_t, 4> restore_symmetry_spinor_rspace_blocks(
-    const std::array<symmetry_rspace_block_map_t, 4>& channels_ir,
+// The orbit-size check alone cannot distinguish a complete group from a
+// partial list on a fixed site. Check closure of the actual bilinear
+// actions, including antiunitarity and possible spin-only operations.
+static void validate_spinor_projection_group(const SymmetryContext& ctx,
+                                             const Vector3_Order<int>& period)
+{
+    using SpinMatrix = std::array<std::complex<double>, 4>;
+    const auto& ops = ctx.spin_operations;
+    std::vector<SpinMatrix> matrices;
+    matrices.reserve(ops.size());
+    for (const auto& op : ops)
+    {
+        const auto& u = op.spin_u;
+        // Match transform_spinor_bilinear: Theta U = J U* K.
+        matrices.push_back(op.antiunitary
+            ? SpinMatrix{std::conj(u[2]), std::conj(u[3]), -std::conj(u[0]), -std::conj(u[1])}
+            : u);
+    }
+    const auto same_action = [](const SpinMatrix& a, const SpinMatrix& b)
+    {
+        // A global phase cancels between the two sides of a bilinear.
+        std::complex<double> phase{};
+        for (int k = 0; k != 4; ++k) phase += a[k] * std::conj(b[k]) * 0.5;
+        for (int k = 0; k != 4; ++k)
+            if (std::abs(a[k] - phase * b[k]) > 1.e-8) return false;
+        return true;
+    };
+    const auto spatial = [&](std::size_t i) -> const SpaceGroupSymOp&
+    {
+        return ctx.rspace_operations.at(ops[i].spatial_id);
+    };
+    // Equivalent images R and R + n_i e_i must stay equivalent. With
+    // row rotations this requires n_j to divide n_i g_ij. Looking only
+    // at representatives misses axes with a single stored translation.
+    const auto compatible = [&](int n, const Vector3_Order<double>& row)
+    {
+        return nearly_integer_vector(row, kSymmetryCoordTol) &&
+               std::fmod(n * std::round(row.x), period.x) == 0.0 &&
+               std::fmod(n * std::round(row.y), period.y) == 0.0 &&
+               std::fmod(n * std::round(row.z), period.z) == 0.0;
+    };
+    for (std::size_t i = 0; i != ops.size(); ++i)
+    {
+        const auto& g = spatial(i).rotation;
+        if (!compatible(period.x, {g.e11, g.e12, g.e13}) ||
+            !compatible(period.y, {g.e21, g.e22, g.e23}) ||
+            !compatible(period.z, {g.e31, g.e32, g.e33}))
+            throw LIBRPA_INVALID_ARGUMENT("Magnetic operation " + std::to_string(i) +
+                                          " does not preserve the BvK period lattice");
+    }
+    std::size_t multiplicity = 0;
+    for (std::size_t i = 0; i != ops.size(); ++i)
+        for (std::size_t j = 0; j != ops.size(); ++j)
+        {
+            // The spatial helper applies i first, then j.
+            const auto g = compose_space_group_symmetry_operations(spatial(i), spatial(j));
+            auto first = matrices[i];
+            if (ops[j].antiunitary)
+                for (auto& z : first) z = std::conj(z);
+            const auto& u = matrices[j];
+            SpinMatrix product{};
+            for (int a = 0; a != 2; ++a)
+                for (int b = 0; b != 2; ++b)
+                    product[2*a+b] = u[2*a]*first[b] + u[2*a+1]*first[2+b];
+            std::size_t matches = 0;
+            for (std::size_t k = 0; k != ops.size(); ++k)
+                if (ops[k].antiunitary == (ops[i].antiunitary != ops[j].antiunitary) &&
+                    is_same_matrix(g.rotation, spatial(k).rotation, kSymmetryCoordTol) &&
+                    nearly_integer_vector(g.translation - spatial(k).translation, kSymmetryCoordTol) &&
+                    same_action(product, matrices[k]))
+                    ++matches;
+            if (!matches || (multiplicity && matches != multiplicity))
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "Spinor projection requires a closed magnetic group with uniform multiplicities"
+                    " (operations " + std::to_string(i) + ", " + std::to_string(j) + ")");
+            multiplicity = matches;
+        }
+}
+
+symmetry_rspace_sector_stars_t build_spinor_sector_stabilizers(
+    const SymmetryContext& ctx, const PeriodicBoundaryData& pbc)
+{
+    // A legacy spatial table does not establish unbroken time reversal.
+    if (!ctx.available || !ctx.has_explicit_spin_operations || ctx.spin_operations.empty())
+        throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires explicit magnetic operations");
+    validate_symmetry_spin_operations(ctx.spin_operations, ctx.rspace_operations.size());
+    if (pbc.period.x <= 0 || pbc.period.y <= 0 || pbc.period.z <= 0 || pbc.Rlist.empty() ||
+        pbc.Rlist.size() != static_cast<std::size_t>(pbc.get_n_cells_bvk()))
+        throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires a complete periodic R grid");
+    validate_spinor_projection_group(ctx, pbc.period);
+    // Folding -R without a twist is valid on a Gamma-centred BvK grid.
+    const auto periodic = [](double k, int n)
+    {
+        return n > 0 && std::isfinite(k) && std::abs(n*k - std::round(n*k)) < 1.e-7;
+    };
+    for (const auto& k : pbc.kfrac_list)
+        if (!periodic(k.x, pbc.period.x) || !periodic(k.y, pbc.period.y) ||
+            !periodic(k.z, pbc.period.z))
+            throw LIBRPA_INVALID_ARGUMENT("Spinor sector projection requires an unshifted k grid");
+
+    symmetry_rspace_sector_stars_t targets, stabilizers;
+    collect_sector_stars(ctx, pbc.period, pbc.Rlist, targets, nullptr, &stabilizers);
+    std::size_t covered = 0;
+    for (const auto& [pair, by_R] : targets)
+        for (const auto& [R, members] : by_R)
+        {
+            const auto& group = stabilizers.at(pair).at(R);
+            if (members.empty() || group.size() * members.size() != ctx.spin_operations.size())
+                throw LIBRPA_RUNTIME_ERROR("Incomplete orbit or stabilizer for spinor sector projection");
+            covered += members.size();
+        }
+    if (covered != ctx.atom_to_type.size() * ctx.atom_to_type.size() * pbc.Rlist.size())
+        throw LIBRPA_RUNTIME_ERROR("Incomplete periodic coverage for spinor sector projection");
+    return stabilizers;
+}
+
+namespace
+{
+enum class SectorAction { Expand, SpatialAverage, MagneticAverage };
+
+SpinorRSpaceBlocks transform_spinor_sectors(
+    const SpinorRSpaceBlocks& channels_ir,
     const SymmetryContext& ctx,
     const symmetry_rspace_sector_stars_t& sector_stars,
     const std::vector<SpeciesBasisLayout>& wfc_layouts,
-    const std::vector<int>& atom_nb)
+    const std::vector<int>& atom_nb, SectorAction action)
 {
     // Union of the irreducible keys over the four channels. Under a spin
     // mixing operation every channel contributes to every output channel, so
@@ -3252,18 +3459,42 @@ std::array<symmetry_rspace_block_map_t, 4> restore_symmetry_spinor_rspace_blocks
             return jr_iter == i_iter->second.end() ? nullptr : &jr_iter->second;
         };
 
-        for (const auto& restore_member : pair_iter->second.at(ir_R))
+        const auto& members = pair_iter->second.at(ir_R);
+        const auto eligible = [&](const SymmetryRSpaceRestoreMember& member)
         {
+            return action != SectorAction::SpatialAverage ||
+                   !symmetry_rspace_restore_member_is_antiunitary(ctx, member);
+        };
+        const bool average = action != SectorAction::Expand;
+        const auto count = average ? std::count_if(members.begin(), members.end(), eligible) : 1;
+        if (!count)
+            throw LIBRPA_RUNTIME_ERROR("Missing spinor stabilizer operations");
+        for (const auto& restore_member : members)
+        {
+            if (!eligible(restore_member)) continue;
+            if (average && (restore_member.full_atom_pair != atpair_t{ir_I, ir_J} ||
+                            !(restore_member.full_R == ir_R) ||
+                            restore_member.operation_id == SymmetryRSpaceRestoreMember::kOperationIdNone))
+                throw LIBRPA_RUNTIME_ERROR("Non-stabilizing operation in spinor sector average");
             const auto& op =
                 resolve_symmetry_rspace_restore_member_spin_operation(ctx, restore_member);
             const int full_I = static_cast<int>(restore_member.full_atom_pair.first);
             const int full_J = static_cast<int>(restore_member.full_atom_pair.second);
             const std::array<int, 3> full_R{
                 restore_member.full_R.x, restore_member.full_R.y, restore_member.full_R.z};
-            const auto scatter = [&channels_full, full_I, full_J, &full_R](
+            const auto scatter = [&channels_full, full_I, full_J, &full_R, average, count](
                                      std::size_t channel, ComplexMatrix&& block)
             {
                 auto& target = channels_full[channel][full_I][{full_J, full_R}];
+                if (average)
+                {
+                    // Missing channels are zero. Always normalize by the whole
+                    // stabilizer, not by the number of supplied spin blocks.
+                    block *= 1.0 / static_cast<double>(count);
+                    if (target.nr) target += block;
+                    else target = std::move(block);
+                    return;
+                }
                 if (target.nr != 0)
                 {
                     throw LIBRPA_RUNTIME_ERROR(
@@ -3323,6 +3554,61 @@ std::array<symmetry_rspace_block_map_t, 4> restore_symmetry_spinor_rspace_blocks
         }
     }
     return channels_full;
+}
+} // namespace
+
+void project_spinor_sector_seeds(SpinorRSpaceBlocks& channels, const SymmetryContext& ctx,
+                                 const symmetry_rspace_sector_stars_t& stabilizers,
+                                 const std::vector<SpeciesBasisLayout>& layouts,
+                                 const std::vector<int>& atom_nb, bool include_antiunitary)
+{
+    channels = transform_spinor_sectors(channels, ctx, stabilizers, layouts, atom_nb,
+        include_antiunitary ? SectorAction::MagneticAverage : SectorAction::SpatialAverage);
+}
+
+void pair_spinor_rspace_adjoint(SpinorRSpaceBlocks& channels,
+                                const Vector3_Order<int>& period)
+{
+    if (period.x <= 0 || period.y <= 0 || period.z <= 0)
+        throw LIBRPA_INVALID_ARGUMENT("Spinor adjoint pairing requires a positive period");
+
+    // P(X) = (X + X^dagger)/2 is additive. A partner can live on another
+    // rank or be screened out entirely. Do not normalize by local occupancy.
+    SpinorRSpaceBlocks paired;
+    const auto add = [](ComplexMatrix& dest, ComplexMatrix&& term)
+    {
+        if (!dest.nr)
+            dest = std::move(term);
+        else
+        {
+            if (dest.nr != term.nr || dest.nc != term.nc)
+                throw LIBRPA_RUNTIME_ERROR("Incompatible orbital shapes in spinor adjoint pair");
+            dest += term;
+        }
+    };
+    for (std::size_t ab = 0; ab < channels.size(); ++ab)
+    {
+        const std::size_t ba = (ab % 2) * 2 + ab / 2;
+        for (auto& [i, row] : channels[ab])
+            for (auto& [jr, block] : row)
+            {
+                const auto& [j, r] = jr;
+                const auto reverse = canonicalize_bvk_rspace_vector({-r[0], -r[1], -r[2]}, period);
+                block *= 0.5;
+                add(paired[ba][j][{i, {reverse.x, reverse.y, reverse.z}}], transpose(block, true));
+                add(paired[ab][i][jr], std::move(block));
+            }
+    }
+    channels = std::move(paired);
+}
+
+SpinorRSpaceBlocks restore_symmetry_spinor_rspace_blocks(
+    const SpinorRSpaceBlocks& channels_ir, const SymmetryContext& ctx,
+    const symmetry_rspace_sector_stars_t& sector_stars,
+    const std::vector<SpeciesBasisLayout>& wfc_layouts, const std::vector<int>& atom_nb)
+{
+    return transform_spinor_sectors(channels_ir, ctx, sector_stars, wfc_layouts, atom_nb,
+                                    SectorAction::Expand);
 }
 
 void validate_spin_operations_for_storage(

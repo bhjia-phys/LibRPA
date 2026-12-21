@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <limits>
@@ -20,8 +21,10 @@
 #include "../../math/utils_matrix_m_mpi.h"
 #include "../../mpi/collective_stage.h"
 #include "../../utils/constants.h"
+#include "../../utils/ordered_text.h"
 #include "../../utils/profiler.h"
 #include "../gw_qp.h"
+#include "../soc_sector_projection.h"
 #include "band_remap.h"
 #include "../hartree.h"
 #include "band_output.h"
@@ -320,11 +323,14 @@ SigmaMatrixMap collect_sigma_root(const librpa_int::G0W0& self_energy, const Mea
 
 SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap& sigma,
                                      const std::vector<double>& frequencies,
-                                     const LibrpaOptions& options)
+                                     const LibrpaOptions& options,
+                                     const librpa_int::qsgw::HamiltonianCutOptions* cut,
+                                     bool spinor_pt)
 {
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
     settings.mode = CorrelationPotentialMode::ModeB;
+    settings.spinor_pt = spinor_pt;
     settings.anacon_method = options.anacon_method;
     settings.anacon_ridge_lambda = options.anacon_ridge_lambda;
     settings.anacon_ridge_den_weight = options.anacon_ridge_den_weight;
@@ -348,8 +354,10 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
         {
             try
             {
-                blocks[kpoint] = build_qsgw_correlation_potential(
-                    live, frequencies, data.at(kpoint), spin, kpoint, settings);
+                const int active = cut ? active_band_count(live, spin, kpoint, *cut)
+                                       : live.get_n_bands();
+                blocks[kpoint] = build_active_correlation_potential(
+                    live, frequencies, data.at(kpoint), spin, kpoint, settings, active);
             }
             catch (...)
             {
@@ -604,6 +612,12 @@ void Task::set_input(TaskInput input)
     }
     input_set_ = true;
 }
+void Task::set_hr_atom_pair_images(bool enabled)
+{
+    if (prepared_ || ran_)
+        throw LIBRPA_RUNTIME_ERROR("Set QSGW HR image convention before preparation");
+    hr_atom_pair_images_ = enabled;
+}
 void Task::set_output(std::function<void(const TaskOutput&)> sink) { sink_ = std::move(sink); }
 void Task::set_extension(std::shared_ptr<TaskExtension> extension)
 {
@@ -795,6 +809,27 @@ void Task::run()
 
     VelocityMatrix reference_velocity;
     const auto& ao_operators = input_.ao_operators;
+    std::vector<Vector3_Order<double>> ao_centers_fractional;
+    collective_all_stage(
+        dataset->comm_h, "QSGW localized AO centers",
+        [&]
+        {
+            const bool reconstruct_hr = controls_.qsgw_export_hamiltonian_for_pyatb ||
+                                        (update_head &&
+                                         controls_.qsgw_headwing_velocity == "current_hr");
+            if (!hr_atom_pair_images_ || !reconstruct_hr) return;
+            if (!dataset->atoms.is_frac_set() ||
+                dataset->basis_wfc.nb_total != reference.get_n_aos())
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "QSGW HR reconstruction needs matching fractional atomic centers");
+            for (int ao = 0; ao < reference.get_n_aos(); ++ao)
+            {
+                const auto& center =
+                    dataset->atoms.coords_frac.at(dataset->basis_wfc.get_i_atom(ao));
+                for (int spinor = 0; spinor < reference.get_n_spinor(); ++spinor)
+                    ao_centers_fractional.emplace_back(center.x, center.y, center.z);
+            }
+        });
     if (update_head && controls_.qsgw_headwing_velocity != "current_hr")
     {
         reference_velocity = dataset->velocity_matrix;
@@ -891,7 +926,9 @@ void Task::run()
         controls_.qsgw_update_hartree ? &*input_.hartree_coulomb_q0 : nullptr,
         controls_.qsgw_update_hartree ? &*input_.hartree_cs_raw : nullptr,
         opts.option_bvk_remap, controls_.qsgw_update_hartree ? &hartree_remap : nullptr,
-        controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner};
+        controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner,
+        ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional,
+        soc_sector_projection_requested(dataset->comm_h.comm)};
     int starting_iteration = 0;
     IterationSummary starting_summary;
     starting_summary.fermi_energy_ev = reference.get_efermi() * HA2EV;
@@ -945,14 +982,22 @@ void Task::run()
     HartreeGrid delta_hartree_ao, delta_hartree_path;
     double density_delta_frobenius = 0.0;
     const bool inner = controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner;
+    int owner_density = 0;
+    if (inner && dataset->comm_h.nprocs > 1)
+    {
+        const char* option = std::getenv("LIBRPA_HARTREE_K_OWNER");
+        const int request = option && option[0] == '1' && !option[1];
+        dataset->comm_h.allreduce(&request, &owner_density, 1, MPI_MIN);
+        if (owner_density && dataset->comm_h.is_root())
+            lib_printf("QSGW Hartree: k-owner density, synchronize accepted eigenpairs only\n");
+    }
     const auto band_field = [&](const HartreeGrid& mesh)
     {
         return interpolate_hartree(dataset->basis_wfc, dataset->pbc, mesh, dataset->kfrac_band_list,
                                    hartree_remap);
     };
-    const auto evaluate_hartree = [&](const HartreeKernel& kernel)
+    const auto evaluate_hartree = [&](const HartreeKernel& kernel, std::vector<Matz> density)
     {
-        auto density = dataset->build_hartree_density();
         double norm2 = 0.0;
         for (std::size_t k = 0; k != density.size(); ++k)
             for (std::size_t n = 0; n != density[k].size(); ++n)
@@ -1027,25 +1072,32 @@ void Task::run()
                             key << state << ',' << phase << ',' << channel << ',' << spin + 1
                                 << ',' << k + 1 << ',';
                             const auto prefix = key.str();
-                            const auto row = [&](const char* kind, int i, int j, cplxdb z)
+                            const auto row = [&](std::ostream& dest, const char* kind, int i, int j, cplxdb z)
                             {
-                                out << prefix << kind << ',' << i << ',' << j << ','
-                                    << z.real() << ',' << z.imag() << ',' << z.real() * HA2EV << ','
-                                    << z.imag() * HA2EV << suffix;
+                                dest << prefix << kind << ',' << i << ',' << j << ','
+                                     << z.real() << ',' << z.imag() << ',' << z.real() * HA2EV << ','
+                                     << z.imag() * HA2EV << suffix;
                             };
-                            row("summary", 0, 0, 0.0);
+                            row(out, "summary", 0, 0, 0.0);
                             if (offset == 0)
                             {
-                                for (int i = 0; i != ao.nr(); ++i)
-                                    for (int j = 0; j != ao.nc(); ++j)
-                                        row("ao", i + 1, j + 1, ao(i, j));
-                                for (int i = 0; i != matrix.nr(); ++i)
-                                    for (int j = 0; j != matrix.nc(); ++j)
-                                        row("ks", i + 1, j + 1, matrix(i, j));
+                                const auto write = [&](const char* kind, const auto& block)
+                                {
+                                    utils::ordered_text_rows(block.nr(), block.nc(),
+                                        [&](std::ostream& line, int i)
+                                        {
+                                            line << std::scientific << std::setprecision(17);
+                                            for (int j = 0; j != block.nc(); ++j)
+                                                row(line, kind, i + 1, j + 1, block(i, j));
+                                        },
+                                        [&](const std::string& text) { out << text; });
+                                };
+                                write("ao", ao);
+                                write("ks", matrix);
                             }
                             else
                                 for (int i = 0; i != matrix.nr(); ++i)
-                                    row("ks_diagonal", i + 1, i + 1, matrix(i, i));
+                                    row(out, "ks_diagonal", i + 1, i + 1, matrix(i, i));
                             // Append complete k blocks in their original order. Keep the callback
                             // payload bounded independently of the number of k points.
                             output_text(OutputKind::Hartree, out.str(), state, 0, true);
@@ -1169,7 +1221,7 @@ void Task::run()
             {
                 auto exported = reconstruct_qsgw_hamiltonian(
                     reference, hamiltonian, *ao_operators, dataset->pbc.kfrac_list,
-                    dataset->pbc.period, dataset->pbc.latvec);
+                    dataset->pbc.period, dataset->pbc.latvec, ao_centers_fractional);
                 for (int spin = 0; spin < reference.get_n_spins(); ++spin)
                 {
                     output_hamiltonian(OutputKind::Hamiltonian, exported.hamiltonian.at(spin),
@@ -1222,8 +1274,7 @@ void Task::run()
                                          "head_velocity_" + std::to_string(a), velocities);
         }
     };
-    const auto prepare_optical_state =
-        [&](int iteration, bool write_numerical_trace, bool rebuild_full_optical = true)
+    const auto check_magnetic_state = [&](bool initialize, bool validate)
     {
         if (enabled(opts.use_symmetry_exx) || enabled(opts.use_symmetry_gw) ||
             enabled(opts.use_symmetry_rpa))
@@ -1232,14 +1283,19 @@ void Task::run()
             collective_all_stage(dataset->comm_h, "QSGW live magnetic covariance",
                                  [&]
                                  {
-                                     dataset->initialize_symmetry(true);
-                                     validate_live_symmetry_state(
-                                         dataset->mf, dataset->basis_wfc, dataset->pbc,
-                                         dataset->symmetry_context, expanded_reference_.has_value(),
-                                         &dataset->comm_h);
+                                     if (initialize) dataset->initialize_symmetry(true);
+                                     if (validate)
+                                         validate_live_symmetry_state(
+                                             dataset->mf, dataset->basis_wfc, dataset->pbc,
+                                             dataset->symmetry_context, expanded_reference_.has_value(),
+                                             &dataset->comm_h);
                                  });
             profiler.stop("qsgw_live_symmetry");
         }
+    };
+    const auto prepare_optical_state =
+        [&](int iteration, bool write_numerical_trace, bool rebuild_full_optical = true)
+    {
         if (update_head)
         {
             std::optional<LiveVelocityResult> live_velocity;
@@ -1262,7 +1318,7 @@ void Task::run()
                     else
                         hr = reconstruct_qsgw_hamiltonian(reference, entering, *ao_operators,
                                                          dataset->pbc.kfrac_list, dataset->pbc.period,
-                                                         dataset->pbc.latvec);
+                                                         dataset->pbc.latvec, ao_centers_fractional);
                     exported_hr.reset();
                 });
                 for (auto& blocks : hr.hamiltonian)
@@ -1355,7 +1411,7 @@ void Task::run()
     };
     if (controls_.qsgw_update_hartree)
     {
-        auto mesh = evaluate_hartree({});
+        auto mesh = evaluate_hartree({}, dataset->build_hartree_density());
         collective_root_stage(dataset->comm_h, "QSGW entering Hartree projection",
                               [&] { install_hartree(std::move(mesh)); });
     }
@@ -1366,6 +1422,14 @@ void Task::run()
         report_hartree(iteration - 1, "entering");
         dataset->invalidate_compute_objects();
         profiler.start("qsgw_prepare_optical");
+        // Invalidation clears the context. The previous update already checked
+        // the entering electronic state, except on initial entry or restart.
+        check_magnetic_state(true, iteration == starting_iteration + 1);
+        const bool spinor_pt = has_spinor_pt(dataset->mf, dataset->symmetry_context);
+        cut_options.spinor_pt = spinor_pt;
+        if (dataset->comm_h.is_root())
+            lib_printf("QSGW fixed-reference block Mode B, PT doublet check=%s\n",
+                       spinor_pt ? "on" : "off");
         prepare_optical_state(iteration, true);
         profiler.stop("qsgw_prepare_optical");
         const int entering_state = iteration - 1;
@@ -1454,17 +1518,30 @@ void Task::run()
             dataset->comm_h, "QSGW Hamiltonian update",
             [&]
             {
+                // The optional trace records the full pre-cut potential.
+                const auto* window =
+                    apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
                 const SpinKMatrixMap correlation =
-                    build_correlation_map(dataset->mf, sigma, frequencies, opts);
+                    build_correlation_map(dataset->mf, sigma, frequencies, opts, window, spinor_pt);
                 SpinKMatrixMap correlation_band;
                 if (compute_band)
                 {
                     correlation_band =
-                        build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts);
+                        build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts,
+                                              window, spinor_pt);
                 }
+                HermiticityResidual skew;
+                const auto report_skew = [&](const char* channel)
+                {
+                    lib_printf("QSGW %s before upper-triangle completion and cut "
+                               "max|H-H^dagger|=%.9e Ha spin=%d k=%d row=%d col=%d\n",
+                               channel, skew.maximum_ha, skew.spin, skew.kpoint, skew.row,
+                               skew.column);
+                };
                 const SpinKMatrixMap raw_uncut = assemble_effective_hamiltonian(
                     reference_hamiltonian, dft_vxc, exchange, correlation,
-                    controls_.qsgw_update_hartree ? &delta_hartree : nullptr);
+                    controls_.qsgw_update_hartree ? &delta_hartree : nullptr, &skew);
+                report_skew("grid");
                 const SpinKMatrixMap raw =
                     apply_cut ? apply_hamiltonian_cut(raw_uncut, reference_hamiltonian, dataset->mf,
                                                       cut_options)
@@ -1475,7 +1552,8 @@ void Task::run()
                     band_exchange_output = exchange_band;
                     const SpinKMatrixMap raw_band_uncut = assemble_effective_hamiltonian(
                         band_reference_hamiltonian, dft_vxc_band, exchange_band, correlation_band,
-                        controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr);
+                        controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr, &skew);
+                    report_skew("band");
                     raw_band = apply_hamiltonian_cut(raw_band_uncut, band_reference_hamiltonian,
                                                      dataset->mf_band, cut_options);
                 }
@@ -1541,25 +1619,34 @@ void Task::run()
         auto trial_ks = delta_hartree;
         OccupationResult occupations;
         FixedBasisDiagonalizationResult diagonalization;
+        HartreeTrial distributed_trial(reference, dataset->comm_h);
         for (int step = 1;; ++step)
         {
             const double start = MPI_Wtime();
             broadcast_spin_k_matrix_map(mixed_hamiltonian, 0, dataset->comm_h);
-            collective_all_stage(
-                dataset->comm_h, "QSGW grid diagonalization",
-                [&]
-                {
-                    diagonalization =
-                        diagonalize_in_reference_basis(dataset->mf, reference, mixed_hamiltonian,
-                                                       &dataset->comm_h);
-                    occupations = update_qsgw_occupations(dataset->mf, reference,
-                                                          dataset->pbc.weight_k, electron_count);
-                });
+            std::vector<Matz> density;
+            if (owner_density)
+                density = distributed_trial.evaluate(dataset->mf, mixed_hamiltonian,
+                                                     dataset->pbc.weight_k, electron_count,
+                                                     occupations);
+            else
+                collective_all_stage(
+                    dataset->comm_h, "QSGW grid diagonalization",
+                    [&]
+                    {
+                        diagonalization =
+                            diagonalize_in_reference_basis(dataset->mf, reference, mixed_hamiltonian,
+                                                           &dataset->comm_h);
+                        occupations = update_qsgw_occupations(dataset->mf, reference,
+                                                              dataset->pbc.weight_k, electron_count);
+                    });
             if (!controls_.qsgw_update_hartree) break;
             const double build_start = MPI_Wtime();
-            auto mesh = evaluate_hartree(kernel);
+            if (!owner_density) density = dataset->build_hartree_density();
+            auto mesh = evaluate_hartree(kernel, std::move(density));
             const double build_end = MPI_Wtime();
             int accepted = 0;
+            double error_ev = 0;
             collective_root_stage(
                 dataset->comm_h, "QSGW Hartree feedback",
                 [&]
@@ -1569,7 +1656,7 @@ void Task::run()
                         install_hartree(std::move(mesh));
                         return;
                     }
-                    double error_ev = hartree_error(trial, mesh) * HA2EV;
+                    error_ev = hartree_error(trial, mesh) * HA2EV;
                     if (error_ev < controls_.qsgw_hartree_tol_ev)
                     {
                         // Test the uncut fixed-basis residual, including the path.
@@ -1606,9 +1693,20 @@ void Task::run()
                         }
                     }
                     if (!accepted && step < controls_.qsgw_hartree_max_iter)
-                    {
                         trial = mixer.advance(trial, mesh);
-                        trial_ks = project_hartree(trial, reference);
+                });
+            if (!inner) break;
+            dataset->comm_h.bcast(&accepted, 1, 0);
+            const bool advance = !accepted && step < controls_.qsgw_hartree_max_iter;
+            if (advance && owner_density)
+                trial_ks = project_hartree_root(trial, reference, dataset->comm_h);
+            collective_root_stage(
+                dataset->comm_h, "QSGW Hartree trial replacement",
+                [&]
+                {
+                    if (advance)
+                    {
+                        if (!owner_density) trial_ks = project_hartree(trial, reference);
                         mixed_hamiltonian =
                             replace_hartree(fixed, delta_hartree, trial_ks, reference_hamiltonian,
                                             frozen ? *frozen : reference, cut_options);
@@ -1621,9 +1719,14 @@ void Task::run()
                     if (!accepted && step >= controls_.qsgw_hartree_max_iter)
                         throw std::runtime_error("QSGW Hartree inner loop did not converge");
                 });
-            if (!inner) break;
-            dataset->comm_h.bcast(&accepted, 1, 0);
             if (accepted) break;
+        }
+        if (owner_density)
+        {
+            const double start = MPI_Wtime();
+            diagonalization = distributed_trial.publish(dataset->mf);
+            if (dataset->comm_h.is_root())
+                lib_printf("QSGW Hartree accepted eigenpair sync_s=%.6f\n", MPI_Wtime() - start);
         }
         if (compute_band) broadcast_spin_k_matrix_map(mixed_band_hamiltonian, 0, dataset->comm_h);
         current_hamiltonian = mixed_hamiltonian;
@@ -1637,6 +1740,8 @@ void Task::run()
             dataset->mf_band.get_efermi() = occupations.chemical_potential;
             dataset->is_band_calc_done = true;
         }
+        // Cover the final update too, before export, checkpoint and convergence.
+        check_magnetic_state(false, true);
         // Publish only the Hamiltonian actually diagonalized at the accepted trial.
         export_hamiltonian(iteration, current_hamiltonian);
         if (controls_.qsgw_output_qp && dataset->comm_h.is_root())

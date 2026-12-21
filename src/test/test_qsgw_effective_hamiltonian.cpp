@@ -105,7 +105,10 @@ void test_nonhermitian_components_use_the_legacy_upper_triangle()
     exchange.at(0).at(0)(0, 0) += cplxdb(0.0, 4.0e-7);
     exchange.at(0).at(0)(1, 0) += cplxdb(0.0, 2.5e-7);
 
-    const auto result = assemble_effective_hamiltonian(valid, valid, exchange, valid);
+    librpa_int::qsgw::HermiticityResidual skew;
+    const auto result = assemble_effective_hamiltonian(valid, valid, exchange, valid, nullptr, &skew);
+    assert_close(skew.maximum_ha, 8.0e-7);
+    assert(skew.row == 0 && skew.column == 0);
     const auto& matrix = result.at(0).at(0);
     assert_close(matrix(0, 0), cplxdb(0.5, 0.0));
     assert_close(matrix(0, 1), cplxdb(0.05, 0.3));
@@ -221,6 +224,21 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     SpinKMatrixMap restored_h, unused;
     const auto restored_summary =
         read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    for (bool projected : {false, true})
+    {
+        context.soc_sector_projection = projected;
+        write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+        context.soc_sector_projection = !projected;
+        bool mismatch = false;
+        try { read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused); }
+        catch (const std::runtime_error& e)
+        {
+            mismatch = std::string(e.what()).find("SOC sector projection") != std::string::npos;
+        }
+        assert(mismatch);
+    }
+    context.soc_sector_projection = false;
     std::filesystem::remove(path);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);
@@ -235,6 +253,47 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
             assert_close(restored_h.at(0).at(0)(i, j), entering.at(0).at(0)(i, j));
         }
     }
+
+    // Identical k samples with distinct real-space derivatives must never
+    // share a current-HR checkpoint. Test both cut versions with Hartree on.
+    const Vector3_Order<int> origin(0, 0, 0), period(1, 1, 1);
+    const Matrix3 lattice = Matrix3::IDENTITY;
+    HeadwingAoOperators operators;
+    operators.dimension = 2;
+    operators.overlap.emplace(origin, hermitian(1.0, 1.0, {}));
+    operators.native_dft_hamiltonian.resize(1);
+    operators.native_dft_hamiltonian[0].emplace(origin, hermitian(-0.8, 0.6, {}));
+    for (auto& p : operators.position) p.emplace(origin, hermitian(0., 0., {}));
+    std::vector<Vector3_Order<double>> centers{{0., 0., 0.}, {0.5, 0., 0.}};
+    context.hartree_inner = true;
+    context.head_mode = 3;
+    context.velocity_mode = "current_hr";
+    context.velocity_period = &period;
+    context.velocity_lattice = &lattice;
+    context.ao_operators = &operators;
+    for (int cut : {0, 1})
+        for (bool with_centers : {false, true})
+        {
+            context.cut_mode = cut;
+            context.cut_shift_ha = cut ? 0.07 : 0.;
+            context.velocity_centers = with_centers ? &centers : nullptr;
+            write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+            auto restore = [&]()
+            {
+                return read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h,
+                                             unused);
+            };
+            assert(restore().iteration == 2);
+            if (with_centers)
+            {
+                centers[1].x += 0.01;
+                assert(!exception_message(restore).empty());
+                centers[1].x = 0.5;
+            }
+            context.velocity_centers = with_centers ? nullptr : &centers;
+            assert(exception_message(restore).find("velocity convention") != std::string::npos);
+            std::filesystem::remove(path);
+        }
 #endif
 }
 

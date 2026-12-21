@@ -236,6 +236,7 @@ void driver::task_qsgw()
                                                              get_bool(opts.use_shrink_abfs));
                    });
     auto task = h.create_qsgw_task(opts, controls);
+    librpa_set_qsgw_hr_atom_pair_images(task.get(), driver_params.qsgw_hr_atom_pair_images);
     librpa_prepare_qsgw_task(task.get());
     librpa_get_meanfield_dimensions(handler, 0, &ns, &nk, &nstates, &naos, &nspinor);
 

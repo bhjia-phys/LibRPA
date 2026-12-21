@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 
 #include "../../math/lapack_connector.h"
+#include "../../mpi/collective_stage.h"
 #include "vxc_projection.h"
 
 namespace librpa_int::qsgw
@@ -125,19 +127,119 @@ HartreeGrid HartreeMixer::advance(const HartreeGrid& trial, const HartreeGrid& o
     return result;
 }
 
+namespace
+{
+Matz lift_spatial_block(const Matz& spatial, const MeanField& reference)
+{
+    const int nao = reference.get_n_aos(), ns = reference.get_n_spinor();
+    if (spatial.nr() != nao || spatial.nc() != nao)
+        throw std::invalid_argument("QSGW Hartree AO dimension mismatch");
+    Matz lifted(nao * ns, nao * ns, MAJOR::ROW);
+    for (int i = 0; i < nao; ++i)
+        for (int j = 0; j < nao; ++j)
+            for (int s = 0; s < ns; ++s) lifted(i * ns + s, j * ns + s) = spatial(i, j);
+    return lifted;
+}
+} // namespace
+
 SpinKMatrixMap project_hartree(const HartreeGrid& ao, const MeanField& reference)
 {
     SpinKMatrixMap result;
-    const int nao = reference.get_n_aos(), ns = reference.get_n_spinor();
     for (int k = 0; k < reference.get_n_kpoints(); ++k)
     {
-        const auto& spatial = ao.at(k);
-        Matz lifted(nao * ns, nao * ns, MAJOR::ROW);
-        for (int i = 0; i < nao; ++i)
-            for (int j = 0; j < nao; ++j)
-                for (int s = 0; s < ns; ++s) lifted(i * ns + s, j * ns + s) = spatial(i, j);
-        for (int spin = 0; spin < reference.get_n_spins(); ++spin)
-            result[spin][k] = project_vxc_nao_to_fixed_basis(lifted, reference, spin, k);
+        const auto lifted = lift_spatial_block(ao.at(k), reference);
+        for (int s = 0; s < reference.get_n_spins(); ++s)
+            result[s][k] = project_vxc_nao_to_fixed_basis(lifted, reference, s, k);
+    }
+    return result;
+}
+
+SpinKMatrixMap project_hartree_root(const HartreeGrid& ao, const MeanField& ref,
+                                    const MpiCommHandler& comm)
+{
+    SpinKMatrixMap result;
+    const int nk = ref.get_n_kpoints(), ns = ref.get_n_spins(), na = ref.get_n_aos();
+    const int nb = ref.get_n_bands(), p = comm.nprocs, rank = comm.myid;
+    int dims[] = {nk, ns, na, nb, ref.get_n_spinor()};
+    comm.bcast(dims, 5, 0);
+    collective_all_stage(comm, "QSGW Hartree projection dimensions", [&] {
+        if (!ref.initialized() || dims[0] != nk || dims[1] != ns || dims[2] != na ||
+            dims[3] != nb || dims[4] != ref.get_n_spinor() || dims[4] < 1 ||
+            na > std::numeric_limits<int>::max() / dims[4])
+            throw std::invalid_argument("Inconsistent Hartree projection dimensions");
+    });
+
+    // Each MPI payload fits one 32 MiB panel. Reuse the root's scatter
+    // storage for the return trip. All spinors of a k point stay together.
+    constexpr int cap = (32u << 20) / sizeof(cplxdb);
+    if (p == 1 || nk == 1 || na > cap / na || nb > cap / nb / ns)
+    {
+        collective_all_stage(comm, "QSGW serial Hartree projection", [&] {
+            if (rank == 0) result = project_hartree(ao, ref);
+        });
+        return result;
+    }
+    const int wa = na * na, ws = ns * nb * nb;
+    const int batch = std::min(nk, cap / std::max(wa, ws));
+    std::vector<int> counts, offsets;
+    std::vector<cplxdb> panel, local_ao, local_ks;
+    collective_all_stage(comm, "QSGW Hartree projection storage", [&] {
+        const int local = 1 + (batch - 1) / p;
+        panel.resize(rank == 0 ? batch * std::max(wa, ws) : 1);
+        local_ao.resize(local * wa);
+        local_ks.resize(local * ws);
+        counts.resize(p);
+        offsets.resize(p);
+    });
+    for (int first = 0; first < nk;)
+    {
+        const int n = std::min(batch, nk - first);
+        auto split = [=](int r) { return static_cast<int>(std::size_t(n) * r / p); };
+        const auto layout = [&](int width) {
+            for (int r = 0; r < p; ++r)
+            {
+                offsets[r] = split(r) * width;
+                counts[r] = (split(r + 1) - split(r)) * width;
+            }
+        };
+        collective_all_stage(comm, "QSGW Hartree projection scatter", [&] {
+            if (rank != 0) return;
+            for (int j = 0; j < n; ++j)
+            {
+                const auto& a = ao.at(first + j);
+                if (a.nr() != na || a.nc() != na)
+                    throw std::invalid_argument("QSGW Hartree AO dimension mismatch");
+                for (int b = 0; b < na; ++b)
+                    for (int c = 0; c < na; ++c) panel[j * wa + b * na + c] = a(b, c);
+            }
+        });
+        layout(wa);
+        MPI_Scatterv(panel.data(), counts.data(), offsets.data(), MPI_CXX_DOUBLE_COMPLEX,
+                     local_ao.data(), counts[rank], MPI_CXX_DOUBLE_COMPLEX, 0, comm.comm);
+        collective_all_stage(comm, "QSGW Hartree projection products", [&] {
+            for (int j = 0; j < split(rank + 1) - split(rank); ++j)
+            {
+                const Matz a(na, na, local_ao.data() + j * wa, MAJOR::ROW);
+                const auto lifted = lift_spatial_block(a, ref);
+                for (int s = 0; s < ns; ++s)
+                {
+                    const auto m = project_vxc_nao_to_fixed_basis(lifted, ref, s,
+                                                                  first + split(rank) + j);
+                    std::copy_n(m.ptr(), m.size(), local_ks.data() + j * ws + s * nb * nb);
+                }
+            }
+        });
+        layout(ws);
+        MPI_Gatherv(local_ks.data(), counts[rank], MPI_CXX_DOUBLE_COMPLEX, panel.data(),
+                    counts.data(), offsets.data(), MPI_CXX_DOUBLE_COMPLEX, 0, comm.comm);
+        collective_all_stage(comm, "QSGW Hartree projection gather", [&] {
+            if (rank != 0) return;
+            for (int j = 0; j < n; ++j)
+                for (int s = 0; s < ns; ++s)
+                    result[s].try_emplace(first + j, nb, nb, panel.data() + j * ws + s * nb * nb,
+                                          MAJOR::ROW);
+        });
+        first += n;
     }
     return result;
 }

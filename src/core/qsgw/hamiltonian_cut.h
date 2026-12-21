@@ -20,9 +20,13 @@ struct HamiltonianCutOptions
     HamiltonianCutMode mode =
         HamiltonianCutMode::ShiftedReferenceDiagonal;
     double shift_ha = 0.00367493;
+    bool spinor_pt = false;
 };
 
 HamiltonianCutMode hamiltonian_cut_mode_from_int(int mode);
+
+int active_band_count(const MeanField& live, int spin, int kpoint,
+                      const HamiltonianCutOptions& options);
 
 SpinKMatrixMap apply_hamiltonian_cut(
     const SpinKMatrixMap& hamiltonian,

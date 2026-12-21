@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -1954,9 +1955,73 @@ void test_rectangular_auxiliary_q_restore_with_reciprocal_gauge()
             expected(i, j) = std::polar(1.0, TWO_PI * (left_position[i] - right_position[j])) *
                              std::conj(source(i, j));
     assert_matrix_close(full.at(pbc.klist[2]), expected, 1e-12);
+    // The reader may supply the antiunitary image itself as representative.
+    // Recover the same original, including the reciprocal-lattice phase.
+    auto reverse = view;
+    const auto members = reverse.members.at(pbc.klist[1]);
+    reverse.members.erase(pbc.klist[1]);
+    reverse.members.emplace(pbc.klist[2], members);
+    for (auto& q : reverse.representatives)
+        if (q == pbc.klist[1]) q = pbc.klist[2];
+    const auto back = restore_symmetry_rectangular_q_map(
+        {{pbc.klist[0], gamma}, {pbc.klist[2], expected}}, pbc, reverse, context, left, right);
+    assert_matrix_close(back.at(pbc.klist[1]), source);
     input.emplace(pbc.klist[2], expected);
     const auto checked = restore_symmetry_rectangular_q_map(input, pbc, view, context, left, right);
     for (int i = 0; i < expected.size; ++i) assert(checked.at(pbc.klist[2]).c[i] == expected.c[i]);
+    // Missing members must be built without taking ownership of a representative
+    // before its last consumer. A complete grid must retain the supplied buffers.
+    auto partial = input;
+    partial.erase(pbc.klist[2]);
+    const auto* representative = partial.at(pbc.klist[1]).c;
+    ensure_symmetry_rectangular_q_map(partial, pbc, view, context, left, right);
+    assert(partial.size() == 3 && partial.at(pbc.klist[1]).c == representative);
+    assert_matrix_close(partial.at(pbc.klist[2]), expected);
+    const auto* supplied = partial.at(pbc.klist[2]).c;
+    ensure_symmetry_rectangular_q_map(partial, pbc, view, context, left, right);
+    assert(partial.at(pbc.klist[1]).c == representative);
+    assert(partial.at(pbc.klist[2]).c == supplied);
+    assert_matrix_close(partial.at(pbc.klist[2]), expected);
+
+    // The tolerance comparator can accept a key that is not the canonical output key.
+    auto displaced = input;
+    auto last = displaced.extract(pbc.klist[2]);
+    last.key().x += 1e-12;
+    displaced.insert(std::move(last));
+    assert(displaced.find(pbc.klist[2])->first.x != pbc.klist[2].x);
+    ensure_symmetry_rectangular_q_map(displaced, pbc, view, context, left, right);
+    assert(displaced.find(pbc.klist[2])->first.x == pbc.klist[2].x);
+    assert_matrix_close(displaced.at(pbc.klist[2]), expected);
+
+    // Reject a bad last member without partially consuming the preceding buffers.
+    const auto require_rejection = [&](const SymmetryQPointView& bad)
+    {
+        bool failed = false;
+        try
+        {
+            ensure_symmetry_rectangular_q_map(partial, pbc, bad, context, left, right);
+        }
+        catch (const std::runtime_error&)
+        {
+            failed = true;
+        }
+        assert(failed && partial.size() == 3);
+        assert(partial.at(pbc.klist[1]).c == representative);
+        assert(partial.at(pbc.klist[2]).c == supplied);
+        assert_matrix_close(partial.at(pbc.klist[1]), source);
+    };
+    auto duplicate = view;
+    duplicate.members.at(pbc.klist[1]).push_back(pbc.klist[2]);
+    require_rejection(duplicate);
+    auto missing = view;
+    missing.members.at(pbc.klist[1]).pop_back();
+    require_rejection(missing);
+    partial.at(pbc.klist[2])(1, 0) += 0.01;
+    require_rejection(view);
+    partial.at(pbc.klist[2])(1, 0) = std::numeric_limits<double>::quiet_NaN();
+    require_rejection(view);
+    assert(std::isnan(partial.at(pbc.klist[2])(1, 0).real()));
+
     input.at(pbc.klist[2])(1, 0) += 0.01;
     bool rejected = false;
     try
@@ -1968,6 +2033,50 @@ void test_rectangular_auxiliary_q_restore_with_reciprocal_gauge()
         rejected = true;
     }
     assert(rejected);
+}
+
+void test_rectangular_auxiliary_q_restore_swaps_atoms_and_respects_shell_parity()
+{
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1, 0, 0, 0, 1, 0, 0, 0, 1});
+    pbc.set_kgrids_kvec(3, 1, 1, {0, 0, 0, TWO_PI / 3, 0, 0, -TWO_PI / 3, 0, 0});
+    SymmetryContext ctx;
+    ctx.set_crystal_structure(pbc.latvec, pbc.G, {{0, 0}, {1, 0}},
+                              {{0, {0.19, 0, 0}}, {1, {0.81, 0, 0}}});
+    ctx.set_rspace_operations({SpaceGroupSymOp::IDENTITY,
+                               make_row_symmetry_operation({-1, 0, 0, 0, -1, 0, 0, 0, -1})});
+    SymmetrySpinOperation inversion;
+    inversion.spatial_id = 1;
+    ctx.set_symmetry_spin_operations({SymmetrySpinOperation{}, inversion}, false);
+    ctx.build_periodic_mappings(pbc, pbc.Rlist);
+    ctx.build_rsh_rotations(
+        {-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M, LIBRPA_RSH_COEFF_1_M}, 2);
+    ctx.build_kstar_member_rotations(2);
+    ctx.set_available();
+    const auto view = build_symmetry_qpoint_view(ctx, pbc, true);
+    assert(view.representatives.size() == 2);
+
+    // 256 x 258 exercises the threaded path. Inversion swaps the two atoms.
+    // Its cell phases cancel. Only the p shells (all but two rows per atom)
+    // are odd. Both s and d shells on the right are even.
+    AtomicBasis left(std::vector<std::size_t>{128, 128});
+    AtomicBasis right(std::vector<std::size_t>{129, 129});
+    std::vector<int> sp(2, 0), sd(4, 0);
+    sp.insert(sp.end(), 42, 1);
+    sd.insert(sd.end(), 25, 2);
+    left.set_l_shells({sp, sp});
+    right.set_l_shells({sd, sd});
+    ComplexMatrix gamma(256, 258), input(256, 258), expected(256, 258);
+    for (int i = 0; i < input.nr; ++i)
+        for (int j = 0; j < input.nc; ++j)
+        {
+            input(i, j) = {0.01 * i - 0.007 * j, 0.003 * i + 0.005 * j};
+            const auto sign = i % 128 < 2 ? 1.0 : -1.0;
+            expected((i + 128) % 256, (j + 129) % 258) = sign * input(i, j);
+        }
+    const auto full = restore_symmetry_rectangular_q_map(
+        {{pbc.klist[0], gamma}, {pbc.klist[1], input}}, pbc, view, ctx, left, right);
+    assert_matrix_close(full.at(pbc.klist[2]), expected);
 }
 
 } // anonymous namespace
@@ -2122,6 +2231,265 @@ void test_rspace_restore_member_spin_operation_resolution()
         threw = true;
     }
     assert(threw);
+}
+
+void test_spinor_adjoint_pairing()
+{
+    using PairKey = std::pair<int, std::array<int,3>>;
+    const Vector3_Order<int> period{4,3,1};
+    // Rectangular spin blocks. Reversal wraps the even boundary onto
+    // itself but swaps the second coordinate.
+    const PairKey jr{1, {-2,1,0}}, ir{0, {-2,-1,0}};
+    ComplexMatrix x(1,2), y(2,1);
+    x(0,0) = {1.,3.};
+    x(0,1) = {-2.,-4.};
+    y(0,0) = {5.,-7.};
+    y(1,0) = {8.,2.};
+    SpinorRSpaceBlocks left, right;
+    left[1][0][jr] = x;
+    right[2][1][ir] = y;
+    auto both = left;
+    both[2] = right[2];
+    pair_spinor_rspace_adjoint(left, period);
+    pair_spinor_rspace_adjoint(right, period);
+    pair_spinor_rspace_adjoint(both, period);
+    assert(left[2].count(1) && left[2].at(1).count(ir));
+    assert(right[1].count(0) && right[1].at(0).count(jr));
+    for (int k = 0; k < 2; ++k)
+    {
+        const auto a = left[1].at(0).at(jr)(0,k);
+        const auto b = right[1].at(0).at(jr)(0,k);
+        const auto full = both[1].at(0).at(jr)(0,k);
+        assert(std::abs(a - 0.5*x(0,k)) < 1e-14);
+        assert(std::abs(b - 0.5*std::conj(y(k,0))) < 1e-14);
+        assert(std::abs(full - (a+b)) < 1e-14);
+        assert(std::abs(both[2].at(1).at(ir)(k,0) - std::conj(full)) < 1e-14);
+    }
+    assert(both[0].empty() && both[3].empty());
+
+    const PairKey onsite{1, {-2,0,0}};
+    ComplexMatrix h(2,2);
+    h(0,0) = {9.,7.};
+    h(0,1) = {6.,4.};
+    h(1,0) = {2.,2.};
+    h(1,1) = {-1.,-5.};
+    both[3][1][onsite] = h;
+    for (int n = 0; n < 2; ++n)
+    {
+        pair_spinor_rspace_adjoint(both, period);
+        const auto& out = both[3].at(1).at(onsite);
+        assert(out(0,0) == 9. && out(1,1) == -1.);
+        assert(out(0,1) == std::complex<double>(4.,1.));
+        assert(out(1,0) == std::conj(out(0,1)));
+        assert(both[1].at(0).at(jr)(0,0) == std::complex<double>(3.,5.));
+    }
+    both[2][1][ir] = x;
+    bool rejected = false;
+    try { pair_spinor_rspace_adjoint(both, period); }
+    catch (const std::exception&) { rejected = true; }
+    assert(rejected);
+}
+
+void test_spinor_sector_periods()
+{
+    // The twofold axis along a maps b to a-b. On a 4x1x1 grid it
+    // fixes every stored R, but equivalent images 0 and b no longer
+    // have equivalent images under the rotation.
+    const auto c2x = make_row_symmetry_operation({1,0,0, 1,-1,0, 0,0,-1});
+    const auto check = [&](int nx, int ny)
+    {
+        PeriodicBoundaryData grid;
+        grid.set_latvec({1,0,0, 0.5,1,0, 0,0,1});
+        std::vector<double> k;
+        for (int i = 0; i < nx; ++i)
+            for (int j = 0; j < ny; ++j)
+                k.insert(k.end(), {TWO_PI*i/nx, TWO_PI*(double(j)/ny - 0.5*i/nx), 0.});
+        grid.set_kgrids_kvec(nx, ny, 1, k);
+        SymmetryContext ctx;
+        ctx.set_crystal_structure(grid.latvec, grid.G, {{0,0}}, {{0,{0.,0.,0.}}});
+        ctx.set_rspace_operations({SpaceGroupSymOp::IDENTITY, c2x});
+        SymmetrySpinOperation rotation;
+        rotation.spatial_id = 1;
+        rotation.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+        ctx.set_symmetry_spin_operations({SymmetrySpinOperation{}, rotation}, false);
+        ctx.set_available();
+        ctx.build_periodic_mappings(grid, grid.Rlist);
+        if (ny == 1) assert(ctx.count_irreducible_blocks() == grid.Rlist.size());
+        try { return !build_spinor_sector_stabilizers(ctx, grid).empty(); }
+        catch (const std::invalid_argument& e)
+        {
+            if (std::string(e.what()).find("BvK period") == std::string::npos) throw;
+            return false;
+        }
+    };
+    assert(!check(4, 1));
+    assert(check(2, 4));
+}
+
+void test_spinor_sector_stabilizers()
+{
+    // One s orbital per cell. C2z fixes the on-site block and interchanges
+    // the two neighbouring cells.
+    PeriodicBoundaryData pbc;
+    pbc.set_period(3, 1, 1);
+    const Matrix3 lattice(1,0,0, 0,1,0, 0,0,1);
+    const auto rot = make_row_symmetry_operation({-1,0,0, 0,-1,0, 0,0,1});
+    const std::vector<SpeciesBasisLayout> layouts{{"X", {0}}};
+    const std::vector<int> sizes{1};
+    const std::pair<int, std::array<int, 3>> origin{0, {0,0,0}};
+    const auto make_context = [&](bool grey, bool reverse)
+    {
+        SymmetryContext ctx;
+        ctx.set_crystal_structure(lattice, lattice, {{0,0}}, {{0,{0.0,0.0,0.0}}});
+        ctx.basis_convention = {-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL,
+                                LIBRPA_RSH_COEFF_1_M, LIBRPA_RSH_COEFF_1_M};
+        ctx.set_rspace_operations({SpaceGroupSymOp::IDENTITY, rot});
+        SymmetrySpinOperation id, c2;
+        c2.spatial_id = 1;
+        c2.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+        std::vector<SymmetrySpinOperation> ops{id, c2};
+        if (reverse) std::swap(ops[0], ops[1]);
+        ctx.set_symmetry_spin_operations(ops, grey);
+        ctx.build_rsh_rotations(ctx.basis_convention, 0);
+        ctx.irreducible_sector = build_symmetry_rspace_irreducible_sector(ctx, pbc.Rlist);
+        ctx.ensure_operation_metadata();
+        ctx.set_available();
+        build_symmetry_rspace_sector_stars(ctx, pbc.period, pbc.Rlist, ctx.rspace_sector_stars);
+        return ctx;
+    };
+    SpinorRSpaceBlocks input;
+    for (int ab = 0; ab < 4; ++ab)
+    {
+        ComplexMatrix x(1,1);
+        x(0,0) = {2.*ab + 1., 2.*ab + 2.};
+        input[ab][0][origin] = x;
+    }
+    const auto entry = [&](const SpinorRSpaceBlocks& x, int ab)
+    {
+        return x[ab].at(0).at(origin)(0,0);
+    };
+    for (bool reverse : {false, true})
+    {
+        const auto ctx = make_context(true, reverse);
+        const auto plan = build_spinor_sector_stabilizers(ctx, pbc);
+        const auto& groups = plan.at({0,0});
+        assert(groups.size() == 2);
+        assert(groups.at({0,0,0}).size() == 4);
+        for (const auto& [R, group] : groups)
+            assert(group.size() * ctx.rspace_sector_stars.at({0,0}).at(R).size() == 4);
+
+        // One route per target alone leaves a forbidden spin-flip component.
+        const auto raw = restore_symmetry_spinor_rspace_blocks(
+            input, ctx, ctx.rspace_sector_stars, layouts, sizes);
+        assert(std::abs(entry(raw,1)) > 4.);
+        auto spatial = input;
+        project_spinor_sector_seeds(spatial, ctx, plan, layouts, sizes, false);
+        assert(std::abs(entry(spatial,1)) < 1e-12 && std::abs(entry(spatial,2)) < 1e-12);
+        assert(std::abs(entry(spatial,0) - entry(input,0)) < 1e-12);
+        auto projected = input;
+        project_spinor_sector_seeds(projected, ctx, plan, layouts, sizes, true);
+        assert(std::abs(entry(projected,0) - std::complex<double>(4.,-3.)) < 1e-12);
+        assert(std::abs(entry(projected,3) - std::complex<double>(4., 3.)) < 1e-12);
+        assert(std::abs(entry(projected,1)) < 1e-12 && std::abs(entry(projected,2)) < 1e-12);
+        auto twice = projected;
+        project_spinor_sector_seeds(twice, ctx, plan, layouts, sizes, true);
+        for (int ab = 0; ab < 4; ++ab)
+            assert(std::abs(entry(projected,ab) - entry(twice,ab)) < 1e-12);
+        auto sparse = input;
+        sparse[3].clear();
+        project_spinor_sector_seeds(sparse, ctx, plan, layouts, sizes, true);
+        assert(std::abs(entry(sparse,3) - std::complex<double>(0.5,-1.)) < 1e-12);
+    }
+    // A magnetic group without pure time reversal preserves spin polarization.
+    auto magnetic = make_context(false, false);
+    auto polarized = input;
+    project_spinor_sector_seeds(polarized, magnetic,
+        build_spinor_sector_stabilizers(magnetic, pbc), layouts, sizes, true);
+    assert(std::abs(entry(polarized,0) - entry(input,0)) < 1e-12);
+    assert(std::abs(entry(polarized,3) - entry(input,3)) < 1e-12);
+    auto shifted = pbc;
+    shifted.kfrac_list = {{1.0/6.0,0.,0.}};
+    bool twisted = false;
+    try { (void)build_spinor_sector_stabilizers(magnetic, shifted); }
+    catch (const std::exception&) { twisted = true; }
+    assert(twisted);
+    magnetic.has_explicit_spin_operations = false;
+    bool rejected = false;
+    try { (void)build_spinor_sector_stabilizers(magnetic, pbc); }
+    catch (const std::exception&) { rejected = true; }
+    assert(rejected);
+
+    // At Gamma every operation fixes the one block. Counting stabilizers
+    // alone cannot detect an incomplete or non-uniform magnetic table.
+    PeriodicBoundaryData gamma;
+    gamma.set_period(1, 1, 1);
+    const auto on_site = [&](std::vector<SymmetrySpinOperation> operations)
+    {
+        auto ctx = make_context(false, false);
+        ctx.set_symmetry_spin_operations(operations, false);
+        ctx.irreducible_sector = build_symmetry_rspace_irreducible_sector(ctx, gamma.Rlist);
+        build_symmetry_rspace_sector_stars(ctx, gamma.period, gamma.Rlist, ctx.rspace_sector_stars);
+        return ctx;
+    };
+    SymmetrySpinOperation id, tr, c2;
+    tr.antiunitary = true;
+    c2.spatial_id = 1;
+    c2.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+    const auto invalid = [&](const std::vector<SymmetrySpinOperation>& operations)
+    {
+        const auto ctx = on_site(operations);
+        try { (void)build_spinor_sector_stabilizers(ctx, gamma); }
+        catch (const std::exception&) { return true; }
+        return false;
+    };
+    assert(invalid({id, c2, tr}));  // Missing C2 T.
+    assert(invalid({id, id, c2}));  // Identity would be counted twice.
+    SymmetrySpinOperation wrong = c2;
+    wrong.spin_u_provided = true;
+    wrong.spin_u = {1., 0., 0., std::complex<double>(0.,1.)};
+    assert(invalid({id, wrong})); // Spatial order two, spin action order four.
+
+    // T C2z retains a transverse moment, unlike T by itself.
+    c2.antiunitary = true;
+    auto combined = on_site({id, c2});
+    auto mx = input;
+    for (int ab = 0; ab < 4; ++ab)
+        mx[ab].at(0).at(origin)(0,0) = (ab == 0 ? 2. : ab == 3 ? 0. : 1.);
+    project_spinor_sector_seeds(mx, combined,
+        build_spinor_sector_stabilizers(combined, gamma), layouts, sizes, true);
+    for (int ab = 0; ab < 4; ++ab)
+        assert(std::abs(entry(mx,ab)-1.) < 1.e-12);
+    // A global spinor phase does not change the action on bilinears.
+    auto phase = id;
+    phase.spin_u = {std::complex<double>(0.,1.), 0., 0., std::complex<double>(0.,1.)};
+    assert(!invalid({id, phase, c2, c2}));
+
+    // Noncommuting spin rotations distinguish the two composition orders.
+    const auto c4z = make_row_symmetry_operation({0,1,0, -1,0,0, 0,0,1});
+    const auto c2x = make_row_symmetry_operation({1,0,0, 0,-1,0, 0,0,-1});
+    std::vector<SymmetryOperation> dihedral;
+    std::vector<SymmetrySpinOperation> spin_group;
+    auto power = make_row_symmetry_operation({1,0,0, 0,1,0, 0,0,1});
+    for (int n = 0; n < 4; ++n)
+    {
+        dihedral.push_back(power);
+        dihedral.push_back(compose_space_group_symmetry_operations(power, c2x));
+        power = compose_space_group_symmetry_operations(power, c4z);
+    }
+    for (std::size_t n = 0; n < dihedral.size(); ++n)
+    {
+        SymmetrySpinOperation op;
+        op.spatial_id = n;
+        op.spin_source = SymmetrySpinActionSource::DerivedFromSpatialSOC;
+        spin_group.push_back(op);
+    }
+    SymmetryContext d4;
+    d4.set_crystal_structure(lattice, lattice, {{0,0}}, {{0,{0.0,0.0,0.0}}});
+    d4.set_rspace_operations(dihedral);
+    d4.set_symmetry_spin_operations(spin_group, true);
+    d4.irreducible_sector = build_symmetry_rspace_irreducible_sector(d4, gamma.Rlist);
+    d4.set_available();
+    assert(build_spinor_sector_stabilizers(d4, gamma).at({0,0}).at({0,0,0}).size() == 16);
 }
 
 /*!
@@ -3141,6 +3509,9 @@ void test_explicit_operation_table_builds_offdiagonal_qstar()
 
 int main()
 {
+    test_spinor_sector_stabilizers();
+    test_spinor_sector_periods();
+    test_spinor_adjoint_pairing();
     test_symmetry_context_saves_fractional_row_operations();
     test_kspace_shell_rotations_use_direct_rotation();
     test_kstar_member_return_lattice_preserves_input_fractional_representative();
@@ -3174,6 +3545,7 @@ int main()
     test_rspace_sector_star_member_isym_maps_full_to_ir_r();
     test_supercell_coset_symmetry_falls_back_from_rspace_reduction();
     test_rectangular_auxiliary_q_restore_with_reciprocal_gauge();
+    test_rectangular_auxiliary_q_restore_swaps_atoms_and_respects_shell_parity();
     test_kstar_inverse_route_prefers_affine_inverse();
     test_rspace_block_restore_distinguishes_operator_and_density_rotations();
     test_rspace_sector_star_records_antiunitary_operation();

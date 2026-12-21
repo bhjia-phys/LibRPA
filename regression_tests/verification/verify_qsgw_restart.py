@@ -108,8 +108,43 @@ def matrices(filename, minimum_iteration, maximum_iteration):
             iteration = int(fields[0])
             if minimum_iteration <= iteration <= maximum_iteration:
                 key = tuple(fields[i] for i in (0, 1, 2, 3, 4, 5, 7, 8))
+                assert key not in result, ("duplicate matrix element", key)
                 result[key] = np.array([float(fields[i]) for i in (6, 9, 10)])
+                assert np.isfinite(result[key]).all(), key
     return result
+
+
+def restored_reference(saved, restored):
+    """Match the final field of step n with the entering field at the same n."""
+    expected = {}
+    for key, value in saved.items():
+        label = key[2]
+        if label == "delta_vh_updated":
+            key = key[:2] + ("delta_vh_entering",) + key[3:]
+        elif label not in ("mixed_h", "occupation") and not label.startswith("wfc"):
+            continue
+        expected[key] = value
+    assert expected and expected.keys() == restored.keys(), (
+        "checkpoint boundary keys", len(expected), len(restored),
+        next(iter(expected.keys() ^ restored.keys()), None))
+    return expected
+
+
+def check_restored_matrices(saved, restored):
+    expected = restored_reference(saved, restored)
+    field_delta = 0.0
+    for key, actual in restored.items():
+        if key[2] == "delta_vh_entering":
+            # Unlike the checkpointed H, occupations and wavefunctions, this
+            # field is rebuilt from the loaded density. Packed contractions
+            # and fresh MPI sums need not round like the inner-loop kernel.
+            assert expected[key][0] == actual[0], key
+            field_delta = max(field_delta, float(np.max(abs(expected[key][1:] - actual[1:]))))
+        else:
+            np.testing.assert_array_equal(actual, expected[key], err_msg=str(key))
+    # Fixed absolute roundoff budget in Ha, independent of solver tolerances.
+    assert field_delta <= 32 * np.finfo(float).eps, field_delta
+    return expected, field_delta
 
 
 def compare(reference, restarted, first_iteration, last_iteration,
@@ -141,15 +176,26 @@ def compare(reference, restarted, first_iteration, last_iteration,
     # the previous Sigma, Vc or diagonalization rotation. Entering-eigenframe
     # velocities need a basis alignment, checked by the head/wing verifier.
     if exact_boundary:
+        a, field_delta = check_restored_matrices(a, b)
+        metrics["rebuilt_hartree_maximum_difference_au"] = field_delta
         keys = set(b)
-        assert keys <= set(a)
     else:
+        # The uninterrupted trajectory may already have entered the next
+        # solve. Verify its extra copy before comparing to a truncated run.
+        for key in a.keys() - b.keys():
+            if key[2] == "delta_vh_entering" and int(key[0]) == last_iteration:
+                outgoing = key[:2] + ("delta_vh_updated",) + key[3:]
+                assert outgoing in b
+                np.testing.assert_array_equal(a[key], a[outgoing], err_msg=str(key))
+                del a[key]
+
         def fixed_basis(key):
             return (key[2] != "rotation_u" and not key[2].startswith("wfc")
                     and not key[2].startswith("head_velocity_"))
         keys = {key for key in a if fixed_basis(key)}
         assert keys == {key for key in b if fixed_basis(key)}
-    delta = max(float(np.max(np.abs(a[key] - b[key]))) for key in keys)
+    delta = max(float(np.max(np.abs(a[key] - b[key]))) for key in keys
+                if not exact_boundary or key[2] != "delta_vh_entering")
     assert delta <= (0.0 if exact_boundary else 1e-8), delta
     metrics["maximum_matrix_difference_au"] = delta
     metrics["matrix_rows"] = len(keys)

@@ -151,6 +151,25 @@ void test_keep_covering_all_bands_is_uncut()
 
 int main()
 {
+    {
+        auto live = make_live_meanfield();
+        SpinKMatrixMap reference;
+        reference[0][0] = make_matrix(5, 0.0);
+        reference[0][0](3, 3) = reference[0][0](2, 2);
+        HamiltonianCutOptions options;
+        options.unoccupied_keep = 1;
+        bool rejected = false;
+        try { apply_hamiltonian_cut(reference, reference, live, options); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+        reference[0][0](3, 3) += 1e-9;
+        apply_hamiltonian_cut(reference, reference, live, options);
+        options.spinor_pt = true;
+        rejected = false;
+        try { apply_hamiltonian_cut(reference, reference, live, options); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
     test_mode_zero_is_an_exact_uncut_copy();
     test_default_cut_retains_ten_empty_states();
     test_mode_one_adds_hartree_shift_to_reference_diagonal();

@@ -1,4 +1,5 @@
 #include "hamiltonian_cut.h"
+#include "degeneracy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -66,6 +67,28 @@ HamiltonianCutMode hamiltonian_cut_mode_from_int(const int mode)
     }
 }
 
+int active_band_count(const MeanField& live, int spin, int kpoint,
+                      const HamiltonianCutOptions& options)
+{
+    validate_options(options);
+    const int dimension = live.get_n_bands();
+    if (options.mode == HamiltonianCutMode::Uncut) return dimension;
+    if (!std::isfinite(live.get_efermi()))
+        throw std::invalid_argument("QSGW Hamiltonian cut Fermi energy is non-finite");
+    int occupied = 0;
+    for (int band = 0; band < dimension; ++band)
+    {
+        const double energy = live.get_eigenvals()[spin](kpoint, band);
+        if (!std::isfinite(energy))
+            throw std::invalid_argument("QSGW Hamiltonian cut eigenvalue is non-finite");
+        if (energy < live.get_efermi()) ++occupied;
+    }
+    const int active = occupied + std::min(dimension - occupied, options.unoccupied_keep);
+    if (options.spinor_pt && active % 2)
+        throw std::invalid_argument("QSGW Hamiltonian cut would leave an unpaired PT state");
+    return active;
+}
+
 SpinKMatrixMap apply_hamiltonian_cut(
     const SpinKMatrixMap& hamiltonian,
     const SpinKMatrixMap& reference_hamiltonian,
@@ -113,18 +136,17 @@ SpinKMatrixMap apply_hamiltonian_cut(
             Matz cut = matrix.copy();
             if (options.mode != HamiltonianCutMode::Uncut)
             {
-                int occupied = 0;
-                for (int band = 0; band < dimension; ++band)
-                {
-                    const double energy =
-                        live_meanfield.get_eigenvals()[spin](kpoint, band);
-                    if (!std::isfinite(energy))
-                        throw std::invalid_argument(
-                            "QSGW Hamiltonian cut eigenvalue is non-finite");
-                    if (energy < live_meanfield.get_efermi()) ++occupied;
-                }
-                const int active_limit = std::min(
-                    dimension, occupied + options.unoccupied_keep);
+                const int active_limit = active_band_count(live_meanfield, spin, kpoint, options);
+                // The cut is a projector in the initial KS frame. Its rank is
+                // determined by live occupations, its multiplets by the reference.
+                const auto& h0 = reference_kpoint->second;
+                for (int i = 0; i < active_limit; ++i)
+                    for (int j = active_limit; j < dimension; ++j)
+                        if (same_level(h0(i, i).real(), h0(j, j).real()))
+                            throw std::invalid_argument(
+                                "QSGW Hamiltonian cut splits a degenerate reference level at spin " +
+                                std::to_string(spin) + ", k point " + std::to_string(kpoint) +
+                                ". Adjust qsgw_unoccupied_keep or disable the cut");
                 for (int row = 0; row < dimension; ++row)
                 {
                     for (int column = 0; column < dimension; ++column)

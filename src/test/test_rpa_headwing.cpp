@@ -154,6 +154,112 @@ void test_qsgw_reconstruction_with_finite_reference_metric()
     assert(target[0][0](1, 1) == h(1, 1));
 }
 
+void test_qsgw_pair_centered_images_preserve_soc_covariance()
+{
+    using librpa_int::cplxdb;
+    using namespace librpa_int::qsgw;
+    using namespace librpa_int::localized_operator;
+    const Matrix3 lattice = Matrix3::IDENTITY;
+    const Vector3_Order<int> origin(0, 0, 0), period(6, 1, 1);
+    // The second center is mapped to itself plus one cell under inversion.
+    const std::vector<Vector3_Order<double>> centers{
+        {0, 0, 0}, {0, 0, 0}, {-0.5, 0, 0}, {-0.5, 0, 0}};
+    std::vector<Vector3_Order<double>> kpoints;
+    MeanField reference(1, 6, 4, 2, 2);
+    HeadwingAoOperators operators;
+    operators.dimension = 4;
+    Matz overlap = zero_matrix(4), coefficients = zero_matrix(4), h0 = zero_matrix(4);
+    for (int a = 0; a < 4; ++a)
+    {
+        overlap(a, a) = a < 2 ? 1.2 : 0.8;
+        coefficients(a, a) = 1.0 / std::sqrt(overlap(a, a).real());
+        h0(a, a) = overlap(a, a) * (a < 2 ? -0.7 : 0.9);
+    }
+    operators.overlap.emplace(origin, overlap);
+    operators.native_dft_hamiltonian.resize(1);
+    operators.native_dft_hamiltonian[0].emplace(origin, h0);
+    Matz quaternion({{{0.3, 0}, {0.1, 0.2}}, {{-0.1, 0.2}, {0.3, 0}}}, MAJOR::ROW);
+    LocalizedMatrix exact = operators.native_dft_hamiltonian[0];
+    for (const int x : {3, -2})
+    {
+        Matz block = zero_matrix(4);
+        for (int s = 0; s < 2; ++s)
+            for (int t = 0; t < 2; ++t) block(s, t + 2) = quaternion(s, t);
+        exact.emplace(Vector3_Order<int>(x, 0, 0), block);
+        exact.emplace(Vector3_Order<int>(-x, 0, 0), transpose(block, true));
+    }
+    SpinKMatrixMap target;
+    for (int ik = 0; ik < 6; ++ik)
+    {
+        kpoints.emplace_back(ik / 6.0, 0, 0);
+        for (int component = 0; component < 2; ++component)
+        {
+            auto &wfc = reference.get_eigenvectors()[0][component][ik];
+            wfc.create(4, 2);
+            for (int band = 0; band < 4; ++band)
+                for (int ao = 0; ao < 2; ++ao)
+                    wfc(band, ao) = coefficients(2 * ao + component, band);
+        }
+        for (int band = 0; band < 4; ++band)
+            reference.get_eigenvals()[0](ik, band) = band < 2 ? -0.7 : 0.9;
+        target[0][ik] = transpose(coefficients, true) * fourier(exact, kpoints.back(), 4, lattice) *
+                        coefficients;
+    }
+    const auto rebuilt = reconstruct_qsgw_hamiltonian(reference, target, operators, kpoints, period,
+                                                      lattice, centers);
+    assert(rebuilt.fourier_roundtrip_residual_ha < 1e-12);
+    const auto box = reconstruct_qsgw_hamiltonian(reference, target, operators, kpoints, period,
+                                                  lattice);
+    assert(box.fourier_roundtrip_residual_ha < 1e-12);
+    const Vector3_Order<double> interior(0.1, 0., 0.);
+    assert(maximum_entry(fourier(box.hamiltonian[0], interior, 4, lattice) -
+                         fourier(exact, interior, 4, lattice)) > 0.1);
+    assert(maximum_entry(fourier(box.hamiltonian[0], kpoints[0], 4, lattice, 0) -
+                         fourier(exact, kpoints[0], 4, lattice, 0)) > 0.1);
+    Matz j = zero_matrix(4);
+    for (int a = 0; a < 4; a += 2)
+    {
+        j(a, a + 1) = 1.;
+        j(a + 1, a) = -1.;
+    }
+    for (const double x : {0.1, 0.137, 0.333})
+    {
+        const Vector3_Order<double> k(x, 0, 0), minus(-x, 0, 0);
+        const Matz h = fourier(rebuilt.hamiltonian[0], k, 4, lattice);
+        const Matz hm = fourier(rebuilt.hamiltonian[0], minus, 4, lattice);
+        Matz p = zero_matrix(4);
+        for (int a = 0; a < 4; ++a)
+            p(a, a) = a < 2 ? cplxdb(1, 0) : std::polar(1., librpa_int::TWO_PI * x);
+        assert(maximum_entry(h - fourier(exact, k, 4, lattice)) < 1e-12);
+        assert(maximum_entry(h - transpose(h, true)) < 1e-12);
+        assert(maximum_entry(h - transpose(p, true) * hm * p) < 1e-12);
+        Matz hm_conjugate = hm.copy();
+        for (std::size_t a = 0; a < hm_conjugate.size(); ++a)
+            hm_conjugate.ptr()[a] = std::conj(hm_conjugate.ptr()[a]);
+        assert(maximum_entry(h - j * hm_conjugate * transpose(j, true)) < 1e-12);
+        assert(maximum_entry(fourier(rebuilt.hamiltonian[0], k, 4, lattice, 0) -
+                             fourier(exact, k, 4, lattice, 0)) < 1e-11);
+        // Cell-aligned control. f=e^(3iq)+e^(-2iq) became cos(3q)+e^(-2iq).
+        const double q = librpa_int::TWO_PI * x;
+        const cplxdb old_f = std::cos(3 * q) + std::polar(1., -2 * q);
+        const cplxdb old_minus = std::cos(3 * q) + std::polar(1., 2 * q);
+        if (x == 0.1) assert(std::abs(old_f - std::polar(1., q) * old_minus) > 1.8);
+    }
+    // A magnetic onsite term must survive. The image rule is not a T projection.
+    for (int ik = 0; ik < 6; ++ik)
+    {
+        target[0][ik](0, 0) += 0.02 / overlap(0, 0).real();
+        target[0][ik](1, 1) -= 0.02 / overlap(1, 1).real();
+    }
+    const auto magnetic = reconstruct_qsgw_hamiltonian(reference, target, operators, kpoints,
+                                                       period, lattice, centers);
+    const auto change = fourier(magnetic.hamiltonian[0], {0.137, 0, 0}, 4, lattice) -
+                        fourier(rebuilt.hamiltonian[0], {0.137, 0, 0}, 4, lattice);
+    assert(std::abs(change(0, 0) - 0.02) < 1e-12);
+    assert(std::abs(change(1, 1) + 0.02) < 1e-12);
+
+}
+
 void test_qsgw_native_baseline_preserves_aliased_tail()
 {
     using namespace librpa_int::qsgw;
@@ -5553,6 +5659,7 @@ int main(int argc, char *argv[])
         test_gamma_head_rank_one_handles_empty_local_blocks(blacs_h);
         test_rspace_symmetry_requires_complete_band_space();
         test_qsgw_reconstruction_with_finite_reference_metric();
+        test_qsgw_pair_centered_images_preserve_soc_covariance();
         test_qsgw_native_baseline_preserves_aliased_tail();
         test_kpoint_coordinate_mapping_selects_active_klist_from_full_source();
         test_kstar_velocity_mapping_preserves_member_order_and_periodic_gauge();

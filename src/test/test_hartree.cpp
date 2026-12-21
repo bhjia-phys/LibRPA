@@ -7,6 +7,8 @@
 
 #include "../api/hartree_input.h"
 #include "../core/hartree.h"
+#include "../core/qsgw/fixed_basis.h"
+#include "../core/qsgw/hartree_scf.h"
 #include "../io/global_io.h"
 #include "../mpi/global_mpi.h"
 
@@ -313,6 +315,144 @@ void check_density(int nspin, int nspinor, bool replicated, bool kblacs)
 }
 // An even-mesh boundary needs opposite BvK images. The closed-form Hartree
 // values are H(0)=1.026, H(1/2)=0.2052 and H(1/4)=their mean.
+void check_owner_trials(int ns, int nc)
+{
+    // Three k points leave an idle owner on four ranks. Degenerate spin
+    // frames, fractional occupations, a zero-weight k, and two different
+    // Hamiltonians exercise reuse of rejected-trial storage.
+    const auto& comm = global::mpi_comm_global_h;
+    const std::vector<double> weights{0.0, 0.25, 0.75};
+    const int nb = 2;
+    Dataset control(comm.comm);
+    control.basis_wfc.set(std::vector<std::size_t>{nao});
+    MeanField ref(ns, nk, nb, nao, nc);
+    for (int s = 0; s < ns; ++s)
+        for (int k = 0; k < nk; ++k)
+        {
+            ref.get_eigenvals()[s](k, 0) = -2.0;
+            ref.get_eigenvals()[s](k, 1) = 2.0;
+            ref.get_weight()[s](k, 0) = 1.5 * weights[k] / (ns * nc);
+            ref.get_weight()[s](k, 1) = 0;
+            for (int c = 0; c < nc; ++c)
+            {
+                auto& w = ref.get_eigenvectors()[s][c][k];
+                w.create(nb, nao);
+                for (int b = 0; b < nb; ++b)
+                    w(b, b) = std::polar(1.0 / std::sqrt(double(nc)), 0.3 * (c + k + s + b));
+            }
+        }
+    qsgw::HartreeGrid fields;
+    if (comm.is_root())
+        for (int k = 0; k < nk; ++k)
+        {
+            Matz v(nao, nao, k % 2 ? MAJOR::ROW : MAJOR::COL);
+            v(0, 0) = k + 1;
+            v(0, 1) = {0.03 * k, 0.08};
+            v(1, 0) = std::conj(v(0, 1));
+            fields.emplace(k, std::move(v));
+        }
+    const auto projected = qsgw::project_hartree_root(fields, ref, comm);
+    if (comm.is_root())
+    {
+        const auto expected = qsgw::project_hartree(fields, ref);
+        for (int s = 0; s < ns; ++s)
+            for (int k = 0; k < nk; ++k)
+                require(matrix_error(projected.at(s).at(k), expected.at(s).at(k)) < 2e-14,
+                        "Hartree projection changed with k distribution");
+        fields.at(1)(0, 0) += cplxdb(0, 0.01);
+    }
+    else
+        require(projected.empty(), "Hartree trial matrices escaped root");
+    bool invalid = false;
+    try
+    {
+        qsgw::project_hartree_root(fields, ref, comm);
+    }
+    catch (const std::exception&)
+    {
+        invalid = true;
+    }
+    require(invalid, "Owner accepted a non-Hermitian Hartree potential");
+    const auto nel = qsgw::physical_electron_count(ref, weights);
+    MeanField live = ref;
+    control.mf = ref;
+    qsgw::HartreeTrial trial(ref, comm);
+    qsgw::OccupationResult occ;
+    qsgw::FixedBasisDiagonalizationResult expected;
+    qsgw::SpinKMatrixMap h;
+    for (int step = 0; step < 2; ++step)
+    {
+        for (int s = 0; s < ns; ++s)
+            for (int k = 0; k < nk; ++k)
+            {
+                Matz block(nb, nb, (k + step) % 2 ? MAJOR::ROW : MAJOR::COL);
+                block(0, 0) = -1.0 + 0.1 * k;
+                block(1, 1) = 1.0 - 0.1 * k;
+                block(0, 1) = {0.07 * (k + 1), 0.2 * step - 0.08 * s};
+                block(1, 0) = std::conj(block(0, 1));
+                if (step == 0 && k == 1)
+                {
+                    block(1, 1) = block(0, 0);
+                    block(0, 1) = block(1, 0) = 0;
+                }
+                h[s][k] = std::move(block);
+            }
+        expected = qsgw::diagonalize_in_reference_basis(control.mf, ref, h, &comm);
+        const auto truth = qsgw::update_qsgw_occupations(control.mf, ref, weights, nel);
+        const auto dense = build_hartree_density_k(control);
+        const auto distributed = trial.evaluate(live, h, weights, nel, occ);
+        require(std::abs(occ.gap - truth.gap) < 1e-13 &&
+                    std::abs(occ.chemical_potential - truth.chemical_potential) < 1e-13 &&
+                    occ.metallic == truth.metallic, "Hartree trial occupations changed");
+        for (int k = 0; k < nk; ++k)
+            require(matrix_error(dense[k], distributed[k]) < 2e-14, "Hartree trial density changed");
+        require(live.get_eigenvals()[0](0, 0) == ref.get_eigenvals()[0](0, 0),
+                "Unaccepted Hartree trial changed the live field");
+    }
+    const auto got = trial.publish(live);
+    for (int s = 0; s < ns; ++s)
+        for (int k = 0; k < nk; ++k)
+        {
+            const auto& u = got.unitary.at(s).at(k);
+            require(u.major() == h.at(s).at(k).major() &&
+                        matrix_error(expected.unitary.at(s).at(k), u) < 2e-14,
+                    "Accepted Hartree trial rotation changed");
+            for (int b = 0; b < nb; ++b)
+                require(live.get_weight()[s](k, b) == control.mf.get_weight()[s](k, b) &&
+                            live.get_eigenvals()[s](k, b) == control.mf.get_eigenvals()[s](k, b),
+                        "Accepted Hartree trial spectrum changed");
+            for (int c = 0; c < nc; ++c)
+            {
+                const auto& w = live.get_eigenvectors().at(s).at(c).at(k);
+                const auto& target = control.mf.get_eigenvectors().at(s).at(c).at(k);
+                for (int i = 0; i < w.size; ++i)
+                    require(std::abs(w.c[i] - target.c[i]) < 2e-14,
+                            "Accepted Hartree trial spinor changed");
+            }
+        }
+    if (comm.myid == comm.nprocs - 1) h.at(0).at(0)(0, 1) += 0.5;
+    bool rejected = false;
+    try
+    {
+        trial.evaluate(live, h, weights, nel, occ);
+    }
+    catch (const std::exception&)
+    {
+        rejected = true;
+    }
+    require(rejected, "Rank-local invalid trial was not rejected collectively");
+    rejected = false;
+    try
+    {
+        trial.publish(live);
+    }
+    catch (const std::exception&)
+    {
+        rejected = true;
+    }
+    require(rejected, "Rejected Hartree trial could be published");
+}
+
 void check_even_mesh(const MpiCommHandler& comm, LibrpaParallelRouting route, bool gpu)
 {
     AtomicBasis basis{std::vector<std::size_t>{1}};
@@ -441,6 +581,7 @@ int main(int argc, char** argv)
             check_density(spins.first, spins.second, true, false);
             check_density(spins.first, spins.second, false, false);
             check_density(spins.first, spins.second, false, true);
+            check_owner_trials(spins.first, spins.second);
         }
         if (comm.is_root())
             std::cout << "HARTREE_RESULT ranks=" << comm.nprocs << " max_ao_eri_error=" << error

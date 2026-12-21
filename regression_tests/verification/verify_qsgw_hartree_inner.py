@@ -10,6 +10,7 @@ import numpy as np
 
 from verify_hartree_band import (check_projection, matrix_trace, numerical_rows,
                                  prepare, run)
+from verify_qsgw_restart import check_restored_matrices, matrices
 
 
 EV = 27.211386245988
@@ -98,6 +99,11 @@ def main():
     parallel = run(exe, work, gdla, "libgdla", args.ranks, 2)
     first = run(exe, work, gdla, "first", args.ranks, 1)
     resumed = run(exe, work, gdla, "resume", args.ranks, 2, str(first / "qsgw_checkpoint.bin"))
+    boundary = matrices(resumed / "qsgw_matrices.dat", 1, 1)
+    saved = matrices(first / "qsgw_matrices.dat", 1, 1)
+    assert {key[1] for key in boundary if key[2] == "delta_vh_entering"} == {"0", "1"}
+    _, delta = check_restored_matrices(saved, boundary)
+    print("Exact checkpoint, rebuilt grid/path Hartree maximum difference in Ha:", delta)
     for directory in (serial, parallel):
         verify_solution(directory, coefficients)
     cut = gdla.replace("qsgw_cut_mode = 0", "qsgw_cut_mode = 1\nqsgw_unoccupied_keep = 3")
