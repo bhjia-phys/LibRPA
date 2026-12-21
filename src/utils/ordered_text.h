@@ -9,7 +9,7 @@
 namespace librpa_int::utils
 {
 // Only the calling thread touches the destination stream or driver callback.
-// Bound extra memory by one matrix, regardless of the number of k or R points.
+// Buffer at most 256 formatted rows, regardless of the number of k or R points.
 // Preserve row order and rethrow formatting errors outside the OpenMP region.
 template <class Format, class Write>
 void ordered_text_rows(int rows, int columns, const Format &format, const Write &write)

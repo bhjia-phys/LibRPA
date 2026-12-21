@@ -199,18 +199,18 @@ void write_full_hamiltonian_csr(std::ostream& output, const librpa_int::Localize
     }
     output << std::setprecision(precision) << std::scientific;
     const auto locale = output.getloc();
-    // The explicit full CSR indices and row pointers are identical for every cell.
+    // Every row in every cell has the same column indices. Cache one row.
     std::ostringstream index;
     index.imbue(locale);
     index.exceptions(std::ios::failbit | std::ios::badbit);
-    if (modern) index << " # CSR column indices\n";
-    for (int i = 0; i < n; ++i)
-        for (int j = 0; j < n; ++j) index << j << ' ';
+    for (int j = 0; j < n; ++j) index << j << ' ';
+    const auto columns = index.str();
+    index.str("");
     index << '\n';
     if (modern) index << " # CSR row pointers\n";
     for (int i = 0; i <= n; ++i) index << i * n << ' ';
     index << '\n';
-    const auto indices = index.str();
+    const auto pointers = index.str();
     for (const auto& r : support)
     {
         const auto found = blocks.find(r);
@@ -230,7 +230,10 @@ void write_full_hamiltonian_csr(std::ostream& output, const librpa_int::Localize
                 }
             },
             [&](const std::string& row) { output << row; });
-        output << '\n' << indices;
+        output << '\n';
+        if (modern) output << " # CSR column indices\n";
+        for (int i = 0; i < n; ++i) output << columns;
+        output << pointers;
     }
 }
 }  // namespace

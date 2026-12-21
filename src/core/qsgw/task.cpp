@@ -1035,6 +1035,7 @@ void Task::run()
             [&]
             {
                 std::ostringstream out;
+                out.exceptions(std::ios::failbit | std::ios::badbit);
                 out << std::scientific << std::setprecision(17);
                 const double electrons =
                     physical_electron_count(dataset->mf, dataset->pbc.weight_k);
@@ -1062,6 +1063,7 @@ void Task::run()
                             kf = std::sqrt(kf);
                             // The last twelve fields are invariant over this entire k block.
                             std::ostringstream stats;
+                            stats.exceptions(std::ios::failbit | std::ios::badbit);
                             stats << std::scientific << std::setprecision(17)
                                   << ',' << am << ',' << af << ',' << km << ',' << kf << ',' << kd
                                   << ',' << am * HA2EV << ',' << af * HA2EV << ',' << km * HA2EV
@@ -1069,6 +1071,7 @@ void Task::run()
                                   << ',' << density_delta_frobenius << '\n';
                             const auto suffix = stats.str();
                             std::ostringstream key;
+                            key.exceptions(std::ios::failbit | std::ios::badbit);
                             key << state << ',' << phase << ',' << channel << ',' << spin + 1
                                 << ',' << k + 1 << ',';
                             const auto prefix = key.str();

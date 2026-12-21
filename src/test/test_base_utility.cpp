@@ -38,5 +38,22 @@ int main (int argc, char *argv[])
     catch (const std::runtime_error &e) { failed = std::string(e.what()) == "bad row"; }
     if (!failed) return 1;
 
+    // Empty matrices do not emit any data. A failing sink stops at that row.
+    int writes = 0;
+    const auto write = [&](const std::string&) {
+        if (++writes == 3) throw std::runtime_error("bad sink");
+    };
+    utils::ordered_text_rows(0, 1, [](auto&, int) {}, write);
+    if (writes != 0) return 1;
+    try
+    {
+        utils::ordered_text_rows(8, 512, [](auto& line, int i) { line << i; }, write);
+        return 1;
+    }
+    catch (const std::runtime_error& e)
+    {
+        if (std::string(e.what()) != "bad sink" || writes != 3) return 1;
+    }
+
     return 0;
 }
