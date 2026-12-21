@@ -467,10 +467,16 @@ void test_cut_avoids_unused_continuations()
             for (int j = 0; j < 2; ++j)
                 assert(cut(i, j) == (i < n && j < n ? full(i, j) : cplxdb{}));
     }
+    const auto expect_invalid = [&](int n)
+    {
+        try { build_active_correlation_potential(mf, w, sigma, 0, 0, {}, n); }
+        catch (const std::invalid_argument&) { return; }
+        assert(false);
+    };
+    expect_invalid(-1);
+    expect_invalid(3);
     sigma.begin()->second(1, 1) = std::numeric_limits<double>::quiet_NaN();
-    try { build_active_correlation_potential(mf, w, sigma, 0, 0, {}, 1); }
-    catch (const std::invalid_argument&) { return; }
-    assert(false);
+    expect_invalid(1);
 }
 
 // Two independent spinor gauges, including a rectangular coupling to a

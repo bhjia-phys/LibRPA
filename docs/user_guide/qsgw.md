@@ -291,9 +291,11 @@ reference basis remain complete.
 
 Splitting a degenerate reference level or leaving an odd active rank under
 spinor PT is an error. Choose a window that retains complete multiplets.
-Without a full matrix trace the code validates every self-energy element
-but skips the continuation outside this window. A requested full trace
-still includes the complete correlation potential.
+With mode 1, the static correlation update can skip continuation fits for
+entries that the cut overwrites. The input self-energy is still checked in
+full. Set `qsgw_write_iteration_matrices = true` to evaluate and record the
+complete pre-cut potential. The diagonal QP solve uses the full input in
+either case.
 
 The selected cut applies when assembling the SCF-grid update and again after
 mixing; an optional band-path update uses the same rule. The HR exporter

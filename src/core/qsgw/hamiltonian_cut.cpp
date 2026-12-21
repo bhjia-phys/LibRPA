@@ -72,6 +72,8 @@ int active_band_count(const MeanField& live, int spin, int kpoint,
 {
     validate_options(options);
     const int dimension = live.get_n_bands();
+    if (spin < 0 || spin >= live.get_n_spins() || kpoint < 0 || kpoint >= live.get_n_kpoints())
+        throw std::invalid_argument("QSGW cut spin or k point out of range");
     if (options.mode == HamiltonianCutMode::Uncut) return dimension;
     if (!std::isfinite(live.get_efermi()))
         throw std::invalid_argument("QSGW Hamiltonian cut Fermi energy is non-finite");
