@@ -44,7 +44,6 @@ event triggers.
 | `checks.yml` | Checks the runtime option definitions, the Fortran stub module, and the Python scripts |
 | `risk-tier.yml` | Gives the minimum risk tier and checks the PR description. See "Risk tiers" |
 | `ci-oneapi.yml` | Builds LibRPA with oneAPI and runs the unit tests and the regression tests |
-| `ci-fftw.yml` | Builds the Linux CPU driver with FFTW and LibRI and checks spatial transforms against direct sums and AlAs and BN regression data |
 | `ci-gpu.yml` | Builds and installs CPU+CUDA and CPU+HIP in toolkit containers; compiles tests and links an installed consumer without GPU execution |
 | `deploy-ghpages-doc.yml` | Builds the documentation independently |
 
@@ -53,7 +52,7 @@ CI build jobs are skipped. A push to `master` skips Risk tier because it has no
 PR description. Editing a PR description
 runs the checks again and can start the build after the tier is corrected.
 For a description edit, Build selection reuses a successful run only when
-oneAPI, FFTW, both macOS builds and both GPU build/install jobs passed for
+oneAPI, both macOS builds and both GPU build/install jobs passed for
 the same PR head and merge commit. A changed base therefore needs a new build.
 Skipped, failed, and cancelled jobs do not count as successful builds. If the
 Actions API cannot verify an earlier success, the build runs again.
@@ -333,9 +332,11 @@ Below are a few specific guidelines for LibRPA:
   utility components such as `src/math`, `src/mpi`, `src/io`, or `src/utils`;
   implement those pieces in the appropriate place and assemble the core
   algorithm under `src/core`.
-- Source files outside `src/core` should not include headers from `src/core`;
-  C APIs and dataset instances in `src/api` are the exceptions.
-- Implement public behavior in the C API first; the C++ API
+- Source files outside `src/core` should not include headers from `src/core`.
+  - Unit tests in `src/test` may include these headers.
+  - In `src/api`, only the C API implementation, the code that manages
+    `Dataset` instances, and their internal helpers may include these headers.
+- Implement public behavior in the C API first. The C++ API
   (`src/api/librpa.cpp`) and Fortran bindings (`binding/fortran`) should wrap
   that C layer.
 - Keep the C++ linear-algebra wrappers `la_connector.h/.cpp`,

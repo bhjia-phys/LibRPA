@@ -45,7 +45,7 @@ endif()
 if(LIBRPA_USE_FFTW)
   find_path(FFTW3_INCLUDE_DIR fftw3.h HINTS ${FFTW3_ROOT} PATH_SUFFIXES include REQUIRED)
   find_library(FFTW3_LIBRARY NAMES fftw3 HINTS ${FFTW3_ROOT} PATH_SUFFIXES lib lib64 REQUIRED)
-  target_sources(rpa_lib PRIVATE math/spatial_fft.cpp)
+  target_sources(rpa_lib PRIVATE math/real_fft_grid.cpp)
   target_compile_definitions(rpa_lib PRIVATE LIBRPA_USE_FFTW)
   target_include_directories(rpa_lib PRIVATE "${FFTW3_INCLUDE_DIR}")
   target_link_libraries(rpa_lib PRIVATE "${FFTW3_LIBRARY}")
@@ -201,6 +201,7 @@ list(APPEND lib_sources
         math/matrix.cpp
         math/matrix3.cpp
         math/rsh.cpp
+        math/spatial_fft.cpp
         math/symmetry.cpp
         math/utils_matrix_mpi.cpp
         math/vector3_order.cpp

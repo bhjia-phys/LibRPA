@@ -9,9 +9,7 @@
 #include <vector>
 
 #include "../utils/constants.h"
-#ifdef LIBRPA_USE_FFTW
-#include "spatial_fft.h"
-#endif
+#include <memory>
 #include "matrix3.h"
 #include "vector3_order.h"
 
@@ -32,7 +30,12 @@ class RealFFTGrid
         int q, minus_q;
     };
 #ifdef LIBRPA_USE_FFTW
-    std::unique_ptr<SpatialFFT> plan;
+    struct PackedPlan;
+    std::shared_ptr<PackedPlan> plan;
+    bool prepare_plan(int size);
+    std::size_t plan_bytes() const;
+    void execute_packed(const std::vector<double *> &planes, int elements, int threads,
+                        double spin) const;
 #endif
     Cell dims;
     std::vector<Butterfly> steps;
@@ -48,6 +51,8 @@ class RealFFTGrid
     }
 
 public:
+    RealFFTGrid(const RealFFTGrid &) = delete;
+    RealFFTGrid &operator=(const RealFFTGrid &) = delete;
     RealFFTGrid(Cell shape, const Matrix3 &lat, const std::vector<Vector3_Order<double>> &qs)
         : dims(shape)
     {
@@ -77,8 +82,7 @@ public:
         }
 
 #ifdef LIBRPA_USE_FFTW
-        plan = std::make_unique<SpatialFFT>(SpatialFFT::Kind::real_r_to_q, dims, lat, qs);
-        if (plan->available()) return;
+        if (prepare_plan(size)) return;
 #endif
         for (int n : dims) if (n & (n - 1)) return;
         reverse.resize(size);
@@ -107,7 +111,7 @@ public:
     bool uses_fftw() const
     {
 #ifdef LIBRPA_USE_FFTW
-        return plan && plan->available();
+        return bool(plan);
 #else
         return false;
 #endif
@@ -115,7 +119,7 @@ public:
     std::size_t scratch_bytes() const
     {
 #ifdef LIBRPA_USE_FFTW
-        return plan ? plan->scratch_bytes() : 0;
+        return plan ? plan_bytes() : 0;
 #else
         return 0;
 #endif
@@ -129,7 +133,8 @@ public:
                  int elements, int threads, double spin, double *scratch) const
     {
         const int n = available() ? modes.size() : 0;
-        if (!n || int(cells.size()) != n) return false;
+        if (!n || int(cells.size()) != n || int(data.size()) != n || elements < 0 || threads < 1)
+            return false;
         std::vector<double *> planes(n, nullptr);
         for (int i = 0; i < n; ++i)
         {
@@ -137,17 +142,13 @@ public:
             for (int d = 0; d < 3; ++d)
                 if (v[d] < -dims[d] || v[d] > dims[d]) return false;
             const int r = index(v);
-            if (planes[r]) return false;
+            if (planes[r] || !data[i]) return false;
             planes[r] = data[i];
         }
 #ifdef LIBRPA_USE_FFTW
         if (uses_fftw())
         {
-            std::vector<SpatialFFT::RealPlanes> dst;
-            dst.reserve(n);
-            for (auto [i, j] : modes)
-                dst.push_back({i <= j ? planes[i] : nullptr, i < j ? planes[j] : nullptr});
-            if (!plan->r_to_q_packed(cells, data, dst, elements, spin)) return false;
+            execute_packed(planes, elements, threads, spin);
             data.swap(planes);
             return true;
         }
