@@ -19,6 +19,7 @@ namespace librpa_int::qsgw
 using localized_operator::complete_hermitian_upper;
 using localized_operator::fourier;
 using localized_operator::maximum_entry;
+using localized_operator::phase;
 using localized_operator::zero_matrix;
 
 namespace
