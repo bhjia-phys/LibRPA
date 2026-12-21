@@ -11,12 +11,15 @@
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <utility>
+#include <valarray>
 #include <vector>
 
 #include "../io/fs.h"
@@ -1651,16 +1654,17 @@ void G0W0::build_spacetime(
 #else
     const bool use_atom_pair_Wc = Wc_freq_q_atom_pair != nullptr;
 
-    typedef std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>> dtensor_map;
-    typedef std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>> ztensor_map;
+    using dtensor_map = std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<double>>>;
+    using ztensor_map = std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>;
     std::map<double, dtensor_map> tau_Wc_libri;
     std::map<double, ztensor_map> tau_Wc_libri_cplx;
 
-    // Keep future time points compressed. Only the current W(R,tau) needs
-    // the full auxiliary basis and both atom-pair orientations.
-    std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old> Wc_tau_q;
+    // Keep the time grid compressed until each tau is needed by Sigma_c.
+    std::map<double, ap_n_map<std::map<Vector3_Order<double>, Matz>>> Wc_tau_q;
     std::optional<Chi0> unfold_helper;
     int full_q = 0;
+    bool restore_wc_symmetry = false;
+
     if (use_atom_pair_Wc)
     {
         if (sinvS == nullptr || basis_aux_compressed == nullptr || basis_aux_unfold == nullptr ||
@@ -1687,7 +1691,7 @@ void G0W0::build_spacetime(
         if (full_q && partial_q)
             throw LIBRPA_RUNTIME_ERROR("compressed W has inconsistent q-grid coverage");
         const auto &wc_qlist = full_q ? pbc.klist_full : pbc.klist_coul;
-        const bool restore_wc_symmetry = this->use_symmetry_context && !full_q;
+        restore_wc_symmetry = this->use_symmetry_context && !full_q;
 
         unfold_helper.emplace(mf, atbasis_wfc, *basis_aux_compressed, pbc, symmetry_context, tfg,
                               kblacs_ctxt, *desc_wfc_in, is_eigvec_k_distributed_, this->use_symmetry_context);
@@ -1709,7 +1713,7 @@ void G0W0::build_spacetime(
 
                 profiler.start("unfold_Wc_abfs", "Do shrink transformation");
                 unfold_helper->unfold_abfs_Wc_q(*sinvS, Wc_q, wc_qlist, *basis_aux_unfold,
-                                               *blacs_ctxt_h);
+                                                *blacs_ctxt_h);
                 profiler.stop("unfold_Wc_abfs");
 
                 profiler.start("construct_Wc_freq_lower_half", "Construct Lower Half of Wc(q,w)");
@@ -1999,87 +2003,79 @@ void G0W0::build_spacetime(
         profiler.stop("g0w0_build_spacetime_prepare_gf_index");
     }
 
-    double wc_wall = 0, wc_cpu = 0;
+    ap_n_map<std::map<Vector3_Order<int>, Matz>> Wc_R;
+    // Sample one packed block in debug logs without extending its lifetime.
+    const bool trace_wc = global::should_output(LIBRPA_VERBOSE_DEBUG);
+    std::optional<std::tuple<atom_t, atom_t, Vector3_Order<int>>> tracked_key;
+    std::weak_ptr<std::valarray<cplxdb>> tracked_block;
+    // Check the actual LibRI state: a timer alone cannot identify the owner.
+    const auto log_wc_state = [&]() {
+        if (trace_wc)
+            ofs_myid << "LibRI Wc active (real, complex): " << int(gw_libri.flag_finish.Ws)
+                     << ' ' << int(gw_libri_cplx.flag_finish.Ws) << '\n';
+    };
+    double wc_wall = 0.0, wc_cpu = 0.0;
+    const auto time_nodes = tfg.get_time_nodes();
     const int nfreq = tfg.get_n_grids();
-
-    for (auto itau = 0; itau != nfreq; itau++)
+    for (int itau = 0; itau < nfreq; ++itau)
     {
-        const auto tau = tfg.get_time_nodes()[itau];
+        const double tau = time_nodes[itau];
         if (use_atom_pair_Wc)
         {
-            profiler.start("g0w0_build_spacetime_ct_ft_wc", "Tranform Wc (q,t) -> (R,t)");
+            profiler.start("g0w0_build_spacetime_ct_ft_wc", "Transform Wc (q,t) -> (R,t)");
+            if (tracked_key)
+                ofs_myid << "Wc R block alive before unfold: " << int(!tracked_block.expired()) << '\n';
+            // Ranks without local pairs still participate in unfold and Fourier collectives.
+            auto Wc_q = std::move(Wc_tau_q[tau]);
+            Wc_tau_q.erase(tau);
             const auto &wc_qlist = full_q ? pbc.klist_full : pbc.klist_coul;
-            const bool restore_wc_symmetry = this->use_symmetry_context && !full_q;
-            // Even ranks without local pairs must enter the unfold and FFT collectives.
-            auto &Wc_q = Wc_tau_q[tau];
-
             profiler.start("unfold_Wc_abfs", "Do shrink transformation");
             unfold_helper->unfold_abfs_Wc_q(*sinvS, Wc_q, wc_qlist, *basis_aux_unfold,
-                                           *blacs_ctxt_h);
+                                            *blacs_ctxt_h);
             profiler.stop("unfold_Wc_abfs");
-
             profiler.start("construct_Wc_tau_lower_half", "Construct Lower Half of Wc(q,t)");
             complete_hermitian_Wc_q_blocks(Wc_q);
             profiler.stop("construct_Wc_tau_lower_half");
 
-            profiler.start("g0w0_build_spacetime_Rq_ft_wc", "Tranform Wc (q,t) -> (R,t)");
-            atom_mapping<std::map<Vector3_Order<int>, Matz>>::pair_t_old Wc_R =
-                FT_Wc_q2R(comm_h, *basis_aux_unfold, symmetry_context, std::move(Wc_q), tfg, pbc,
-                                  pbc.Rlist, false, output_dir, restore_wc_symmetry);
+            profiler.start("g0w0_build_spacetime_Rq_ft_wc", "Transform Wc (q,t) -> (R,t)");
+            Wc_R = FT_Wc_q2R(comm_h, *basis_aux_unfold, symmetry_context, std::move(Wc_q), tfg, pbc,
+                             pbc.Rlist, false, output_dir, restore_wc_symmetry, std::move(Wc_R));
             profiler.stop("g0w0_build_spacetime_Rq_ft_wc");
-            Wc_tau_q.erase(tau);
 
             profiler.start("g0w0_build_spacetime_prep_Wc_all", "Prepare LibRI Wc object");
-            for (auto &[I, J_RWc] : Wc_R)
-            {
-                const auto n_I = atbasis_abf.get_atom_nb(I);
-                for (auto &[J, R_Wc] : J_RWc)
-                {
-                    const auto n_J = atbasis_abf.get_atom_nb(J);
-                    for (auto &[R, Wc_block] : R_Wc)
+            // Both ordered pairs were completed in q space. Share each row-major
+            // output directly with LibRI for spinors, or extract its real part.
+            for (auto &[I, rights] : Wc_R)
+                for (auto &[J, cells] : rights)
+                    for (auto &[R, block] : cells)
                     {
-                        if (is_effectively_zero_matrix(Wc_block)) continue;
-                        if (Wc_block.is_col_major()) Wc_block.swap_to_row_major();
+                        if (is_effectively_zero_matrix(block)) continue;
+                        if (trace_wc && (!tracked_key || *tracked_key == std::tie(I, J, R)))
+                        {
+                            if (tracked_key)
+                                ofs_myid << "Wc R block reused: "
+                                         << int(tracked_block.lock() == block.sptr()) << '\n';
+                            else
+                                tracked_key.emplace(I, J, R);
+                            tracked_block = block.sptr();
+                        }
+                        const auto key = std::make_pair(as_int(J), std::array<int, 3>{R.x, R.y, R.z});
                         if (use_complex_tensor)
-                        {
-                            tau_Wc_libri_cplx[tau][as_int(I)][{as_int(J), {R.x, R.y, R.z}}] =
-                                RI::Tensor<cplxdb>({n_I, n_J}, Wc_block.sptr());
-                        }
+                            tau_Wc_libri_cplx[tau][as_int(I)][key] =
+                                make_dense_wc_libri_tensor<cplxdb>(block, block.nr(), block.nc());
                         else
-                        {
-                            tau_Wc_libri[tau][as_int(I)][{as_int(J), {R.x, R.y, R.z}}] =
-                                RI::Tensor<double>({n_I, n_J}, Wc_block.get_real().sptr());
-                        }
-
-                        if (I == J) continue;
-
-                        const auto minus_R = (-R) % pbc.period;
-                        const auto minus_R_iter = R_Wc.find(minus_R);
-                        if (minus_R_iter == R_Wc.end()) continue;
-                        if (is_effectively_zero_matrix(minus_R_iter->second)) continue;
-
-                        if (use_complex_tensor)
-                        {
-                            const auto Wc_IJ_minus_R =
-                                minus_R_iter->second.get_transpose(true);
-                            tau_Wc_libri_cplx[tau][as_int(J)][{as_int(I), {R.x, R.y, R.z}}] =
-                                RI::Tensor<cplxdb>({n_J, n_I}, Wc_IJ_minus_R.sptr());
-                        }
-                        else
-                        {
-                            const auto Wc_IJ_minus_R =
-                                minus_R_iter->second.get_real().get_transpose();
-                            tau_Wc_libri[tau][as_int(J)][{as_int(I), {R.x, R.y, R.z}}] =
-                                RI::Tensor<double>({n_J, n_I}, Wc_IJ_minus_R.sptr());
-                        }
+                            tau_Wc_libri[tau][as_int(I)][key] =
+                                make_dense_wc_libri_tensor<double>(block, block.nr(), block.nc());
                     }
-                }
-            }
+            // A full mesh already provides private q tiles for the next in-place FFT.
+            // Keep reusable R storage only when the reduced q grid needs separate output.
+            if (full_q) Wc_R.clear();
             profiler.stop("g0w0_build_spacetime_prep_Wc_all");
             profiler.stop("g0w0_build_spacetime_ct_ft_wc");
             wc_wall += profiler.get_wall_time_last("g0w0_build_spacetime_ct_ft_wc");
             wc_cpu += profiler.get_cpu_time_last("g0w0_build_spacetime_ct_ft_wc");
         }
+
         profiler.start("g0w0_setup_wc_entry_wait", LIBRPA_VERBOSE_DEBUG);
         comm_h.barrier();
         profiler.stop("g0w0_setup_wc_entry_wait");
@@ -2126,6 +2122,7 @@ void G0W0::build_spacetime(
                 gw_libri.set_Ws(Wc_libri, this->libri_threshold_Wc);
             if (it != tau_Wc_libri.end()) tau_Wc_libri.erase(it);
         }
+        log_wc_state();
         profiler.stop("g0w0_setup_wc_set_Ws");
         profiler.start("g0w0_setup_wc_malloc_trim", LIBRPA_VERBOSE_DEBUG);
         release_free_mem();
@@ -2693,6 +2690,8 @@ void G0W0::build_spacetime(
             }
         }
         global::profiler.start("g0w0_build_spacetime_free_Ws");
+        // Drop LibRI's references only after both time signs and all spin
+        // channels have finished, before the next transform overwrites Wc_R.
 #ifdef LIBRPA_USE_LIBGDLA
         if (gw_gdla_cplx)
             gw_gdla_cplx->free_Ws();
@@ -2704,12 +2703,15 @@ void G0W0::build_spacetime(
             gw_libri_cplx.free_Ws();
         else
             gw_libri.free_Ws();
+        log_wc_state();
         global::profiler.stop("g0w0_build_spacetime_free_Ws");
         // Release freed memory to OS, to resolve memory fragments in LibRI
         release_free_mem();
     }
+    Wc_R.clear();
     if (use_atom_pair_Wc)
-        lib_printf_root("Time for Fourier transform of Wc in GW (seconds, Wall/CPU): %f %f\n", wc_wall, wc_cpu);
+        lib_printf_root("Time for Fourier transform of Wc in GW (seconds, Wall/CPU): %f %f\n",
+                        wc_wall, wc_cpu);
     is_rspace_built_ = true;
 #endif
 
