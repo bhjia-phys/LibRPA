@@ -17,6 +17,7 @@ constexpr std::uint32_t CHECKPOINT_BYTE_ORDER = 0x01020304;
 // Leave the historical version/feedback envelope intact. An older reader
 // will reject a projected checkpoint as an unsupported version.
 constexpr std::uint32_t SOC_SECTOR_PROJECTION = 1u << 16;
+constexpr std::uint32_t FERMI_DIRAC = 1u << 17;
 // ASCII format tags, not content hashes. Preserve the existing checkpoint bytes.
 constexpr std::uint32_t REFERENCE_VELOCITY_TAG = 0x48575631;  // HWV1
 constexpr std::uint32_t NATIVE_VELOCITY_TAG = 0x48575632;     // HWV2
@@ -65,6 +66,55 @@ void require_equal(const double saved, const double expected)
             "QSGW checkpoint reference or update settings differ from the input");
 }
 
+// The independent fermionic mesh and its transform cannot be recovered
+// from nfreq and beta. Compare every coefficient in input order, using
+// trusted input dimensions instead of allocating from checkpoint data.
+template <typename Visit>
+void visit_thermal_context(const CheckpointContext& context, Visit visit)
+{
+    if (!context.thermal_transform)
+        throw std::runtime_error("Missing QSGW checkpoint thermal GW transform");
+    const auto& transform = *context.thermal_transform;
+    const auto& fd = context.reference.get_fermi_dirac_reference();
+    visit(fd.kbt_ha);
+    visit(fd.max_occupation_per_band);
+    visit(transform.get_beta_ha_inv());
+    visit(std::int32_t(transform.get_times().size()));
+    for (double value : transform.get_times()) visit(value);
+    for (const auto* indices : {&transform.get_bosonic_indices(), &transform.get_fermionic_indices()})
+    {
+        visit(std::int32_t(indices->size()));
+        for (int value : *indices) visit(std::int32_t(value));
+    }
+    const auto matrix = [&](const ComplexMatrix& values)
+    {
+        for (int i = 0; i < values.size; ++i)
+        {
+            visit(values.c[i].real());
+            visit(values.c[i].imag());
+        }
+    };
+    matrix(transform.copy_bosonic_frequency_to_time());
+    matrix(transform.copy_fermionic_time_to_frequency());
+
+    // Chi0 may use a separate nonuniform time grid and sparse bosonic sum.
+    // Its actual operators, including the default midpoint rule, are inputs.
+    if (!context.thermal_response ||
+        context.thermal_response->get_grid_type() != LIBRPA_TFGRID_FD_MATSUBARA ||
+        context.thermal_response->get_n_grids() != static_cast<std::size_t>(context.nfreq))
+        throw std::runtime_error("Invalid QSGW checkpoint thermal response grid");
+    const auto& response = *context.thermal_response;
+    visit(response.get_finite_beta_ha_inv());
+    visit(std::int32_t(response.has_sparse_finite_beta_rpa_sum()));
+    visit(std::int32_t(response.get_n_grids()));
+    visit(std::int32_t(response.get_n_time_grids()));
+    for (double value : response.get_time_nodes()) visit(value);
+    for (double value : response.get_time_weights()) visit(value);
+    for (double value : response.get_freq_nodes()) visit(value);
+    for (double value : response.get_freq_weights()) visit(value);
+    matrix(response.get_fourier_t2f());
+}
+
 void write_meanfield(std::ostream& output, const MeanField& meanfield)
 {
     for (const int count :
@@ -101,6 +151,12 @@ MeanField read_meanfield(std::istream& input, const MeanField& reference)
             throw std::runtime_error("QSGW checkpoint mean-field dimensions differ from the input");
     MeanField result = reference;
     result.get_efermi() = get_real(input);
+    if (result.get_fermi_dirac_reference().enabled)
+    {
+        auto fd_ref = result.get_fermi_dirac_reference();
+        fd_ref.chemical_potential_ha = result.get_efermi();
+        result.set_fermi_dirac_reference(fd_ref);
+    }
     for (int spin = 0; spin < result.get_n_spins(); ++spin)
     {
         for (int k = 0; k < result.get_n_kpoints(); ++k)
@@ -545,8 +601,12 @@ void write_qsgw_checkpoint(const std::string& filename, const CheckpointContext&
     // A +200 envelope identifies mesh-interpolated Hartree and binds its BvK convention.
     const bool hartree = hartree_checkpoint(context);
     const auto encoded_version = version + (hartree ? (context.hartree_inner ? 300u : 200u) : 0u);
-    put(output, encoded_version | (context.soc_sector_projection ? SOC_SECTOR_PROJECTION : 0u));
+    const auto& fd = context.reference.get_fermi_dirac_reference();
+    put(output, encoded_version | (context.soc_sector_projection ? SOC_SECTOR_PROJECTION : 0u) |
+                    (fd.enabled ? FERMI_DIRAC : 0u));
     put(output, CHECKPOINT_BYTE_ORDER);
+    if (fd.enabled)
+        visit_thermal_context(context, [&](auto value) { put(output, value); });
     write_context(output, context);
     if (hartree) write_hartree_context(output, context);
     if (live_velocity) write_velocity_context(output, context);
@@ -584,7 +644,10 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
     const auto flags_and_version = get<std::uint32_t>(input);
     if (bool(flags_and_version & SOC_SECTOR_PROJECTION) != context.soc_sector_projection)
         throw std::runtime_error("QSGW checkpoint SOC sector projection differs from input");
-    const auto encoded_version = flags_and_version & ~SOC_SECTOR_PROJECTION;
+    const auto& fd = context.reference.get_fermi_dirac_reference();
+    if (bool(flags_and_version & FERMI_DIRAC) != fd.enabled)
+        throw std::runtime_error("QSGW checkpoint occupation model differs from input");
+    const auto encoded_version = flags_and_version & ~(SOC_SECTOR_PROJECTION | FERMI_DIRAC);
     if (encoded_version >= 100 && encoded_version < 200)
         throw std::runtime_error("QSGW checkpoint uses the previous direct-R Hartree path; start fresh");
     const bool hartree = encoded_version >= 200;
@@ -596,6 +659,13 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
                          version != 8 && version != 9 && version != 10 && version != 11)) ||
         get<std::uint32_t>(input) != CHECKPOINT_BYTE_ORDER)
         throw std::runtime_error("Unsupported QSGW checkpoint format or byte order");
+    if (fd.enabled)
+        visit_thermal_context(context, [&](auto value)
+        {
+            if (get<decltype(value)>(input) != value)
+                throw std::runtime_error(
+                    "QSGW checkpoint FD settings, GW transform or response grid differ from input");
+        });
     if (hartree != hartree_checkpoint(context))
         throw std::runtime_error("QSGW checkpoint Hartree feedback enable differs from the input");
     if (version == 6 || version == 7)
@@ -663,6 +733,12 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
 void broadcast_checkpoint_meanfield(MeanField& live, const MpiCommHandler& communicator)
 {
     communicator.bcast(&live.get_efermi(), 1, 0);
+    if (live.get_fermi_dirac_reference().enabled)
+    {
+        auto fd_ref = live.get_fermi_dirac_reference();
+        fd_ref.chemical_potential_ha = live.get_efermi();
+        live.set_fermi_dirac_reference(fd_ref);
+    }
     for (int spin = 0; spin < live.get_n_spins(); ++spin)
     {
         auto& eigenvalues = live.get_eigenvals()[spin];

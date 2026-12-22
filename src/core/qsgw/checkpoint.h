@@ -2,6 +2,8 @@
 #include <string>
 
 #include "../ri.h"
+#include "../thermal_gw_transform.h"
+#include "../timefreq.h"
 #include "distributed_matrix.h"
 #include "headwing_velocity.h"
 #include "iteration_trace.h"
@@ -37,6 +39,8 @@ struct CheckpointContext
     // Set for the optional shortest-pair velocity reconstruction.
     const std::vector<Vector3_Order<double>>* velocity_centers = nullptr;
     bool soc_sector_projection = false;
+    const ThermalGWTransform* thermal_transform = nullptr;
+    const TFGrids* thermal_response = nullptr;
 };
 
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,

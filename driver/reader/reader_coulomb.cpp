@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "reader_context.h"
+#include "../bz_sampling_utils.h"
 #include "../../src/api/instance_manager.h"
 #include "../../src/core/atomic_basis.h"
 #include "../../src/io/fs.h"
@@ -47,6 +48,31 @@ static const librpa_int::AtomicBasis &target_coulomb_basis(ReaderContext &ctx, c
 {
     auto ds = librpa_int::api::get_dataset_instance(ctx.h.get_c_handler());
     return use_shrink_basis ? ds->basis_aux_shrink : ds->basis_aux;
+}
+
+// The documented v1 index is the SCF index. Some thermal exports instead
+// enumerate the representatives consecutively. Distinguish these schemes
+// once per file set, before the ranks distribute any atom-pair payloads.
+static std::vector<int> thermal_coulomb_index_map(ReaderContext &ctx,
+                                                    const std::vector<string> &files)
+{
+    if (ctx.opts.tfgrids_type != LIBRPA_TFGRID_FD_MATSUBARA) return {};
+    const auto ds = librpa_int::api::get_dataset_instance(ctx.h.get_c_handler());
+    const auto &pbc = ds->pbc;
+    if (pbc.klist_coul.size() == pbc.klist.size()) return {};
+    std::vector<int> representatives, indices;
+    for (const auto &q : pbc.klist_coul)
+        representatives.push_back(pbc.get_k_index_scf(q));
+    for (const auto &path : files)
+    {
+        int header[2]{};
+        ifstream input(path, std::ios::binary);
+        if (!input.read(reinterpret_cast<char *>(header), sizeof(header)) ||
+            header[0] != READER_COULOMB_V1_MARKER || header[1] < 1)
+            throw std::logic_error(path + ": invalid Coulomb v1 header");
+        indices.push_back(header[1] - 1);
+    }
+    return driver::coulomb_scf_indices(pbc.klist.size(), representatives, indices);
 }
 
 //! Check if Coulomb matrix data file is in ASCII text or unformatted binary format
@@ -821,11 +847,12 @@ size_t read_Vq_full_v1(ReaderContext &ctx, const string &dir_path, const string 
             "No Coulomb reader v1 files found with prefix " + vq_fprefix);
     }
 
+    const auto indices = thermal_coulomb_index_map(ctx, files);
     for (const auto &path: files)
     {
         CoulombV1File file(path);
         validate_coulomb_v1_basis(file, basis_aux);
-        const int iq0 = file.iq - 1;
+        const int iq0 = indices.empty() ? file.iq - 1 : indices.at(file.iq - 1);
 
         for (std::size_t I = 0; I != basis_aux.n_atoms; ++I)
         {
@@ -881,11 +908,12 @@ size_t read_Vq_row_v1(ReaderContext &ctx, const string &dir_path, const string &
                  << std::endl;
     }
 
+    const auto indices = thermal_coulomb_index_map(ctx, files);
     for (const auto &path: files)
     {
         CoulombV1File file(path);
         validate_coulomb_v1_basis(file, basis_aux);
-        const int iq0 = file.iq - 1;
+        const int iq0 = indices.empty() ? file.iq - 1 : indices.at(file.iq - 1);
         read_coulomb_v1_atom_pairs_collected(ctx,
             file, iq0, sorted_local_atpair, threshold, is_cut_coulomb);
     }

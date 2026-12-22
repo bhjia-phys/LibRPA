@@ -102,6 +102,11 @@ void write_qsgw_band_spin_tables(std::ostream& ks_output, std::ostream& exx_outp
             {
                 throw std::invalid_argument("QSGW band output reference occupation is invalid");
             }
+            const double qsgw_occupation = live_band.get_fermi_dirac_reference().enabled
+                ? live_band.get_weight()[spin](kpoint, band) * occupation_scale
+                : reference_occupation;
+            if (!std::isfinite(qsgw_occupation) || qsgw_occupation < 0.0)
+                throw std::invalid_argument("QSGW band output occupation is invalid");
             const double qsgw_energy = live_band.get_eigenvals()[spin](kpoint, band);
             if (!std::isfinite(qsgw_energy))
                 throw std::invalid_argument("QSGW band output eigenvalue is non-finite");
@@ -113,7 +118,7 @@ void write_qsgw_band_spin_tables(std::ostream& ks_output, std::ostream& exx_outp
                       << std::setw(15) << std::setprecision(5) << ks_energy * HA2EV;
             exx_output << std::setw(15) << std::setprecision(5) << reference_occupation
                        << std::setw(15) << std::setprecision(5) << exx_energy * HA2EV;
-            qsgw_output << std::setw(15) << std::setprecision(5) << reference_occupation
+            qsgw_output << std::setw(15) << std::setprecision(5) << qsgw_occupation
                         << std::setw(15) << std::setprecision(5) << qsgw_energy * HA2EV;
         }
         ks_output << '\n';

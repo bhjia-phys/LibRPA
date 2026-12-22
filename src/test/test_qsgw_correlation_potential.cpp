@@ -450,6 +450,49 @@ void test_selected_methods_against_rational_matrix()
             }
 }
 
+void test_matsubara_two_pole_staticization()
+{
+    MeanField mf(1, 1, 2, 2);
+    mf.get_efermi() = 0.02;
+    mf.get_eigenvals()[0](0, 0) = -0.08;
+    mf.get_eigenvals()[0](0, 1) = 0.22;
+    const auto exact = [](cplxdb z) { return 0.05 / (z + 0.7) + 0.04 / (z - 1.1); };
+    const cplxdb offdiag(0.2, 0.3);
+    std::vector<double> freqs;
+    std::map<double, Matz> sigma;
+    for (int n = 0; n < 6; ++n)
+    {
+        const double w = (2 * n + 1) * std::acos(-1.0) / 8.0;
+        freqs.push_back(w);
+        const auto value = exact({0, w});
+        Matz matrix(2, 2);
+        matrix(0, 0) = value;
+        matrix(0, 1) = offdiag * value;
+        matrix(1, 0) = std::conj(offdiag) * value;
+        matrix(1, 1) = 2.0 * value;
+        sigma.emplace(w, matrix);
+    }
+    CorrelationPotentialSettings settings;
+    settings.is_fd_matsubara = true;
+    for (const auto mode : {CorrelationPotentialMode::ModeA, CorrelationPotentialMode::ModeB})
+    {
+        settings.mode = mode;
+        const auto vc = build_qsgw_correlation_potential(mf, freqs, sigma, 0, 0, settings);
+        const auto offdiag_value = mode == CorrelationPotentialMode::ModeB
+                                       ? exact(0.0)
+                                       : 0.5 * (exact(-0.1) + exact(0.2));
+        assert_close(vc(0, 0), exact(-0.1), 1.0e-10);
+        assert_close(vc(1, 1), 2.0 * exact(0.2), 1.0e-10);
+        assert_close(vc(0, 1), offdiag * offdiag_value, 1.0e-10);
+        assert_close(vc(1, 0), std::conj(vc(0, 1)));
+    }
+
+    // In a degenerate block Mode B uses the common energy for all entries.
+    mf.get_eigenvals()[0](0, 1) = -0.08;
+    const auto block = build_qsgw_correlation_potential(mf, freqs, sigma, 0, 0, settings);
+    assert_close(block(0, 1), offdiag * exact(-0.1), 1.0e-10);
+}
+
 void test_cut_avoids_unused_continuations()
 {
     MeanField mf(1, 1, 2, 1, 1);
@@ -571,6 +614,7 @@ int main()
     test_degenerate_block_covariance();
     test_cut_avoids_unused_continuations();
     test_selected_methods_against_rational_matrix();
+    test_matsubara_two_pole_staticization();
     test_ridge_selection_with_noisy_samples();
     test_mode_a_and_b_match_upstream_pade_without_qsgw_rounding();
     test_optional_resampling_matches_the_upstream_two_stage_pade();

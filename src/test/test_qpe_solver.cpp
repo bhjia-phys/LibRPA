@@ -347,10 +347,55 @@ void test_qp_continuation_failure_is_local()
     MPI_Barrier(MPI_COMM_WORLD);
 }
 
+void test_thermal_qp_uses_fermionic_grid()
+{
+    constexpr double beta = 8.0;
+    MeanField mf(1, 1, 1, 1);
+    mf.get_efermi() = 0.02;
+    mf.get_eigenvals()[0](0, 0) = 0.12;
+    mf.set_fermi_dirac_reference(
+        make_fermi_dirac_reference(1.0 / beta, mf.get_efermi(), 2.0, 1.0e-10));
+    TFGrids tfg(3);
+    tfg.generate_finite_beta_matsubara(12, beta);
+    std::vector<double> frequencies;
+    std::vector<cplxdb> sigma;
+    for (int n = 0; n < 6; ++n)
+    {
+        frequencies.push_back((2 * n + 1) * std::acos(-1.0) / beta);
+        const cplxdb z{0.0, frequencies.back()};
+        sigma.push_back(0.05 / (z + 0.7) + 0.04 / (z - 1.1));
+    }
+    LibrpaOptions opts;
+    librpa_init_options(&opts);
+    opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
+    opts.anacon_method = LIBRPA_ANACON_PADE;
+    opts.n_params_anacon = -1;
+    opts.option_qpe_solver = 2;
+    opts.use_hedin_shift = LIBRPA_SWITCH_OFF;
+    const int ik = 0;
+    const double zero = 0.0;
+    double re, im, eqp;
+    int info = -1;
+    gw_qp::solve_diagonal(mf, tfg, opts, sigma, {0}, 1, &ik, 0, 1, &zero, &zero,
+                          &re, &im, &eqp, "thermal control", &info, &frequencies);
+    const double value = 0.05 / 0.8 - 0.04;
+    const double deriv = -0.05 / (0.8 * 0.8) - 0.04;
+    assert(info == 0);
+    assert(std::abs(eqp - (0.12 + value / (1.0 - deriv))) < 1.0e-10);
+    assert(std::abs(im) < 1.0e-10);
+
+    opts.anacon_nfreq = 3;  // bosonic count, not a legal resampling target
+    bool rejected = false;
+    try { gw_qp::make_gw_anacon_grid(opts, mf, tfg, frequencies); }
+    catch (const std::exception&) { rejected = true; }
+    assert(rejected);
+}
+
 int main(int argc, char *argv[])
 {
     MPI_Init(&argc, &argv);
     test_qp_continuation_failure_is_local();
+    test_thermal_qp_uses_fermionic_grid();
     test_selected_method_qp_roots();
     check_single_pole_self_energy(false);
     check_single_pole_self_energy(true);

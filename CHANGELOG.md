@@ -4,6 +4,12 @@
 
 ### Breaking changes
 
+- Added `ntau` to `LibrpaOptions` for finite-temperature response grids.
+  Rebuild C, C++ and Fortran clients together. The new `fd_matsubara` mode
+  requires an explicit Fermi–Dirac reference. Thermal GW and QSGW also need
+  external GW transforms. Existing zero-temperature QSGW checkpoints keep
+  their layout.
+
 - QSGW now converges the Hartree correction at fixed XC by default, including
   a single outer update. For the previous trajectory and its +200 checkpoints
   use `qsgw_hartree_inner = false`. The inner mode writes +300 checkpoints.

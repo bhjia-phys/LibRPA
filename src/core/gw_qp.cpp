@@ -59,9 +59,13 @@ GwAnaconGrid make_gw_anacon_grid(const LibrpaOptions &opts, const librpa_int::Me
     const bool use_new_nfreq = opts.anacon_nfreq > 0 && opts.anacon_nfreq != source_nfreq;
     const bool use_new_grid_type = opts.anacon_tfgrids_type != LIBRPA_TFGRID_UNSET &&
                                    opts.anacon_tfgrids_type != source_grid_type;
+    if (source_grid_type == LIBRPA_TFGRID_FD_MATSUBARA && (use_new_nfreq || use_new_grid_type))
+        throw LIBRPA_RUNTIME_ERROR(
+            "thermal GW continuation uses the supplied fermionic grid; legacy resampling is disabled");
     if (!use_new_nfreq && !use_new_grid_type)
     {
-        return {make_imagfreqs(source_freq_nodes), false};
+        return {make_imagfreqs(source_freq_nodes), false,
+                source_grid_type == LIBRPA_TFGRID_FD_MATSUBARA};
     }
 
     const int nfreq = use_new_nfreq ? opts.anacon_nfreq : source_nfreq;
@@ -101,7 +105,8 @@ int gw_anacon_resample_n_params(const LibrpaOptions &opts)
 std::unique_ptr<librpa_int::AnalyCont> make_gw_anacon(
     const LibrpaOptions &opts, const int n_params_anacon, const int n_params_anacon_resample,
     const std::vector<librpa_int::cplxdb> &source_imagfreqs,
-    const std::vector<librpa_int::cplxdb> &source_data, const GwAnaconGrid &anacon_grid)
+    const std::vector<librpa_int::cplxdb> &source_data, const GwAnaconGrid &anacon_grid,
+    const double state_energy_offset_ha)
 {
     if (n_params_anacon == 0)
     {
@@ -109,6 +114,11 @@ std::unique_ptr<librpa_int::AnalyCont> make_gw_anacon(
     }
     if (!anacon_grid.resample)
     {
+        if (anacon_grid.is_fd_matsubara && state_energy_offset_ha >= 0.0)
+            return make_matsubara_analycont(opts.anacon_method, n_params_anacon,
+                                           source_imagfreqs, source_data, state_energy_offset_ha,
+                                           opts.anacon_ridge_lambda, opts.anacon_ridge_den_weight,
+                                           opts.anacon_aaa_tolerance);
         return librpa_int::make_analycont(opts.anacon_method, n_params_anacon, source_imagfreqs,
                                           source_data, opts.anacon_ridge_lambda,
                                           opts.anacon_ridge_den_weight, opts.anacon_aaa_tolerance);
@@ -204,11 +214,13 @@ std::vector<double> compute_hedin_shifts(
                                                                nk_collect, nfreq, n_states_calc);
                 try
                 {
+                    const double ref_offset =
+                        mf.get_eigenvals()[isp](ik, state_ref) - mf.get_efermi();
                     const auto pade =
                         make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                                       imagfreqs, sigc_ref_state, anacon_grid);
-                    const auto sigc_ref = pade->get(librpa_int::cplxdb{
-                        mf.get_eigenvals()[isp](ik, state_ref) - mf.get_efermi(), 0.0});
+                                       imagfreqs, sigc_ref_state, anacon_grid,
+                                       std::abs(ref_offset));
+                    const auto sigc_ref = pade->get(librpa_int::cplxdb{ref_offset, 0.0});
                     return sigc_ref.real() + vexx[ref_idx] - vxc[ref_idx];
                 }
                 catch (const librpa_int::AnalyContError &error)
@@ -285,10 +297,13 @@ void solve_diagonal(
     const MeanField &mf, const TFGrids &tfg, const LibrpaOptions &opts,
     const std::vector<cplxdb> &sigc_diag, const std::vector<int> &iks_collect, int n_kpts_this,
     const int *iks_this, int i_state_low, int n_states_calc, const double *vxc, const double *vexx,
-    double *sigc_re, double *sigc_im, double *eqp, const char *context, int *solver_info)
+    double *sigc_re, double *sigc_im, double *eqp, const char *context, int *solver_info,
+    const std::vector<double> *sigc_frequencies)
 {
     const int n_spins = mf.get_n_spins();
-    const auto freq_nodes = tfg.get_freq_nodes();
+    if (tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA && !sigc_frequencies)
+        throw LIBRPA_RUNTIME_ERROR("thermal GW requires the fermionic self-energy grid");
+    const auto& freq_nodes = sigc_frequencies ? *sigc_frequencies : tfg.get_freq_nodes();
     const auto ik_pos = make_ik_pos_map(iks_collect);
     const int nk_collect = static_cast<int>(iks_collect.size());
     const int nfreq = static_cast<int>(freq_nodes.size());
@@ -343,7 +358,8 @@ void solve_diagonal(
                 {
                     const auto pade =
                         make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                                       imagfreqs, sigc_state, anacon_grid);
+                                       imagfreqs, sigc_state, anacon_grid,
+                                       std::abs(eks_state - efermi));
                     int flag_qpe_solver = solve_qpe_with_option(
                         option_qpe_solver, *pade, eks_state, efermi + hedin_shifts[start_k + i],
                         vxc_state, exx_state, e_qp, sigc, diff_init, thres_qpe, n_iter_max, damp_fac,

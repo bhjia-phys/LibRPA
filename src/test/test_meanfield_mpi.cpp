@@ -170,6 +170,37 @@ static void test_gf_cplx_Rs_kpara(int nk, int nb, int nocc, double gap, double t
     }
 }
 
+static void test_thermal_gf_cplx_Rs_kpara()
+{
+    constexpr double kbt = 0.002;
+    const double beta = 1.0 / kbt;
+    const double expected = std::exp(-500.0);
+    std::vector<Vector3_Order<double>> kfrac_list;
+    std::vector<Vector3_Order<int>> Rs;
+    auto mf = init_mf_pbc(4, 2, 1, 4.0, kfrac_list, Rs);
+    mf.set_fermi_dirac_reference(
+        make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+
+    const std::vector<double> taus{0.5 * beta, -0.5 * beta};
+    const auto gf_Rs = get_gf_cplx_imagtimes_Rs_kpara(
+        0, mf, kfrac_list, taus, Rs, mpi_comm_global_h);
+    for (const auto tau : taus)
+    {
+        for (const auto &R : Rs)
+        {
+            if (R != Vector3_Order<int>{0, 0, 0}) continue;
+            const double signed_expected = tau > 0.0 ? -expected : expected;
+            for (int ib = 0; ib != 2; ++ib)
+            {
+                const auto value = gf_Rs.at(tau).at(R)(ib, ib);
+                if (std::abs(value - signed_expected) > expected * 1.0e-12)
+                    throw std::runtime_error(
+                        "k-parallel finite-temperature Green function is unstable");
+            }
+        }
+    }
+}
+
 // Actual data from FHI-aims: a=3A, k222, light, minimal + 2p in tier1, PBE
 static void get_BCC_He_k222_light_min_2p_aims_ref(int &nk, int &nb, std::vector<Vector3_Order<double>> &kfrac_list,
                                                   double &efermi, Matd &eigvals, Matd &eigvecs)
@@ -206,7 +237,7 @@ static void get_BCC_He_k222_light_min_2p_aims_ref(int &nk, int &nb, std::vector<
     }, MAJOR::ROW);
 }
 
-static void test_dmat_cplx_Rs_kblacs_para_full_wfc(bool full_mesh = false)
+static void test_dmat_cplx_Rs_kblacs_para_full_wfc(bool full_mesh = false, bool thermal = false)
 {
     if (size_global < 2 || size_global % 2 != 0) return;
 
@@ -221,12 +252,19 @@ static void test_dmat_cplx_Rs_kblacs_para_full_wfc(bool full_mesh = false)
     {
         mf.get_efermi() = efermi;
         mf.get_weight()[0].zero_out();
+        // The edge of the upper manifold has per-spin f near 1e-5.
+        constexpr double kbt = 0.05;
+        if (thermal)
+            mf.set_fermi_dirac_reference(make_fermi_dirac_reference(kbt, efermi, 2.0, 1e-12));
         for (int ik = 0; ik != nk; ++ik)
         {
             mf.get_weight()[0](ik, 0) = mf.get_weight()[0](ik, 1) = 2.0 / nk;
             for (int ib = 0; ib != nb; ++ib)
             {
                 mf.get_eigenvals()[0](ik, ib) = eigvals(ik, ib);
+                if (thermal)
+                    mf.get_weight()[0](ik, ib) =
+                        2.0 * fermi_dirac_occupation(eigvals(ik, ib) - efermi, kbt) / nk;
             }
         }
     };
@@ -285,6 +323,8 @@ static void test_dmat_cplx_Rs_kblacs_para_full_wfc(bool full_mesh = false)
             for (int iloc = 0; iloc != desc_dm.m_loc(); ++iloc)
             {
                 const int iglob = desc_dm.indx_l2g_r(iloc);
+                if (thermal && std::abs(rmat(iloc, jloc) - dm_ref(iglob, jglob)) > 1e-12)
+                    throw std::runtime_error("k-BLACS and serial Fermi-Dirac densities differ");
                 assert(fequal(rmat(iloc, jloc), dm_ref(iglob, jglob)));
             }
         }
@@ -1471,11 +1511,13 @@ int main (int argc, char *argv[])
     test_gf_cplx_Rs_kpara(3, 7, 2, 1.0, 1.0, 3);
     test_gf_cplx_Rs_kpara(3, 7, 2, 1.0, -1.0, 3, 1);
     test_gf_cplx_Rs_kpara(3, 7, 2, 1.0, 1.0, 3, 1);
+    test_thermal_gf_cplx_Rs_kpara();
 
     // Actual examples
     test_dmat_cplx_Rs_kpara();
     test_dmat_cplx_Rs_kblacs_para_full_wfc();
     test_dmat_cplx_Rs_kblacs_para_full_wfc(true);
+    test_dmat_cplx_Rs_kblacs_para_full_wfc(false, true);
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(true, true);
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc();
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(true);

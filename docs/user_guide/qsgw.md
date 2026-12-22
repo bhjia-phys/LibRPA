@@ -36,6 +36,78 @@ Iteration, numerical state and checkpoint handling live in `src/core/qsgw`;
 the driver's output callback writes the requested tables and native CSR files.
 The task API is available without building the command-line driver.
 
+## Finite-temperature QSGW for metals
+
+Use the experimental three-dimensional scalar-spin CPU path with LibRI.
+Start from a complete QSGW input, including the usual Hartree files when
+feedback is enabled. Select the thermal route explicitly. For example, the
+following additional settings describe an illustrative grid at
+`kBT = 0.125 Ha` and `beta = 8 Ha^-1`. Select the temperature, spectral
+cutoffs and sampling accuracy for your own system and check convergence.
+
+```ini
+task = qsgw
+parallel_routing = libri
+use_gpu = false
+use_kpara_scf_eigvec = false
+tfgrids_type = fd_matsubara
+nfreq = 13
+ntau = 24
+fn_thermal_tau_grid = tau.dat
+fn_thermal_gw_grid = gw.dat
+```
+
+These grids can be generated with NumPy, SciPy and sparse-ir. Run from
+the repository root and place both outputs in `input_dir`.
+
+```bash
+python utilities/generate_thermal_rpa_grid.py tau.dat --beta 8 --wmax 7 --rpa-wmax 8 --tolerance 1e-9 --rpa-tolerance 1e-9
+python utilities/generate_thermal_gw_grid.py gw.dat --beta 8 --g-wmax 5 --w-wmax 8 --sigma-wmax 13 --tolerance 1e-9
+```
+
+Copy the response generator's actual `nfreq` and `ntau` into the input.
+The example counts were obtained with sparse-ir 2.1.8. The response grid
+must contain every nonnegative bosonic mode requested by the GW operator.
+Using the same `--rpa-wmax` and `--w-wmax` and the same sampling tolerance
+aligns the mode sets. Omitting `fn_thermal_tau_grid` selects uniform sampling
+with consecutive modes starting at zero. Supply enough modes to cover the
+largest required index. The independent fermionic frequencies enter the
+self-energy, continuation and fixed-basis static potential. Leave legacy
+continuation resampling disabled.
+
+Supply `thermal_occupation_v1.dat` beside `band_out`. The [format and
+normalization](../develop/dataset_format.md#thermal-occupation-reference-v1)
+must describe the same SCF state, including the temperature, spin capacity,
+chemical potential and individual occupations. A temperature tag on a
+zero-temperature data set can produce inconsistent input and is rejected
+when occupations disagree. A sidecar alone does not activate this mode.
+
+The SCF mesh fixes the electron count. Each trial of the inner Hartree
+loop solves for a common chemical potential and refills the mesh. Updated
+band-path occupations use that chemical potential and contribute no charge
+to the solve. The optional Hamiltonian cut expands across adjacent live
+levels separated by at most `1e-4 Ha` in this mode.
+
+For analytic head and wing corrections use `option_dielect_func = 3`
+and velocities with intraband matrix elements. With an interband-only
+input use `qsgw_headwing_velocity = current_hr` and the corresponding
+native operators. The thermal QSGW implementation excludes SOC, strict
+2D screening, GPU execution and distributed SCF eigenvectors.
+Use `qsgw_checkpoint_file` and `qsgw_restart_file` for continuation.
+Both thermal transforms and the temperature must match on restart.
+Reading a fixed `SigcRF` at every step is rejected.
+
+To check two updates, MPI agreement and restart, run the commands below
+in separate new directories. They reoccupy a copy of the bundled three-k-point
+H2 fixture at the illustrative temperature. These checks exercise the
+numerical implementation. A material calculation also needs a matching
+finite-temperature reference and convergence checks for the chosen metal.
+
+```bash
+python regression_tests/verification/verify_qsgw_thermal.py build/chi0_main.exe check-fd
+python regression_tests/verification/verify_qsgw_thermal.py build/chi0_main.exe check-fd-head --headwing
+```
+
 ## Parallel GW builds
 
 Set `use_kpara_scf_eigvec = true` with `parallel_routing = libri` or
@@ -204,11 +276,11 @@ continue the update numbering. State indices, the selected one-based band
 range and solver statuses remain available in the CSV rather than a custom
 band-file header.
 
-Band-path occupation columns in the QP CSV and all band tables retain the
-original producer occupations. The path energies and Fermi level are updated,
-but path occupation weights are not refilled. These columns therefore do not
-identify the occupied subspace after a path state crosses the current Fermi
-level. SCF-grid occupations are updated each iteration and determine screening.
+At zero temperature all band-path tables retain the original producer
+occupations, even after a crossing. With `fd_matsubara`, the QP CSV and GW
+tables use the entering state's occupations and the QSGW band table uses
+the updated state's occupations. KS and EXX tables retain the reference
+occupations. SCF-grid occupations determine screening.
 
 Every enabled QP update also writes `output_dir/energy_qp_N` on the SCF
 grid in the ordinary G0W0 `energy_qp` layout. Its header, k-point and

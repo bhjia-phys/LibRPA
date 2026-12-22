@@ -51,5 +51,7 @@ struct TaskContext
     std::function<void(const LibrpaOptions&, bool)> initialize_headwing;
     std::function<void(bool)> initialize_symmetry;
     std::function<void(const LibrpaOptions&, const ResponseObserver&)> build_sigma;
+    // The API owner retains the external transform for the task lifetime.
+    std::function<const ThermalGWTransform&()> thermal_transform;
 };
 }  // namespace librpa_int::qsgw

@@ -85,7 +85,17 @@ int active_band_count(const MeanField& live, int spin, int kpoint,
             throw std::invalid_argument("QSGW Hamiltonian cut eigenvalue is non-finite");
         if (energy < live.get_efermi()) ++occupied;
     }
-    const int active = occupied + std::min(dimension - occupied, options.unoccupied_keep);
+    int active = occupied + std::min(dimension - occupied, options.unoccupied_keep);
+    if (live.get_fermi_dirac_reference().enabled)
+    {
+        // Extend the thermal window across near-degenerate live shells. The
+        // fixed-frame projector below must still preserve reference multiplets.
+        const auto& levels = live.get_eigenvals()[spin];
+        constexpr double shell_tolerance_ha = 1.0e-4;
+        while (active > 0 && active < dimension &&
+               std::abs(levels(kpoint, active) - levels(kpoint, active - 1)) <= shell_tolerance_ha)
+            ++active;
+    }
     if (options.spinor_pt && active % 2)
         throw std::invalid_argument("QSGW Hamiltonian cut would leave an unpaired PT state");
     return active;

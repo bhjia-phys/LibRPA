@@ -29,6 +29,34 @@ namespace
 using namespace librpa_int;
 using namespace librpa_int::qsgw;
 
+// D and exchange use stored weights while G is evaluated from the spectrum.
+// Checking the total charge alone cannot detect two exchanged occupations.
+void validate_thermal_reference(const Dataset& ds)
+{
+    const auto& mf = ds.mf;
+    const auto& fd = mf.get_fermi_dirac_reference();
+    validate_fermi_dirac_chemical_potential(fd, mf.get_efermi());
+    if (fd.max_occupation_per_band != 2.0 / mf.get_n_spins() ||
+        ds.pbc.weight_k.size() != static_cast<std::size_t>(mf.get_n_kpoints()))
+        throw LIBRPA_INVALID_ARGUMENT("Thermal QSGW spin capacity or k-point count mismatch");
+    for (int k = 0; k < mf.get_n_kpoints(); ++k)
+    {
+        const double capacity = ds.pbc.weight_k[k] * fd.max_occupation_per_band;
+        if (!std::isfinite(capacity) || capacity <= 0)
+            throw LIBRPA_INVALID_ARGUMENT("Thermal QSGW requires positive k-point weights");
+        for (int s = 0; s < mf.get_n_spins(); ++s)
+            for (int n = 0; n < mf.get_n_bands(); ++n)
+            {
+                const double occupation = mf.get_weight()[s](k, n) / capacity;
+                const double expected = fermi_dirac_occupation(
+                    mf.get_eigenvals()[s](k, n) - fd.chemical_potential_ha, fd.kbt_ha);
+                if (!std::isfinite(occupation) || occupation < 0 ||
+                    std::abs(occupation - expected) > fd.occupation_tolerance)
+                    throw LIBRPA_INVALID_ARGUMENT("QSGW occupation differs from FD reference");
+            }
+    }
+}
+
 // QSGW keeps complete, mutable eigenvectors for the iteration. The GW kernels
 // share the same MeanField by reference, but expect only their local blocks.
 // Extract those blocks directly from each replica, with no all-to-all transfer.
@@ -239,6 +267,28 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                 throw LIBRPA_INVALID_ARGUMENT("Missing QSGW options/controls");
             if (ds->eigvecs_kpara_ready() || ds->band_eigvecs_kpara_2d_ready())
                 throw LIBRPA_INVALID_ARGUMENT("QSGW requires replicated input eigenvectors");
+            if (options->tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA)
+            {
+                if (!ds->mf.get_fermi_dirac_reference().enabled || !ds->external_thermal_gw_grid)
+                    throw LIBRPA_INVALID_ARGUMENT(
+                        "Thermal QSGW requires FD occupations and an external GW transform");
+                if (options->use_2d_dielectric == LIBRPA_SWITCH_ON ||
+                    options->use_kpara_scf_eigvec == LIBRPA_SWITCH_ON ||
+                    options->use_gpu == LIBRPA_SWITCH_ON || ds->mf.get_n_spinor() != 1 ||
+                    (options->parallel_routing != LIBRPA_ROUTING_AUTO &&
+                     options->parallel_routing != LIBRPA_ROUTING_LIBRI))
+                    throw LIBRPA_INVALID_ARGUMENT(
+                        "Thermal QSGW requires 3D, scalar spin, CPU LibRI and replicated SCF states");
+                if (tetrahedron_source_g_requested())
+                    throw LIBRPA_INVALID_ARGUMENT("Thermal QSGW requires direct mesh summation");
+                if (options->read_sigc_mat_rf == LIBRPA_SWITCH_ON)
+                    throw LIBRPA_INVALID_ARGUMENT(
+                        "Thermal QSGW must rebuild Sigma at each update; use a QSGW checkpoint");
+                validate_thermal_reference(*ds);
+                if (options->replace_w_head == LIBRPA_SWITCH_ON && options->option_dielect_func != 3)
+                    throw LIBRPA_INVALID_ARGUMENT(
+                        "Thermal QSGW head and wing require option_dielect_func=3");
+            }
             input.qsgw_min_iter = controls->min_iterations;
             input.qsgw_max_iter = controls->max_iterations;
             input.qsgw_unoccupied_keep = controls->unoccupied_keep;
@@ -343,6 +393,11 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                 local.emplace(*ds);
             }
             api::build_gw_sigma_for_task(*ds, opts, response);
+        },
+        [ds]() -> const ThermalGWTransform& {
+            if (!ds->external_thermal_gw_grid)
+                throw LIBRPA_INVALID_ARGUMENT("Missing thermal QSGW transform");
+            return ds->external_thermal_gw_grid->transform;
         }});
     result->task = std::make_unique<Task>(std::move(context), normalized, std::move(input));
     return result.release();
