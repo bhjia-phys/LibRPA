@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 #include "../api/instance_manager.h"
 #include "librpa.hpp"
@@ -13,7 +14,7 @@ namespace
 using namespace librpa_int;
 using Z = std::complex<double>;
 
-std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
+std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = false,
                   bool irreducible_outputs = false)
 {
     librpa::Handler h(MPI_COMM_WORLD);
@@ -112,6 +113,7 @@ std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
     h.set_external_thermal_gw_grid(BETA, 1, 2, 3, 1e-10, 4, 5, 8, times.data(), bosons.data(),
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
+    opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
     opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
@@ -130,7 +132,7 @@ std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
     h.build_g0w0_sigma(opts);
     if (nk == 3 && (symmetry_flags & 2) && ds->p_chi0->qpoint_view().representatives.size() != 2)
         throw std::runtime_error("q symmetry test did not reduce three q points to two");
-    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h);
+    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
     std::vector<int> iks;
     if (irreducible_outputs && nk == 3)
         iks = {0, 1};
@@ -163,12 +165,13 @@ int main(int argc, char **argv)
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     try
     {
+        const bool device = argc == 2 && std::string(argv[1]) == "--device";
         for (int nk : {1, 3})
         {
-            const auto full = run(0, nk);
+            const auto full = run(device, 0, nk);
             for (int flags : {1, 2, 4, 3, 7})
             {
-                const auto reduced = run(flags, nk);
+                const auto reduced = run(device, flags, nk);
                 double error = 0, qp_error = 0, exx_error = 0, magnitude = 0;
                 if (rank == 0)
                 {
@@ -197,8 +200,8 @@ int main(int argc, char **argv)
                 }
             }
         }
-        const auto full = run(0, 3, false, true);
-        const auto ibz = run(7, 3, true, true);
+        const auto full = run(device, 0, 3, false, true);
+        const auto ibz = run(device, 7, 3, true, true);
         double sigma_error = 0, exx_error = 0, qp_error = 0;
         if (rank == 0)
         {

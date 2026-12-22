@@ -2190,7 +2190,7 @@ static void prepare_dense_wc_libri(
 ThermalSigcRspace G0W0::build_thermal_spacetime(
     const AtomicBasis &atbasis_abf, const Cs_LRI &lri_cs,
     std::map<double, std::map<Vector3_Order<double>, Matz>> wc_freq_q, const ArrayDesc &ad_wc,
-    const ThermalGWTransform &transform) const
+    const ThermalGWTransform &transform, bool use_gpu) const
 {
 #ifndef LIBRPA_USE_LIBRI
     throw std::runtime_error("thermal spacetime requires LibRI");
@@ -2395,6 +2395,12 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
     using TensorMap =
         std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>;
     RI::GW<int, int, 3, cplxdb> gw_libri;
+    // Preserve the reference CPU distribution. The device must be selected
+    // before set_parallel so LibRI builds the matching contraction schedule.
+    if (use_gpu && !configure_libri_contraction_device(
+                       gw_libri.lri, atbasis_wfc.get_atom_nb_map<int>(), true))
+        throw std::runtime_error("thermal GPU contraction requires LIBRPA_USE_LIBRI_GPU");
+    printf_comm_root(comm_h, "Thermal LibRI CWCG backend=%s\n", use_gpu ? "GPU" : "CPU");
     std::map<int, std::array<double, 3>> atoms_pos;
     for (int i = 0; i < atbasis_wfc.n_atoms; ++i) atoms_pos[i] = {0, 0, 0};
     gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, libri_period);

@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 #include "../core/epsilon.h"
 #include "../core/gw.h"
@@ -295,7 +296,7 @@ void check(MAJOR major, int nk, int nabf = 2)
         std::cout << "thermal G0W0 data flow nk=" << nk << " max_abs=" << largest_error << '\n';
 }
 
-void check_multiatom(MAJOR major, bool distribute_cs)
+void check_multiatom(MAJOR major, bool distribute_cs, bool use_gpu)
 {
     int rank = 0, size = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -493,7 +494,7 @@ void check_multiatom(MAJOR major, bool distribute_cs)
     }
     require_all(transpose_gap > 1e-5 && adjoint_gap > 1e-5,
                 "multiatom fixture does not distinguish transpose/adjoint at fixed R");
-    const auto result = gw.build_thermal_spacetime(abf, cs, wc, desc, transform);
+    const auto result = gw.build_thermal_spacetime(abf, cs, wc, desc, transform, use_gpu);
     require_all(result.fermionic_grid.get_beta_ha_inv() == BETA && result.chemical_potential_ha == MU &&
                     result.fermionic_grid.get_indices() == fermions &&
                     result.fermionic_grid.get_frequencies_ha() == transform.get_fermionic_frequencies_ha() &&
@@ -559,12 +560,16 @@ int main(int argc, char **argv)
     int status = 0;
     try
     {
-        check(MAJOR::ROW, 1);
-        check(MAJOR::COL, 3);
-        check(MAJOR::ROW, 3, 1);
-        check_multiatom(MAJOR::ROW, false);
-        check_multiatom(MAJOR::ROW, true);
-        check_multiatom(MAJOR::COL, true);
+        const bool device = argc == 2 && std::string(argv[1]) == "--device";
+        if (!device)
+        {
+            check(MAJOR::ROW, 1);
+            check(MAJOR::COL, 3);
+            check(MAJOR::ROW, 3, 1);
+        }
+        check_multiatom(MAJOR::ROW, false, device);
+        check_multiatom(MAJOR::ROW, true, device);
+        check_multiatom(MAJOR::COL, true, device);
     }
     catch (const std::exception &error)
     {

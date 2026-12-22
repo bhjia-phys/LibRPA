@@ -512,10 +512,16 @@ void librpa_int::api::build_gw_sigma_for_task(
             if (opts.replace_w_head == LIBRPA_SWITCH_ON && opts.option_dielect_func != 3)
                 unsupported("the metallic head and wing require option_dielect_func=3");
             if (opts.option_dielect_func == 4 ||
-                opts.use_gpu == LIBRPA_SWITCH_ON ||
                 (!strict_2d && std::getenv("LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG")))
-                unsupported(
-                    "use the 3D CPU screened-matrix route without unsupported diagnostics");
+                unsupported("use the screened-matrix route without unsupported diagnostics");
+            if (opts.use_gpu == LIBRPA_SWITCH_ON)
+            {
+#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)
+                unsupported("thermal GPU contractions require HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
+#endif
+                if (strict_2d || on_response || opts.read_sigc_mat_rf == LIBRPA_SWITCH_ON)
+                    unsupported("thermal GPU execution requires a fresh 3D G0W0 calculation");
+            }
             if (opts.parallel_routing != LIBRPA_ROUTING_AUTO &&
                 opts.parallel_routing != LIBRPA_ROUTING_LIBRI)
                 unsupported("the thermal self-energy uses LibRI routing");
@@ -835,7 +841,8 @@ void librpa_int::api::build_gw_sigma_for_task(
                                    &chi0.qpoint_view(), &pds->symmetry_context, &pds->basis_aux);
             Wc_freq_q.clear();
             auto sigma = pds->p_g0w0->build_thermal_spacetime(
-                pds->basis_aux, pds->cs_data, std::move(signed_wc), pds->desc_abf, transform);
+                pds->basis_aux, pds->cs_data, std::move(signed_wc), pds->desc_abf, transform,
+                opts.use_gpu == LIBRPA_SWITCH_ON);
             pds->p_g0w0->set_thermal_sigc(std::move(sigma));
         }
         catch (...)

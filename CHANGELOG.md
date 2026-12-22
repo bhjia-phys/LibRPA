@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Enabled HIP for scalar 3D finite-temperature G0W0 with replicated SCF
+  states, LibRI GPU contractions and DDLA. Thermal QSGW still requires CPU.
+
 ### Breaking changes
 
 - Added `ntau` to `LibrpaOptions` for finite-temperature response grids.
