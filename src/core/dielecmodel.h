@@ -262,6 +262,9 @@ void invert_headwing_body_with_identity_solve(
 // small holds max(storage(desc_small), storage(desc_cart)). Storage is at least
 // max(1,LLD*local_columns), including empty owners. Buffers do not alias.
 // Callers allocate/upload all inputs; the kernel never initializes handles.
+// If match_bare_head is true the caller subtracts the retained projector
+// for Wc. Offset the head coefficient by 1-sum(rho) in this case only.
+// The default requests the unmodified averaged inverse.
 void rewrite_eps_abf_space(
     std::complex<double> *epsilon, std::complex<double> *factor,
     std::complex<double> *scratch, std::complex<double> *small,
@@ -272,7 +275,8 @@ void rewrite_eps_abf_space(
     const ArrayDesc &desc_wing, const ArrayDesc &desc_small,
     const ArrayDesc &desc_cart,
     const std::vector<double> &qx, const std::vector<double> &qy,
-    const std::vector<double> &qz, const std::vector<double> &rho);
+    const std::vector<double> &qz, const std::vector<double> &rho,
+    bool match_bare_head = false);
 
 class diele_func
 {
@@ -332,8 +336,6 @@ private:
     size_t n_nonsingular;
     // Lebedev-Laikov angular grid; qw has absorbed 4Pi.
     std::vector<double> qx_leb, qy_leb, qz_leb, qw_leb;
-    // 26 mesh neighbors in 3D or one vector per opposite plane pair in 2D.
-    std::vector<Vector3_Order<double>> g_enclosing_gamma;
     std::vector<double> q_gamma;
     double vol_gamma = 0.0;
     double static_intraband_screening_wavevector_squared_ = 0.0;
@@ -563,10 +565,7 @@ public:
 
     // Lebedev-Laikov quadrature
     void get_Leb_points();
-    void get_g_enclosing_gamma();
-    void get_g_enclosing_gamma_2d();
     void calculate_q_gamma();
-    void calculate_q_gamma_2d();
     // Apply this object's head tensor and Gamma-cell quadrature to the raw
     // pointer kernel. The caller supplies Y, weighted wing, layout and storage.
     void rewrite_eps_abf_space(
@@ -576,7 +575,8 @@ public:
         const std::complex<double> *weighted_wing, const int ifreq,
         const ArrayDesc &desc, const ArrayDesc &desc_y,
         const ArrayDesc &desc_wing, const ArrayDesc &desc_small,
-        const ArrayDesc &desc_cart);
+        const ArrayDesc &desc_cart,
+        bool match_bare_head = false);
     void cal_strict_2d_wc(const int ifreq, ArrayDesc &desc_nabf_nabf_opt, ArrayDesc &desc_body,
                           const matrix_m<std::complex<double>> &regular_coulomb_basis, const BlacsCtxtHandler *execution_grid = nullptr);
     void assign_chi0(matrix_m<std::complex<double>> &chi0_block,
