@@ -30,6 +30,7 @@ struct CorrelationPotentialSettings
     std::vector<cplxdb> resample_imagfreqs;
     bool spinor_pt = false;
     bool is_fd_matsubara = false;
+    double symmetry_degeneracy_tol_ha = 0.0;
 };
 
 Matz build_qsgw_correlation_potential(

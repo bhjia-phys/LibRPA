@@ -341,6 +341,10 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
                                             ? options.n_params_anacon
                                             : options.n_params_anacon_resample;
     settings.is_fd_matsubara = options.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA;
+    if (options.use_symmetry_exx == LIBRPA_SWITCH_ON ||
+        options.use_symmetry_gw == LIBRPA_SWITCH_ON ||
+        options.use_symmetry_rpa == LIBRPA_SWITCH_ON)
+        settings.symmetry_degeneracy_tol_ha = 1.0e-8;
 
     SpinKMatrixMap result;
     const int nk = live.get_n_kpoints();
