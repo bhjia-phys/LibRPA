@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -134,7 +135,6 @@ void validate_contract(
         throw std::invalid_argument(
             "QSGW correlation potential mode is invalid");
     }
-
     if (!settings.offdiag_zero_weights.empty())
     {
         if (settings.mode != CorrelationPotentialMode::ModeB)
@@ -155,6 +155,12 @@ void validate_contract(
                     "QSGW offdiag_zero_weights must be finite");
             }
         }
+    }
+    if (!std::isfinite(settings.symmetry_degeneracy_tol_ha) ||
+        settings.symmetry_degeneracy_tol_ha < 0.0)
+    {
+        throw std::invalid_argument(
+            "QSGW symmetry degeneracy tolerance must be finite and non-negative");
     }
 }
 
@@ -545,36 +551,109 @@ Matz build_active_correlation_potential(
     std::vector<bool> multiple(active);
     if (settings.spinor_pt && (active % 2 || dimension % 2 || meanfield.get_n_spinor() != 2))
         throw std::invalid_argument("QSGW PT doublets require a complete spinor window");
-    for (int i = 0; i < active; ++i)
+    if (settings.symmetry_degeneracy_tol_ha > 0.0)
     {
-        const double e = meanfield.get_eigenvals()[spin](kpoint, i);
-        energies[i] = e - fermi_energy;
-        // Lift only the energy roundoff of isolated PT doublets in a sorted
-        // spectrum. Do not infer PT from nonmagnetism or a small gap.
-        if (settings.spinor_pt && i % 2 == 1)
+        std::vector<int> order(active);
+        std::iota(order.begin(), order.end(), 0);
+        const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return energy(a) < energy(b); });
+        for (int start = 0; start < active;)
         {
-            const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
-            const double width = std::abs(e - energy(i - 1));
-            if (width <= 1.0e-10 && (i == 1 || energy(i - 1) - energy(i - 2) > 2 * width) &&
-                (i + 1 == dimension || energy(i + 1) - e > 2 * width) &&
-                levels.back().size() == 1 && levels.back().front() == i - 1)
+            int end = start + 1;
+            const double e_min = energy(order[start]);
+            while (end < active &&
+                   (same_level(energy(order[end]), e_min) ||
+                    energy(order[end]) - e_min <= settings.symmetry_degeneracy_tol_ha))
+                ++end;
+            const double e_max = energy(order[end - 1]);
+            const double width = e_max - e_min;
+            bool isolated = true;
+            if (end - start > 1 && !same_level(e_min, e_max))
             {
-                multiple[i] = multiple[i - 1] = true;
-                energies[i - 1] += 0.5 * (e - energy(i - 1));
-                levels.back().push_back(i);
-                continue;
+                if (start > 0 && e_min - energy(order[start - 1]) <= 2.0 * width)
+                    isolated = false;
+                if (end < active && energy(order[end]) - e_max <= 2.0 * width)
+                    isolated = false;
+                for (int j = active; j < dimension && isolated; ++j)
+                {
+                    const double ej = energy(j);
+                    if (ej >= e_min - 2.0 * width && ej <= e_max + 2.0 * width)
+                        isolated = false;
+                }
             }
+            if (end - start > 1 && isolated)
+            {
+                double sum = 0.0;
+                Level level;
+                level.reserve(end - start);
+                for (int pos = start; pos < end; ++pos)
+                {
+                    const int idx = order[pos];
+                    level.push_back(idx);
+                    multiple[idx] = true;
+                    sum += energy(idx);
+                }
+                const double mean_offset = sum / static_cast<double>(level.size()) - fermi_energy;
+                for (int idx : level) energies[idx] = mean_offset;
+                levels.push_back(std::move(level));
+            }
+            else
+            {
+                for (int pos = start; pos < end; ++pos)
+                {
+                    const int idx = order[pos];
+                    const double e = energy(idx);
+                    energies[idx] = e - fermi_energy;
+                    auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
+                    {
+                        return same_level(e, energy(level.front()));
+                    });
+                    if (it == levels.end())
+                        levels.push_back({idx});
+                    else
+                    {
+                        multiple[idx] = multiple[it->front()] = true;
+                        it->push_back(idx);
+                    }
+                }
+            }
+            start = end;
         }
-        auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
+    }
+    else
+    {
+        for (int i = 0; i < active; ++i)
         {
-            return same_level(e, meanfield.get_eigenvals()[spin](kpoint, level.front()));
-        });
-        if (it == levels.end())
-            levels.push_back({i});
-        else
-        {
-            multiple[i] = multiple[it->front()] = true;
-            it->push_back(i);
+            const double e = meanfield.get_eigenvals()[spin](kpoint, i);
+            energies[i] = e - fermi_energy;
+            // Lift only the energy roundoff of isolated PT doublets in a sorted
+            // spectrum. Do not infer PT from nonmagnetism or a small gap.
+            if (settings.spinor_pt && i % 2 == 1)
+            {
+                const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
+                const double width = std::abs(e - energy(i - 1));
+                if (width <= 1.0e-10 && (i == 1 || energy(i - 1) - energy(i - 2) > 2 * width) &&
+                    (i + 1 == dimension || energy(i + 1) - e > 2 * width) &&
+                    levels.back().size() == 1 && levels.back().front() == i - 1)
+                {
+                    multiple[i] = multiple[i - 1] = true;
+                    energies[i - 1] += 0.5 * (e - energy(i - 1));
+                    levels.back().push_back(i);
+                    continue;
+                }
+            }
+            auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
+            {
+                return same_level(e, meanfield.get_eigenvals()[spin](kpoint, level.front()));
+            });
+            if (it == levels.end())
+                levels.push_back({i});
+            else
+            {
+                multiple[i] = multiple[it->front()] = true;
+                it->push_back(i);
+            }
         }
     }
     if (levels.size() < static_cast<std::size_t>(active))

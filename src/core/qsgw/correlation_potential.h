@@ -37,6 +37,7 @@ struct CorrelationPotentialSettings
     // Empty (default) preserves the original per-block/per-element analytic continuation.
     // Diagonal level blocks (a == b) always retain energy-dependent continuation.
     std::vector<double> offdiag_zero_weights;
+    double symmetry_degeneracy_tol_ha = 0.0;
 };
 
 // Solve C_t2f^T w = 2 * w_tau so sum_f w_f H(i omega_f) algebraically cancels the

@@ -749,6 +749,75 @@ void test_minimax_zero_frequency_weights_recover_tau_integral()
     });
 }
 
+void test_symmetry_multiplet_roundoff_covariance()
+{
+    using namespace librpa_int;
+    MeanField mf(1, 1, 5, 5, 1);
+    mf.get_efermi() = 0.0;
+    // Isolated 2-fold doublet (width 5e-11 Ha) and 3-fold triplet (width 8e-11 Ha),
+    // far above the 64*eps machine-roundoff threshold yet well below 1e-8 Ha.
+    const double e[] = {-0.3, -0.3 + 5.0e-11, 0.4, 0.4 + 3.0e-11, 0.4 + 8.0e-11};
+    Matz a(5, 5, MAJOR::ROW), b(5, 5, MAJOR::ROW);
+    for (int i = 0; i < 5; ++i)
+    {
+        mf.get_eigenvals()[0](0, i) = e[i];
+        for (int j = 0; j < 5; ++j)
+        {
+            a(i, j) = cplxdb(0.004 * (i + j + 1), 0.001 * (i - j));
+            b(i, j) = cplxdb(0.002 * (i * j + 1), 0.002 * (j - i));
+        }
+    }
+    const std::vector<double> w{0.1, 0.4, 0.9, 1.8, 3.2, 5.0};
+    std::map<double, Matz> sigma;
+    for (double f : w)
+    {
+        Matz x(5, 5, MAJOR::ROW);
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 5; ++j)
+                x(i, j) = a(i, j) / cplxdb(-2.0, f) + b(i, j) / cplxdb(3.0, f);
+        sigma[f] = x;
+    }
+    Matz u(5, 5, MAJOR::ROW);
+    u.zero_out();
+    const double th = 0.63;
+    u(0, 0) = u(1, 1) = std::cos(th);
+    u(0, 1) = std::polar(std::sin(th), 0.41);
+    u(1, 0) = -std::conj(u(0, 1));
+    const double ph = 0.87;
+    u(2, 2) = std::cos(ph);
+    u(2, 3) = std::sin(ph);
+    u(3, 2) = -std::sin(ph);
+    u(3, 3) = std::cos(ph);
+    u(4, 4) = std::polar(1.0, 0.55);
+    std::map<double, Matz> rotated;
+    for (double f : w) rotated[f] = transpose(u, true) * sigma[f] * u;
+
+    CorrelationPotentialSettings sym_settings;
+    sym_settings.mode = CorrelationPotentialMode::ModeB;
+    sym_settings.symmetry_degeneracy_tol_ha = 1.0e-8;
+    const auto h = build_qsgw_correlation_potential(mf, w, sigma, 0, 0, sym_settings);
+    const auto g = build_qsgw_correlation_potential(mf, w, rotated, 0, 0, sym_settings);
+    const auto expected = transpose(u, true) * h * u;
+    for (int i = 0; i < 5; ++i)
+        for (int j = 0; j < 5; ++j) assert_close(g(i, j), expected(i, j), 1.0e-11);
+
+    // Distinct levels separated by 1e-6 Ha (> 1e-8 Ha) must NOT be merged.
+    MeanField mf_split(1, 1, 2, 2, 1);
+    mf_split.get_efermi() = 0.0;
+    mf_split.get_eigenvals()[0](0, 0) = -0.5;
+    mf_split.get_eigenvals()[0](0, 1) = -0.5 + 1.0e-6;
+    std::map<double, Matz> sigma_split;
+    for (double f : w)
+    {
+        Matz x(2, 2, MAJOR::ROW);
+        x(0, 0) = x(1, 1) = 0.03 / cplxdb(-2.0, f);
+        x(0, 1) = x(1, 0) = 0.01 / cplxdb(-2.0, f);
+        sigma_split[f] = x;
+    }
+    const auto h_split = build_qsgw_correlation_potential(mf_split, w, sigma_split, 0, 0, sym_settings);
+    assert_close(h_split(0, 1), -0.005, 1.0e-11);
+}
+
 int main()
 {
     test_minimax_zero_frequency_weights_recover_tau_integral();
@@ -775,6 +844,7 @@ int main()
         assert_close(vc(), -0.005);
     }
     test_degenerate_block_covariance();
+    test_symmetry_multiplet_roundoff_covariance();
     test_cut_avoids_unused_continuations();
     test_selected_methods_against_rational_matrix();
     test_ridge_selection_with_noisy_samples();
