@@ -152,6 +152,18 @@ int main(int argc, char **argv)
         reject_optics("qsgw_headwing_velocity = reference\n", "QSGW wings");
         reject_optics("qsgw_headwing_velocity = current_hr\nuse_2d_dielectric = true\n",
                       "requires use_2d_dielectric=false");
+        parse(path, "qsgw_update_hartree = false\nqsgw_mixer = pulay\nqsgw_mixing_beta = 0.75\n",
+              true, "qsgw");
+        require(driver::driver_params.qsgw_mixer == "pulay" &&
+                    driver::driver_params.qsgw_mixing_beta == 0.75,
+                "valid qsgw_mixer = pulay was not preserved");
+        bool rejected_mixer = false;
+        try { parse(path, "qsgw_update_hartree = false\nqsgw_mixer = bogus\n", true, "qsgw"); }
+        catch (const std::runtime_error &error)
+        {
+            rejected_mixer = std::string(error.what()).find("qsgw_mixer") != std::string::npos;
+        }
+        require(rejected_mixer, "invalid qsgw_mixer must be rejected explicitly");
         std::cout << "BACKEND_INPUT_TEST_PASS\n";
         return 0;
     }

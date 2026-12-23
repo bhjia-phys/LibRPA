@@ -478,9 +478,12 @@ struct DriverParams
     //! Experimental
     std::string qsgw_vxc_basis;
 
-    //! Fixed-basis Hamiltonian mixing (`none` or `linear`).
+    //! Fixed-basis Hamiltonian mixing (`none`, `linear` or `pulay`).
     //! After reading SCF input, `linear` is allowed only for one loaded k point
-    //! on a one-point full BvK mesh. Multi-k meshes automatically use `none`.
+    //! on a one-point full BvK mesh; multi-k meshes fall back to `none` for
+    //! `linear`. `pulay` applies fixed-basis DIIS on both single-k and multi-k
+    //! meshes with `qsgw_mixing_beta` as the residual damping factor, applying
+    //! the same real grid DIIS weights to the optional band-path channel.
     //! Band-path points do not affect this selection. A Gamma-only solid also
     //! enters the single-k branch; select `none` for a direct update there.
     //! @par Default
@@ -489,7 +492,7 @@ struct DriverParams
     //! Experimental
     std::string qsgw_mixer;
 
-    //! Linear Hamiltonian mixing fraction for the single-k SCF branch.
+    //! Hamiltonian mixing fraction (`linear` on single-k, or `pulay` damping).
     //! @par Default
     //! 0.2
     //! @par Status

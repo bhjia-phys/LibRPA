@@ -536,10 +536,13 @@ The public task input accepts the numerical in-plane area and auxiliary monopole
 After reading and validating the SCF data, the driver selects the mixing route
 from the global loaded SCF k-point count and full BvK mesh. The single-k route
 requires both one SCF k point and a full mesh product of 1; it permits the
-requested `qsgw_mixer = none` or `linear`. All other inputs use the periodic
-route and force effective `none` with beta 1, even if `linear` was requested.
-An IBZ containing one point from a larger full mesh therefore uses the
-periodic route. The log records requested/effective mixer, SCF count and mesh.
+requested `qsgw_mixer = none`, `linear` or `pulay`. Multi-k inputs force
+effective `none` with beta 1 when `linear` is requested (an IBZ containing one
+point from a larger full mesh therefore uses the periodic route), while
+`qsgw_mixer = pulay` runs fixed-basis Pulay/DIIS across all spins and k points
+with `qsgw_mixing_beta` as the residual damping factor and applies the same real
+grid DIIS weights to the optional band-path channel. The log records
+requested/effective mixer, SCF count and mesh.
 
 The default mixer remains `none`; selecting a single-k input does not enable
 mixing automatically. A single-k supercell mixing example is:
@@ -800,8 +803,8 @@ the former unshifted mode 1 and the previous mode-2 versions 6/7, cannot be
 silently reinterpreted under this numbering. Saved keep/shift settings must
 still match explicitly when a default
 has changed.
-This implementation supports `qsgw_mixer = none` and `linear`; adaptive
-automatic-mixing history requires the separate mixer-aware extension.
+This implementation supports `qsgw_mixer = none`, `linear` and `pulay`;
+restarting with `pulay` begins a fresh DIIS history from the restored state.
 
 For the saved payload, MPI restoration order and binary-format maintenance,
 see the [developer design notes](../develop/design.md#qsgw-iteration-state-and-checkpoints).

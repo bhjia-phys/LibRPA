@@ -793,8 +793,13 @@ void Task::run()
     // of a multi-k mesh must not enter the single-k supercell branch.
     const bool single_kpoint =
         reference.get_n_kpoints() == 1 && dataset->pbc.get_n_cells_bvk() == 1;
-    const std::string effective_mixer = single_kpoint ? controls_.qsgw_mixer : "none";
-    const double mixing_beta = effective_mixer == "linear" ? controls_.qsgw_mixing_beta : 1.0;
+    const std::string effective_mixer =
+        controls_.qsgw_mixer == "pulay"
+            ? "pulay"
+            : (single_kpoint ? controls_.qsgw_mixer : "none");
+    const double mixing_beta =
+        (effective_mixer == "linear" || effective_mixer == "pulay") ? controls_.qsgw_mixing_beta
+                                                                    : 1.0;
     if (dataset->comm_h.is_root())
         lib_printf(
             "QSGW mixing from SCF input: loaded_kpoints=%d mesh=%dx%dx%d requested=%s effective=%s "
@@ -1418,6 +1423,7 @@ void Task::run()
         collective_root_stage(dataset->comm_h, "QSGW entering Hartree projection",
                               [&] { install_hartree(std::move(mesh)); });
     }
+    FixedBasisPulayMixer pulay_mixer(mixing_beta);
     for (int iteration = starting_iteration + 1; iteration <= controls_.qsgw_max_iter; ++iteration)
     {
         completed_iterations = iteration;
@@ -1563,10 +1569,68 @@ void Task::run()
                 const auto residual = measure_spin_k_hamiltonian_residual(raw, current_hamiltonian);
                 residual_l2 = residual.l2;
                 residual_max = residual.maximum;
-                mixed_hamiltonian = mix_spin_k_hamiltonian(current_hamiltonian, raw, mixing_beta);
-                if (compute_band)
-                    mixed_band_hamiltonian =
-                        mix_spin_k_hamiltonian(current_band_hamiltonian, raw_band, mixing_beta);
+                if (effective_mixer == "pulay")
+                {
+                    if (controls_.qsgw_update_hartree && inner)
+                    {
+                        const auto subtract_map = [](const SpinKMatrixMap& a, const SpinKMatrixMap& b)
+                        {
+                            SpinKMatrixMap out;
+                            for (const auto& [s, by_k] : a)
+                                for (const auto& [k, m] : by_k)
+                                {
+                                    const auto& bm = b.at(s).at(k);
+                                    Matz diff(m.nr(), m.nc(), m.major());
+                                    for (int r = 0; r < m.nr(); ++r)
+                                        for (int c = 0; c < m.nc(); ++c)
+                                            diff(r, c) = m(r, c) - bm(r, c);
+                                    out[s][k] = std::move(diff);
+                                }
+                            return out;
+                        };
+                        const auto add_map = [](SpinKMatrixMap& a, const SpinKMatrixMap& b)
+                        {
+                            for (auto& [s, by_k] : a)
+                                for (auto& [k, m] : by_k)
+                                {
+                                    const auto& bm = b.at(s).at(k);
+                                    for (int r = 0; r < m.nr(); ++r)
+                                        for (int c = 0; c < m.nc(); ++c) m(r, c) += bm(r, c);
+                                }
+                        };
+                        const auto in_xc = subtract_map(current_hamiltonian, delta_hartree);
+                        const auto raw_xc = subtract_map(raw, delta_hartree);
+                        SpinKMatrixMap in_band_xc, raw_band_xc;
+                        if (compute_band)
+                        {
+                            in_band_xc = subtract_map(current_band_hamiltonian, delta_hartree_band);
+                            raw_band_xc = subtract_map(raw_band, delta_hartree_band);
+                        }
+                        mixed_hamiltonian = pulay_mixer.advance(
+                            in_xc, raw_xc,
+                            compute_band ? &in_band_xc : nullptr,
+                            compute_band ? &raw_band_xc : nullptr,
+                            compute_band ? &mixed_band_hamiltonian : nullptr);
+                        add_map(mixed_hamiltonian, delta_hartree);
+                        if (compute_band) add_map(mixed_band_hamiltonian, delta_hartree_band);
+                    }
+                    else
+                    {
+                        mixed_hamiltonian = pulay_mixer.advance(
+                            current_hamiltonian, raw,
+                            compute_band ? &current_band_hamiltonian : nullptr,
+                            compute_band ? &raw_band : nullptr,
+                            compute_band ? &mixed_band_hamiltonian : nullptr);
+                    }
+                }
+                else
+                {
+                    mixed_hamiltonian =
+                        mix_spin_k_hamiltonian(current_hamiltonian, raw, mixing_beta);
+                    if (compute_band)
+                        mixed_band_hamiltonian =
+                            mix_spin_k_hamiltonian(current_band_hamiltonian, raw_band, mixing_beta);
+                }
                 if (apply_cut)
                 {
                     mixed_hamiltonian = apply_hamiltonian_cut(

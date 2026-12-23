@@ -397,21 +397,23 @@ blocks:
       Independent-grid head/wing and Hartree updates are not supported.
       Mixing is selected after SCF input validation. The single-k route needs
       global loaded SCF count 1 and full BvK mesh product 1 and permits
-      requested `none` or `linear`. Other meshes force effective `none` with
-      beta 1, even if `linear` was requested; a one-point IBZ from a larger
-      mesh uses this periodic route. The log records requested/effective
-      mixer, SCF count and mesh. The mixer default stays `none`; single-k
-      `linear` uses `qsgw_mixing_beta` (default 0.2), with beta 1 giving direct
-      updates. Band-path presence/count is independent, and grid/path use the
-      same effective beta. This input convention does not detect physical
-      isolation: Gamma-only solids also enter the single-k route and can use
-      `none`. Geometry, Coulomb and head/wing are unchanged. Remove obsolete
-      `qsgw_system_type` from inputs. Existing checkpoint effective-beta checks
-      retain the format: old single-k molecular restarts need the same mixer
-      and beta, without a type setting; periodic-route checkpoints with
-      effective beta below 1 cannot continue, while effective-beta-1 checkpoints
-      remain compatible. Adaptive automatic mixing belongs to a separate
-      branch; this implementation supports only `none` and `linear`.
+      requested `none`, `linear` or `pulay`. Other meshes force effective `none`
+      with beta 1 when `linear` is requested; a one-point IBZ from a larger mesh
+      uses this periodic route. `pulay` activates multi-k fixed-basis DIIS using
+      `qsgw_mixing_beta` as the residual damping factor and applies the same real
+      grid weights to the optional band-path channel. The log records
+      requested/effective mixer, SCF count and mesh. The mixer default stays
+      `none`; single-k `linear` uses `qsgw_mixing_beta` (default 0.2), with
+      beta 1 giving direct updates. Band-path presence/count is independent, and
+      grid/path use the same effective beta. This input convention does not
+      detect physical isolation: Gamma-only solids also enter the single-k route
+      and can use `none`. Geometry, Coulomb and head/wing are unchanged. Remove
+      obsolete `qsgw_system_type` from inputs. Existing checkpoint
+      effective-beta checks retain the format: old single-k molecular restarts
+      need the same mixer and beta, without a type setting; periodic-route
+      checkpoints with effective beta below 1 cannot continue under `linear`,
+      while effective-beta-1 checkpoints remain compatible. Restarting under
+      `pulay` starts a fresh DIIS history from the restored state.
       Full Vxc matrices are read directly using the producer's spin and
       k-point filenames under `input_dir`. Standard ABACUS `out_mat_xc`
       output is already in the initial KS-state basis, so the default

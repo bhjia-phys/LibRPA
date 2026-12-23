@@ -276,7 +276,8 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                 !std::isfinite(input.qsgw_cut_shift_ha) ||
                 !std::isfinite(input.qsgw_convergence_tolerance_ev) ||
                 input.qsgw_convergence_tolerance_ev <= 0.0 ||
-                (input.qsgw_mixer != "none" && input.qsgw_mixer != "linear") ||
+                (input.qsgw_mixer != "none" && input.qsgw_mixer != "linear" &&
+                 input.qsgw_mixer != "pulay") ||
                 !(input.qsgw_mixing_beta > 0.0 && input.qsgw_mixing_beta <= 1.0) ||
                 (input.qsgw_headwing_velocity != "reference" &&
                  input.qsgw_headwing_velocity != "rotate_reference" &&

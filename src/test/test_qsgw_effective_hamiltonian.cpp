@@ -13,6 +13,7 @@
 
 #include "../core/qsgw/checkpoint.h"
 #include "../core/qsgw/effective_hamiltonian.h"
+#include "../core/qsgw/hamiltonian_mixing.h"
 
 using librpa_int::cplxdb;
 using librpa_int::Matz;
@@ -297,6 +298,145 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
 #endif
 }
 
+void test_fixed_basis_pulay_mixer()
+{
+    using librpa_int::qsgw::FixedBasisPulayMixer;
+    using librpa_int::qsgw::measure_spin_k_hamiltonian_residual;
+    using librpa_int::qsgw::mix_spin_k_hamiltonian;
+
+    // Multi-k Hermitian fixed-point problem with spectral radius 0.68
+    // mirroring the slow geometric decay of unmixed 2D QSGW, plus a band path.
+    const auto make_hermitian3 = [](double d0, double d1, double d2, cplxdb a01, cplxdb a02, cplxdb a12)
+    {
+        Matz m(3, 3, librpa_int::MAJOR::ROW);
+        m(0, 0) = d0;
+        m(1, 1) = d1;
+        m(2, 2) = d2;
+        m(0, 1) = a01;
+        m(1, 0) = std::conj(a01);
+        m(0, 2) = a02;
+        m(2, 0) = std::conj(a02);
+        m(1, 2) = a12;
+        m(2, 1) = std::conj(a12);
+        return m;
+    };
+
+    SpinKMatrixMap target_grid, init_grid, target_band, init_band;
+    for (int s = 0; s < 2; ++s)
+    {
+        for (int k = 0; k < 3; ++k)
+        {
+            const double p = 0.25 * (s + 1) + 0.1 * k;
+            target_grid[s][k] = make_hermitian3(
+                -0.8 + p, 0.3 + 0.5 * p, 1.1 - 0.2 * p,
+                {0.08 * (k + 1), -0.05 * (s + 1)},
+                {-0.04, 0.06 * (k + 1)},
+                {0.03 * (s + 1), 0.02 * (k + 1)});
+            init_grid[s][k] = make_hermitian3(
+                -0.5 + p, 0.7 + 0.5 * p, 0.6 - 0.2 * p,
+                {0.25, 0.15}, {-0.15, -0.08}, {-0.12, 0.09});
+        }
+        for (int k = 0; k < 2; ++k)
+        {
+            const double p = 0.15 * (s + 1) + 0.2 * k;
+            target_band[s][k] = make_hermitian3(
+                -0.6 + p, 0.4 + p, 0.9 - p,
+                {0.05, 0.07 * (k + 1)}, {-0.03, 0.04}, {0.06, -0.02});
+            init_band[s][k] = make_hermitian3(
+                -0.2 + p, 0.9 + p, 0.4 - p,
+                {-0.18, 0.11}, {0.09, -0.14}, {0.10, 0.05});
+        }
+    }
+
+    // Contraction F(H) = H* + Lambda(H - H*) with distinct real eigenvalues
+    // {0.68, 0.42, -0.25} across diagonal and off-diagonal modes.
+    const auto apply_map = [](const SpinKMatrixMap& h, const SpinKMatrixMap& h_star)
+    {
+        SpinKMatrixMap out;
+        for (const auto& [s, by_k] : h)
+        {
+            for (const auto& [k, m] : by_k)
+            {
+                const auto& star = h_star.at(s).at(k);
+                Matz res(3, 3, librpa_int::MAJOR::ROW);
+                for (int r = 0; r < 3; ++r)
+                {
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const double lam = (r == c) ? (r == 0 ? 0.68 : (r == 1 ? 0.42 : -0.25))
+                                                    : 0.61;
+                        res(r, c) = star(r, c) + lam * (m(r, c) - star(r, c));
+                    }
+                }
+                out[s][k] = std::move(res);
+            }
+        }
+        return out;
+    };
+
+    // Count Picard iterations needed to reach residual < 1e-8.
+    SpinKMatrixMap picard = init_grid;
+    int picard_iters = 0;
+    for (int it = 1; it <= 60; ++it)
+    {
+        const auto raw = apply_map(picard, target_grid);
+        if (measure_spin_k_hamiltonian_residual(raw, picard).maximum < 1.0e-8)
+        {
+            picard_iters = it;
+            break;
+        }
+        picard = mix_spin_k_hamiltonian(picard, raw, 1.0);
+    }
+    assert(picard_iters > 25);
+
+    // Pulay/DIIS with beta=0.8 must converge far faster to the exact same fixed point
+    // on both grid and band channels, maintaining exact Hermiticity at every step.
+    FixedBasisPulayMixer pulay(0.8, 6);
+    SpinKMatrixMap cur_grid = init_grid;
+    SpinKMatrixMap cur_band = init_band;
+    int pulay_iters = 0;
+    for (int it = 1; it <= 20; ++it)
+    {
+        const auto raw_grid = apply_map(cur_grid, target_grid);
+        const auto raw_band = apply_map(cur_band, target_band);
+        const double res_max = measure_spin_k_hamiltonian_residual(raw_grid, cur_grid).maximum;
+        SpinKMatrixMap next_band;
+        cur_grid = pulay.advance(cur_grid, raw_grid, &cur_band, &raw_band, &next_band);
+        cur_band = std::move(next_band);
+        for (const auto* map_ptr : {&cur_grid, &cur_band})
+        {
+            for (const auto& [s, by_k] : *map_ptr)
+                for (const auto& [k, m] : by_k)
+                    for (int r = 0; r < 3; ++r)
+                    {
+                        assert(m(r, r).imag() == 0.0);
+                        for (int c = r + 1; c < 3; ++c)
+                            assert_close(m(r, c), std::conj(m(c, r)), 1.0e-15);
+                    }
+        }
+        if (res_max < 1.0e-8)
+        {
+            pulay_iters = it;
+            break;
+        }
+    }
+    assert(pulay_iters > 0 && pulay_iters <= 8);
+    assert(measure_spin_k_hamiltonian_residual(cur_grid, target_grid).maximum < 1.0e-10);
+    assert(measure_spin_k_hamiltonian_residual(cur_band, target_band).maximum < 1.0e-10);
+
+    // Residual blowup must reset history cleanly.
+    SpinKMatrixMap blown = target_grid;
+    blown[0][0](0, 0) += 50.0;
+    pulay.advance(target_grid, blown);
+    assert(pulay.history_size() == 1);
+    assert(pulay.last_weights().size() == 1 && std::abs(pulay.last_weights()[0] - 1.0) < 1.0e-15);
+
+    // Invalid beta and partial band arguments must be rejected.
+    assert(!exception_message([&] { FixedBasisPulayMixer invalid(0.0); }).empty());
+    assert(!exception_message([&] { FixedBasisPulayMixer invalid(1.5); }).empty());
+    assert(!exception_message([&] { pulay.advance(init_grid, target_grid, &init_band); }).empty());
+}
+
 }  // namespace
 
 int main()
@@ -306,6 +446,7 @@ int main()
     test_reference_hamiltonian_is_the_initial_eigenvalue_diagonal();
     test_nonzero_hartree_feedback_and_qp_subtraction();
     test_hartree_restart_preserves_dft_reference_and_live_operator();
+    test_fixed_basis_pulay_mixer();
     std::cout << "test_qsgw_effective_hamiltonian: all tests passed\n";
     return 0;
 }

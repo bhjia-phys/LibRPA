@@ -451,8 +451,9 @@ static void validate_input_parameters()
                 "qsgw_update_hartree requires prefix_lri_coeff_hartree with unwrapped physical translations");
         if (params.qsgw_vxc_basis != "state" && params.qsgw_vxc_basis != "nao")
             throw std::runtime_error("qsgw_vxc_basis must be state or nao");
-        if (params.qsgw_mixer != "none" && params.qsgw_mixer != "linear")
-            throw std::runtime_error("qsgw_mixer must be none or linear");
+        if (params.qsgw_mixer != "none" && params.qsgw_mixer != "linear" &&
+            params.qsgw_mixer != "pulay")
+            throw std::runtime_error("qsgw_mixer must be none, linear or pulay");
         if (!(params.qsgw_mixing_beta > 0.0 &&
               params.qsgw_mixing_beta <= 1.0) ||
             !std::isfinite(params.qsgw_mixing_beta))
