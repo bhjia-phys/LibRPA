@@ -134,6 +134,28 @@ void validate_contract(
         throw std::invalid_argument(
             "QSGW correlation potential mode is invalid");
     }
+
+    if (!settings.offdiag_zero_weights.empty())
+    {
+        if (settings.mode != CorrelationPotentialMode::ModeB)
+        {
+            throw std::invalid_argument(
+                "QSGW offdiag_zero_weights is only valid for ModeB");
+        }
+        if (settings.offdiag_zero_weights.size() != source_frequencies.size())
+        {
+            throw std::invalid_argument(
+                "QSGW offdiag_zero_weights size must match source_frequencies");
+        }
+        for (const double weight : settings.offdiag_zero_weights)
+        {
+            if (!std::isfinite(weight))
+            {
+                throw std::invalid_argument(
+                    "QSGW offdiag_zero_weights must be finite");
+            }
+        }
+    }
 }
 
 std::unique_ptr<AnalyCont> fit_channel(const std::vector<cplxdb>& source_points,
@@ -280,12 +302,35 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
                      const std::vector<const Matz*>& matrices,
                      const CorrelationPotentialSettings& settings)
 {
+    const bool use_linear_zero =
+        settings.mode == CorrelationPotentialMode::ModeB &&
+        !settings.offdiag_zero_weights.empty();
     for (std::size_t a = 0; a < levels.size(); ++a)
         for (std::size_t b = a; b < levels.size(); ++b)
         {
             const auto& rows = levels[a];
             const auto& cols = levels[b];
             if (rows.size() == 1 && cols.size() == 1) continue;
+            if (a != b && use_linear_zero)
+            {
+                for (const int row : rows)
+                    for (const int col : cols)
+                    {
+                        cplxdb value{0.0, 0.0};
+                        for (std::size_t f = 0; f < matrices.size(); ++f)
+                        {
+                            const cplxdb herm =
+                                0.5 * ((*matrices[f])(row, col) + std::conj((*matrices[f])(col, row)));
+                            value += settings.offdiag_zero_weights[f] * herm;
+                        }
+                        if (!finite_complex(value))
+                            throw std::runtime_error(
+                                "QSGW linear zero-frequency staticization produced non-finite data");
+                        result(row, col) = value;
+                        result(col, row) = std::conj(value);
+                    }
+                continue;
+            }
             const bool at_zero = a != b && settings.mode == CorrelationPotentialMode::ModeB;
             const double left = at_zero ? 0.0 : energies[rows.front()];
             const double right = at_zero ? 0.0 : energies[cols.front()];
@@ -304,6 +349,160 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
 }
 
 }  // namespace
+
+std::vector<double> compute_minimax_zero_frequency_weights(const TFGrids& tfg)
+{
+    if (tfg.get_grid_type() != LIBRPA_TFGRID_MINIMAX || !tfg.has_time_grids())
+    {
+        throw std::invalid_argument(
+            "QSGW minimax zero-frequency weights require a minimax grid with time nodes");
+    }
+    const std::size_t n = tfg.get_n_grids();
+    const auto time_weights = tfg.get_time_weights();
+    const auto& cmat = tfg.get_costrans_t2f();
+    if (n < 2 || time_weights.size() != n || static_cast<std::size_t>(cmat.nr) != n ||
+        static_cast<std::size_t>(cmat.nc) != n)
+    {
+        throw std::invalid_argument(
+            "QSGW minimax zero-frequency weights received malformed transform dimensions");
+    }
+
+    // Solve C^T w = 2 * w_tau in extended precision with partial pivoting.
+    std::vector<std::vector<long double>> a(n, std::vector<long double>(n, 0.0L));
+    std::vector<long double> b(n, 0.0L);
+    long double rhs_scale = 0.0L;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        if (!std::isfinite(time_weights[i]))
+            throw std::invalid_argument("QSGW minimax time weight is non-finite");
+        b[i] = 2.0L * static_cast<long double>(time_weights[i]);
+        rhs_scale = std::max(rhs_scale, std::abs(b[i]));
+        for (std::size_t j = 0; j < n; ++j)
+        {
+            const double entry = cmat(static_cast<int>(j), static_cast<int>(i));
+            if (!std::isfinite(entry))
+                throw std::invalid_argument("QSGW minimax cosine transform is non-finite");
+            a[i][j] = static_cast<long double>(entry);
+        }
+    }
+    const auto a_orig = a;
+    const auto b_orig = b;
+
+    for (std::size_t k = 0; k < n; ++k)
+    {
+        std::size_t pivot = k;
+        long double best = std::abs(a[k][k]);
+        for (std::size_t i = k + 1; i < n; ++i)
+        {
+            const long double cand = std::abs(a[i][k]);
+            if (cand > best)
+            {
+                best = cand;
+                pivot = i;
+            }
+        }
+        if (!(best > 1.0e-28L))
+            throw std::runtime_error("QSGW minimax cosine transform is numerically singular");
+        if (pivot != k)
+        {
+            std::swap(a[k], a[pivot]);
+            std::swap(b[k], b[pivot]);
+        }
+        for (std::size_t i = k + 1; i < n; ++i)
+        {
+            const long double factor = a[i][k] / a[k][k];
+            a[i][k] = 0.0L;
+            for (std::size_t j = k + 1; j < n; ++j) a[i][j] -= factor * a[k][j];
+            b[i] -= factor * b[k];
+        }
+    }
+
+    std::vector<long double> x(n, 0.0L);
+    for (std::size_t ii = n; ii-- > 0;)
+    {
+        long double sum = b[ii];
+        for (std::size_t j = ii + 1; j < n; ++j) sum -= a[ii][j] * x[j];
+        if (!(std::abs(a[ii][ii]) > 1.0e-28L))
+            throw std::runtime_error("QSGW minimax cosine transform back-substitution failed");
+        x[ii] = sum / a[ii][ii];
+    }
+
+    long double max_residual = 0.0L;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        long double lhs = 0.0L;
+        for (std::size_t j = 0; j < n; ++j) lhs += a_orig[i][j] * x[j];
+        max_residual = std::max(max_residual, std::abs(lhs - b_orig[i]));
+    }
+    if (!std::isfinite(static_cast<double>(max_residual)) ||
+        max_residual > 1.0e-10L * std::max(1.0L, rhs_scale))
+    {
+        throw std::runtime_error(
+            "QSGW minimax cosine transform inversion residual exceeded tolerance");
+    }
+
+    std::vector<double> weights(n);
+    double l1 = 0.0;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        weights[i] = static_cast<double>(x[i]);
+        if (!std::isfinite(weights[i]))
+            throw std::runtime_error("QSGW minimax zero-frequency weight is non-finite");
+        l1 += std::abs(weights[i]);
+    }
+    if (!std::isfinite(l1) || l1 > 20.0)
+    {
+        throw std::runtime_error(
+            "QSGW minimax zero-frequency weights are ill-conditioned");
+    }
+    return weights;
+}
+
+std::vector<double> compute_even_lagrange_zero_weights(
+    const std::vector<double>& source_frequencies)
+{
+    const std::size_t n = source_frequencies.size();
+    if (n < 2)
+    {
+        throw std::invalid_argument(
+            "QSGW even Lagrange zero-frequency weights require at least two frequencies");
+    }
+    double prev = 0.0;
+    for (const double freq : source_frequencies)
+    {
+        if (!std::isfinite(freq) || freq <= prev)
+        {
+            throw std::invalid_argument(
+                "QSGW even Lagrange frequencies must be finite, positive, and strictly increasing");
+        }
+        prev = freq;
+    }
+    std::vector<double> weights(n);
+    double l1 = 0.0;
+    for (std::size_t j = 0; j < n; ++j)
+    {
+        const long double zj = static_cast<long double>(source_frequencies[j]) *
+                               static_cast<long double>(source_frequencies[j]);
+        long double prod = 1.0L;
+        for (std::size_t l = 0; l < n; ++l)
+        {
+            if (l == j) continue;
+            const long double zl = static_cast<long double>(source_frequencies[l]) *
+                                   static_cast<long double>(source_frequencies[l]);
+            prod *= zl / (zl - zj);
+        }
+        weights[j] = static_cast<double>(prod);
+        if (!std::isfinite(weights[j]))
+            throw std::runtime_error("QSGW even Lagrange zero-frequency weight is non-finite");
+        l1 += std::abs(weights[j]);
+    }
+    if (!std::isfinite(l1) || l1 > 20.0)
+    {
+        throw std::runtime_error(
+            "QSGW even Lagrange zero-frequency weights are ill-conditioned");
+    }
+    return weights;
+}
 
 Matz build_qsgw_correlation_potential(
     const MeanField& meanfield,
@@ -392,6 +591,23 @@ Matz build_active_correlation_potential(
         for (int column = row + 1; column < active; ++column)
         {
             if (multiple[column]) continue;
+            if (settings.mode == CorrelationPotentialMode::ModeB &&
+                !settings.offdiag_zero_weights.empty())
+            {
+                cplxdb value{0.0, 0.0};
+                for (std::size_t f = 0; f < source_matrices.size(); ++f)
+                {
+                    const cplxdb herm = 0.5 * ((*source_matrices[f])(row, column) +
+                                               std::conj((*source_matrices[f])(column, row)));
+                    value += settings.offdiag_zero_weights[f] * herm;
+                }
+                if (!finite_complex(value))
+                    throw std::runtime_error(
+                        "QSGW linear zero-frequency staticization produced non-finite data");
+                result(row, column) = value;
+                result(column, row) = std::conj(value);
+                continue;
+            }
             // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
             // Reuse each fit only at the energies required by the static potential.
             const auto forward_pade =

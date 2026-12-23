@@ -5,6 +5,7 @@
 
 #include "../../math/matrix_m.h"
 #include "../meanfield.h"
+#include "../timefreq.h"
 #include "librpa_enums.h"
 
 namespace librpa_int
@@ -29,7 +30,23 @@ struct CorrelationPotentialSettings
     int n_params_anacon_resample = -1;
     std::vector<cplxdb> resample_imagfreqs;
     bool spinor_pt = false;
+    // Optional real scalar weights applied to the Hermitian part
+    //   H(i omega_f) = 0.5 * (Sigma(i omega_f) + Sigma(i omega_f)^dagger)
+    // for distinct-level off-diagonal blocks (a != b) in Mode B:
+    //   V_c(a, b) = sum_f w_f * H_{a, b}(i omega_f).
+    // Empty (default) preserves the original per-block/per-element analytic continuation.
+    // Diagonal level blocks (a == b) always retain energy-dependent continuation.
+    std::vector<double> offdiag_zero_weights;
 };
+
+// Solve C_t2f^T w = 2 * w_tau so sum_f w_f H(i omega_f) algebraically cancels the
+// GreenX cosine transform matrix and recovers 2 * sum_n w_tau_n Sigma_c^cos(tau_n).
+std::vector<double> compute_minimax_zero_frequency_weights(const TFGrids& tfg);
+
+// Even-frequency Lagrange weights in x = omega^2 at x = 0:
+//   w_j = prod_{l != j} omega_l^2 / (omega_l^2 - omega_j^2).
+std::vector<double> compute_even_lagrange_zero_weights(
+    const std::vector<double>& source_frequencies);
 
 Matz build_qsgw_correlation_potential(
     const MeanField& meanfield,

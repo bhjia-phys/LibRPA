@@ -12,12 +12,16 @@
 
 #include "../core/analycont.h"
 #include "../core/qsgw/correlation_potential.h"
+#include "../core/timefreq.h"
 
 using librpa_int::AnalyContPade;
 using librpa_int::cplxdb;
 using librpa_int::Matz;
 using librpa_int::MeanField;
+using librpa_int::TFGrids;
 using librpa_int::qsgw::build_qsgw_correlation_potential;
+using librpa_int::qsgw::compute_even_lagrange_zero_weights;
+using librpa_int::qsgw::compute_minimax_zero_frequency_weights;
 using librpa_int::qsgw::CorrelationPotentialMode;
 using librpa_int::qsgw::CorrelationPotentialSettings;
 
@@ -544,8 +548,210 @@ void test_degenerate_block_covariance()
     }
 }
 
+void test_minimax_zero_frequency_weights_recover_tau_integral()
+{
+    TFGrids tfg(16);
+    tfg.generate_minimax(0.0114, 25.0);
+    const auto weights = compute_minimax_zero_frequency_weights(tfg);
+    const auto freqs = tfg.get_freq_nodes();
+    const auto taus = tfg.get_time_nodes();
+    const auto wtaus = tfg.get_time_weights();
+    const auto& cmat = tfg.get_costrans_t2f();
+    const auto& smat = tfg.get_sintrans_t2f();
+    assert(weights.size() == 16);
+
+    double l1 = 0.0;
+    for (double w : weights) l1 += std::abs(w);
+    assert(l1 > 1.0 && l1 < 5.0);
+
+    // Exact pole self-energy in imaginary time transformed via actual GreenX C/S matrices.
+    const std::vector<double> poles{0.035, 0.12, 0.75, 3.2};
+    for (const double eps : poles)
+    {
+        double tau_integral = 0.0;
+        std::vector<double> ft(16);
+        for (int n = 0; n < 16; ++n)
+        {
+            ft[n] = -0.5 * std::exp(-eps * taus[n]);
+            tau_integral += 2.0 * wtaus[n] * ft[n];
+        }
+        double recovered = 0.0;
+        for (int m = 0; m < 16; ++m)
+        {
+            double hm = 0.0;
+            for (int n = 0; n < 16; ++n) hm += cmat(m, n) * ft[n];
+            recovered += weights[m] * hm;
+        }
+        assert(std::abs(recovered - tau_integral) < 1.0e-12 * std::abs(tau_integral));
+        const double exact = -1.0 / eps;
+        assert(std::abs(recovered - exact) < 1.0e-6 * std::abs(exact));
+    }
+
+    // Verify full 4-band spinor PT-doublet covariance under mirror-plane rank-2 + 1e-14 noise,
+    // random U(2) rotations, and antiunitary time reversal T: Sigma(-k, iw) = J Sigma(k, iw)^T J^dagger.
+    MeanField mf(1, 1, 4, 2, 2);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = -0.50;
+    mf.get_eigenvals()[0](0, 1) = -0.50 + 1.0e-12;
+    mf.get_eigenvals()[0](0, 2) = 0.40;
+    mf.get_eigenvals()[0](0, 3) = 0.40 + 2.0e-12;
+
+    std::map<double, Matz> sigma_k;
+    for (int m = 0; m < 16; ++m)
+    {
+        Matz mat(4, 4, librpa_int::MAJOR::ROW);
+        mat.zero_out();
+        const auto pole_ha = [&](double eps) -> std::pair<double, double>
+        {
+            double h = 0.0, a = 0.0;
+            for (int n = 0; n < 16; ++n)
+            {
+                const double ft = -0.5 * std::exp(-eps * taus[n]);
+                h += cmat(m, n) * ft;
+                a += smat(m, n) * ft;
+            }
+            return {h, a};
+        };
+        const auto add_block = [&](int r, int c, cplxdb res, double eps)
+        {
+            const auto [h, a] = pole_ha(eps);
+            const cplxdb h_rc = res * h;
+            const cplxdb a_rc = res * a;
+            mat(r, c) += h_rc + cplxdb(0.0, 1.0) * a_rc;
+            if (r != c) mat(c, r) += std::conj(h_rc) + cplxdb(0.0, 1.0) * std::conj(a_rc);
+        };
+        // Diagonal 2x2 doublets
+        add_block(0, 0, cplxdb(0.4, 0.0), 0.8);
+        add_block(1, 1, cplxdb(0.4, 0.0), 0.8);
+        add_block(2, 2, cplxdb(0.35, 0.0), 0.9);
+        add_block(3, 3, cplxdb(0.35, 0.0), 0.9);
+        // Mirror-plane rank-2 off-diagonal block with genuinely complex residues
+        // plus 1e-14 mirror-forbidden noise
+        add_block(0, 2, cplxdb(0.02, 0.017), 0.05);
+        add_block(0, 2, cplxdb(0.15, -0.09), 0.60);
+        add_block(1, 3, cplxdb(0.015, -0.011), 0.06);
+        add_block(1, 3, cplxdb(0.12, 0.07), 0.70);
+        const double noise = 1.5e-14 * ((m % 3) - 1.0);
+        mat(0, 3) += cplxdb(noise, -0.7 * noise);
+        mat(3, 0) += cplxdb(noise, 0.7 * noise);
+        mat(1, 2) += cplxdb(-0.8 * noise, 0.5 * noise);
+        mat(2, 1) += cplxdb(-0.8 * noise, -0.5 * noise);
+        sigma_k.emplace(freqs[m], std::move(mat));
+    }
+
+    // Construct unitary rotation U = diag(Ua, Ub) and time-reversed partner Sigma(-k, iw) = U^dagger Sigma^T U
+    Matz u(4, 4, librpa_int::MAJOR::ROW);
+    u.zero_out();
+    const double th1 = 0.63, th2 = 1.11;
+    u(0, 0) = std::cos(th1);
+    u(0, 1) = std::polar(std::sin(th1), 0.42);
+    u(1, 0) = -std::conj(u(0, 1));
+    u(1, 1) = std::cos(th1);
+    u(2, 2) = std::cos(th2);
+    u(2, 3) = std::polar(std::sin(th2), -0.87);
+    u(3, 2) = -std::conj(u(2, 3));
+    u(3, 3) = std::cos(th2);
+
+    std::map<double, Matz> sigma_rot, sigma_tr;
+    for (const double f : freqs)
+    {
+        const auto& sk = sigma_k.at(f);
+        sigma_rot.emplace(f, transpose(u, true) * sk * u);
+        Matz tr(4, 4, librpa_int::MAJOR::ROW);
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) tr(r, c) = sk(c, r);
+        sigma_tr.emplace(f, transpose(u, true) * tr * u);
+    }
+
+    CorrelationPotentialSettings s_lin;
+    s_lin.mode = CorrelationPotentialMode::ModeB;
+    s_lin.spinor_pt = true;
+    s_lin.offdiag_zero_weights = weights;
+
+    CorrelationPotentialSettings s_def;
+    s_def.mode = CorrelationPotentialMode::ModeB;
+    s_def.spinor_pt = true;
+
+    const auto vc_k = build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, s_lin);
+    const auto vc_rot = build_qsgw_correlation_potential(mf, freqs, sigma_rot, 0, 0, s_lin);
+    const auto vc_tr = build_qsgw_correlation_potential(mf, freqs, sigma_tr, 0, 0, s_lin);
+    const auto vc_def = build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, s_def);
+
+    const auto exp_rot = transpose(u, true) * vc_k * u;
+    Matz vc_k_conj(4, 4, librpa_int::MAJOR::ROW);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) vc_k_conj(r, c) = std::conj(vc_k(r, c));
+    const auto exp_tr = transpose(u, true) * vc_k_conj * u;
+
+    assert(std::abs(vc_k(0, 2).imag()) > 1.0e-2);
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            assert_close(vc_k(r, c), std::conj(vc_k(c, r)), 1.0e-15);
+            assert_close(vc_rot(r, c), exp_rot(r, c), 1.0e-13);
+            assert_close(vc_tr(r, c), exp_tr(r, c), 1.0e-13);
+            // Diagonal 2x2 doublet blocks must match default energy-dependent continuation exactly.
+            if ((r / 2) == (c / 2))
+                assert_close(vc_k(r, c), vc_def(r, c), 1.0e-15);
+        }
+    }
+
+    // Mixed 1x1 singleton + 2x2 doublet test
+    MeanField mf_mix(1, 1, 3, 3, 1);
+    mf_mix.get_efermi() = 0.0;
+    mf_mix.get_eigenvals()[0](0, 0) = -0.6;
+    mf_mix.get_eigenvals()[0](0, 1) = 0.2;
+    mf_mix.get_eigenvals()[0](0, 2) = 0.7;
+    std::map<double, Matz> sig_mix;
+    for (int m = 0; m < 16; ++m)
+    {
+        Matz mat(3, 3, librpa_int::MAJOR::ROW);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                mat(r, c) = sigma_k.at(freqs[m])(r, c);
+        sig_mix.emplace(freqs[m], std::move(mat));
+    }
+    CorrelationPotentialSettings s_mix = s_lin;
+    s_mix.spinor_pt = false;
+    const auto vc_mix = build_qsgw_correlation_potential(mf_mix, freqs, sig_mix, 0, 0, s_mix);
+    assert_close(vc_mix(0, 2), vc_k(0, 2), 1.0e-14);
+    assert_close(vc_mix(2, 0), std::conj(vc_mix(0, 2)), 1.0e-15);
+
+    // Even Lagrange weights check & validation checks
+    const auto w_lag = compute_even_lagrange_zero_weights(freqs);
+    assert(w_lag.size() == 16);
+    double sum_lag = 0.0;
+    for (double w : w_lag) sum_lag += w;
+    assert(std::abs(sum_lag - 1.0) < 1.0e-12);
+
+    // Invalid configurations must throw
+    auto expect_invalid = [](auto fn)
+    {
+        try { fn(); }
+        catch (const std::invalid_argument&) { return; }
+        assert(false);
+    };
+    expect_invalid([&]() {
+        CorrelationPotentialSettings bad = s_lin;
+        bad.mode = CorrelationPotentialMode::ModeA;
+        build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, bad);
+    });
+    expect_invalid([&]() {
+        CorrelationPotentialSettings bad = s_lin;
+        bad.offdiag_zero_weights.pop_back();
+        build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, bad);
+    });
+    expect_invalid([&]() {
+        TFGrids bad_tfg(4);
+        bad_tfg.generate_evenspaced(0.1, 0.5);
+        compute_minimax_zero_frequency_weights(bad_tfg);
+    });
+}
+
 int main()
 {
+    test_minimax_zero_frequency_weights_recover_tau_integral();
     {
         MeanField mf(1, 1, 2, 1, 2);
         mf.get_efermi() = 0;
