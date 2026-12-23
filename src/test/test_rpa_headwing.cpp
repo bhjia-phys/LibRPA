@@ -5690,6 +5690,261 @@ void test_native_optical_uses_handler_communicator()
 }
 #endif
 
+void test_strict_2d_wc_moments_match_asymmetric_quadrature()
+{
+    // Break inversion symmetry via directional qmax so wing moments (i0_x, i0_y)
+    // and cross-body moment (i1_xy) are all non-zero, and use distinct non-symmetric
+    // complex bw/wb with a 2x2 regular body.
+    matrix_m<std::complex<double>> body_inv(2, 2, MAJOR::COL);
+    body_inv(0, 0) = {0.74, 0.0};
+    body_inv(0, 1) = {0.06, -0.02};
+    body_inv(1, 0) = {0.06, 0.02};
+    body_inv(1, 1) = {0.61, 0.0};
+
+    matrix_m<std::complex<double>> bw_cart(2, 3, MAJOR::COL);
+    matrix_m<std::complex<double>> wb_cart(3, 2, MAJOR::COL);
+    bw_cart(0, 0) = {0.18, 0.04};
+    bw_cart(0, 1) = {-0.07, 0.03};
+    bw_cart(1, 0) = {-0.05, 0.09};
+    bw_cart(1, 1) = {0.14, -0.06};
+    wb_cart(0, 0) = {0.15, -0.02};
+    wb_cart(1, 0) = {-0.09, -0.05};
+    wb_cart(0, 1) = {-0.04, -0.08};
+    wb_cart(1, 1) = {0.12, 0.07};
+
+    matrix_m<std::complex<double>> lind(3, 3, MAJOR::COL);
+    lind(0, 0) = 1.65;
+    lind(0, 1) = 0.14;
+    lind(1, 0) = 0.14;
+    lind(1, 1) = 1.28;
+    lind(2, 2) = 1.0;
+
+    matrix_m<std::complex<double>> cut_sqrt(2, 2, MAJOR::COL);
+    cut_sqrt(0, 0) = 1.35;
+    cut_sqrt(0, 1) = {0.04, -0.01};
+    cut_sqrt(1, 0) = {0.04, 0.01};
+    cut_sqrt(1, 1) = 0.92;
+
+    const int n_ang = 12;
+    std::vector<double> qx(n_ang), qy(n_ang), weights(n_ang, librpa_int::TWO_PI / n_ang), qmax(n_ang);
+    double gamma_area = 0.0;
+    for (int i = 0; i != n_ang; ++i)
+    {
+        const double theta = librpa_int::TWO_PI * i / n_ang + 0.13;
+        qx[i] = std::cos(theta);
+        qy[i] = std::sin(theta);
+        qmax[i] = 0.19 + 0.05 * qx[i] - 0.03 * qy[i] + 0.02 * qx[i] * qy[i];
+        gamma_area += 0.5 * weights[i] * qmax[i] * qmax[i];
+    }
+
+    const auto analytic = librpa_int::strict_2d_average_wc_coulomb_basis(
+        body_inv, bw_cart, wb_cart, lind, cut_sqrt, qx, qy, weights, qmax, gamma_area);
+
+    matrix_m<std::complex<double>> numeric(3, 3, MAJOR::COL);
+    constexpr int radial_points = 10000;
+    for (int idir = 0; idir != n_ang; ++idir)
+    {
+        matrix_m<std::complex<double>> bw_dir(2, 1, MAJOR::COL);
+        matrix_m<std::complex<double>> wb_dir(1, 2, MAJOR::COL);
+        for (int i = 0; i != 2; ++i)
+        {
+            bw_dir(i, 0) = bw_cart(i, 0) * qx[idir] + bw_cart(i, 1) * qy[idir];
+            wb_dir(0, i) = wb_cart(0, i) * qx[idir] + wb_cart(1, i) * qy[idir];
+        }
+        const auto a = librpa_int::strict_2d_schur_coefficient(lind, qx[idir], qy[idir]);
+        const double dq = qmax[idir] / radial_points;
+        for (int ir = 0; ir != radial_points; ++ir)
+        {
+            const double q = (ir + 0.5) * dq;
+            const auto point = librpa_int::strict_2d_wc_blocks_at_q(
+                body_inv, bw_dir, wb_dir, a, cut_sqrt, q);
+            const double measure = weights[idir] * q * dq / gamma_area;
+            for (int i = 0; i != 3; ++i)
+                for (int j = 0; j != 3; ++j) numeric(i, j) += measure * point(i, j);
+        }
+    }
+
+    // Wings must be non-trivial because qmax breaks inversion symmetry.
+    require_condition(std::abs(analytic(0, 1)) > 1e-4 && std::abs(analytic(1, 0)) > 1e-4,
+                      "Expected non-zero strict-2D wing average under asymmetric qmax");
+    for (int i = 0; i != 3; ++i)
+        for (int j = 0; j != 3; ++j) assert_complex_close(analytic(i, j), numeric(i, j), 5e-9);
+}
+
+#ifdef LIBRPA_USE_LIBRI
+void test_full_bz_wing_fast_path_matches_reference(const BlacsCtxtHandler &blacs_h)
+{
+    struct ScopedFastWingEnv
+    {
+        bool had_prev = false;
+        std::string prev;
+        explicit ScopedFastWingEnv(const char *val)
+        {
+            if (const char *old = std::getenv("LIBRPA_HEADWING_FAST_FULL_BZ"))
+            {
+                had_prev = true;
+                prev = old;
+            }
+            setenv("LIBRPA_HEADWING_FAST_FULL_BZ", val, 1);
+        }
+        ~ScopedFastWingEnv()
+        {
+            if (had_prev) setenv("LIBRPA_HEADWING_FAST_FULL_BZ", prev.c_str(), 1);
+            else unsetenv("LIBRPA_HEADWING_FAST_FULL_BZ");
+        }
+    };
+
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({4.2, 0.3, 0.0, -0.4, 4.7, 0.0, 0.0, 0.0, 12.0});
+    const std::vector<Vector3_Order<double>> kfracs{
+        {0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.0, 0.5, 0.0}, {0.5, 0.5, 0.0}};
+    std::vector<double> kvecs;
+    for (const auto &kf : kfracs)
+    {
+        const auto kc = (pbc.G.Transpose() * kf) * librpa_int::TWO_PI;
+        kvecs.push_back(kc.x);
+        kvecs.push_back(kc.y);
+        kvecs.push_back(kc.z);
+    }
+    pbc.set_kgrids_kvec(2, 2, 1, kvecs);
+    pbc.set_kq_mapping({0, 1, 2, 3});
+
+    AtomicBasis basis_wfc(std::vector<std::size_t>{2, 1});
+    AtomicBasis basis_abf(std::vector<std::size_t>{3, 2});
+    const int n_aos = static_cast<int>(basis_wfc.nb_total);
+    const int n_abf = static_cast<int>(basis_abf.nb_total);
+    const int nk = static_cast<int>(kfracs.size());
+    const std::vector<double> frequencies{0.08, 0.45, 1.35};
+    const atpair_k_cplx_mat_t empty_vq;
+
+    const auto make_cs = [&](bool root_only)
+    {
+        librpa_int::Cs_LRI cs;
+        cs.use_libri = true;
+        const std::vector<std::array<int, 3>> cells{
+            {0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {1, -1, 0}};
+        int idx = 0;
+        for (int I = 0; I != 2; ++I)
+            for (int J = 0; J != 2; ++J)
+                for (const auto &R : cells)
+                {
+                    const bool owner = root_only ? (blacs_h.myid == 0)
+                                                 : (idx % blacs_h.nprocs == blacs_h.myid);
+                    ++idx;
+                    if (!owner) continue;
+                    const std::size_t nmu = basis_abf.get_atom_nb(I);
+                    const std::size_t ni = basis_wfc.get_atom_nb(I);
+                    const std::size_t nj = basis_wfc.get_atom_nb(J);
+                    RI::Tensor<double> t({nmu, ni, nj});
+                    for (std::size_t mu = 0; mu != nmu; ++mu)
+                        for (std::size_t i = 0; i != ni; ++i)
+                            for (std::size_t j = 0; j != nj; ++j)
+                                t(mu, i, j) = 0.11 * std::sin(1.7 * (I + 1) + 0.9 * (J + 1) +
+                                                              0.7 * (mu + 1) + 1.3 * (i + 1) -
+                                                              0.5 * (j + 1) + 0.6 * R[0] -
+                                                              0.8 * R[1]);
+                    cs.data_libri[I][{J, R}] = std::move(t);
+                }
+        return cs;
+    };
+
+    const auto run_case = [&](int n_spin, int n_spinor, bool root_only_cs)
+    {
+        const int n_bands = n_aos * n_spinor;
+        MeanField mf(n_spin, nk, n_bands, n_aos, n_spinor);
+        librpa_int::velocity_matrix_t velocity;
+        librpa_int::initialize_velocity_matrix(velocity, n_spin, nk, n_bands);
+        for (int is = 0; is != n_spin; ++is)
+        {
+            for (int ik = 0; ik != nk; ++ik)
+            {
+                for (int ib = 0; ib != n_bands; ++ib)
+                {
+                    mf.get_eigenvals()[is](ik, ib) =
+                        -0.65 + 0.42 * ib + 0.09 * ik + 0.13 * is;
+                    // Fractional occupations test non-binary (f_m - f_n) handling.
+                    const double occ = ib == 0 ? 1.0 : (ib == 1 ? 0.35 : 0.0);
+                    mf.get_weight()[is](ik, ib) = (n_spin == 1 && n_spinor == 1 ? 2.0 : 1.0) * occ / nk;
+                }
+                for (int sp = 0; sp != n_spinor; ++sp)
+                {
+                    auto &wfc = mf.get_eigenvectors()[is][sp][ik];
+                    wfc.create(n_bands, n_aos);
+                    for (int ib = 0; ib != n_bands; ++ib)
+                        for (int ia = 0; ia != n_aos; ++ia)
+                        {
+                            const double phase = 0.37 * (ib + 1) * (ia + 1) + 0.51 * ik +
+                                                 0.83 * sp + 0.29 * is;
+                            const double amp = 0.4 + 0.15 * ((ib + ia + sp) % 3);
+                            wfc(ib, ia) = std::polar(amp, phase);
+                        }
+                }
+                for (int alpha = 0; alpha != 3; ++alpha)
+                {
+                    auto &v = velocity[is][ik][alpha];
+                    for (int i = 0; i != n_bands; ++i)
+                    {
+                        v(i, i) = {0.2 * (alpha + 1) * (i + 1) - 0.1 * ik, 0.0};
+                        for (int j = i + 1; j != n_bands; ++j)
+                        {
+                            const std::complex<double> val(
+                                0.17 * std::cos(0.6 * i + 1.1 * j + 0.4 * alpha + 0.5 * ik + is),
+                                0.13 * std::sin(0.9 * i - 0.7 * j + 0.8 * alpha + 0.3 * ik - is));
+                            v(i, j) = val;
+                            v(j, i) = std::conj(val);
+                        }
+                    }
+                }
+            }
+        }
+        const auto cs = make_cs(root_only_cs);
+
+        auto eval_wing = [&](const char *env_val)
+        {
+            ScopedFastWingEnv guard(env_val);
+            diele_func df(mf, velocity, pbc.kfrac_list, basis_wfc, basis_abf, frequencies,
+                          n_aos, n_bands, n_spin, n_abf, pbc,
+                          librpa_int::global::mpi_comm_global_h, blacs_h);
+            df.use_soc = (n_spinor == 2);
+            df.configure_strict_2d_coulomb_head(true, librpa_int::TWO_PI);
+            df.init(0.0, empty_vq);
+            df.cal_wing(cs, 0.0, empty_vq);
+            return df.get_wing_auxiliary();
+        };
+
+        const auto wing_ref = eval_wing("0");
+        const auto wing_fast = eval_wing("1");
+        require_condition(wing_ref.size() == frequencies.size() &&
+                              wing_fast.size() == frequencies.size(),
+                          "Unexpected wing_auxiliary frequency count");
+        double max_diff = 0.0;
+        double max_val = 0.0;
+        for (std::size_t f = 0; f != frequencies.size(); ++f)
+        {
+            require_condition(wing_ref[f].nr() == n_abf && wing_ref[f].nc() == 3 &&
+                                  wing_fast[f].nr() == n_abf && wing_fast[f].nc() == 3,
+                              "Unexpected wing_auxiliary dimensions");
+            for (int mu = 0; mu != n_abf; ++mu)
+                for (int alpha = 0; alpha != 3; ++alpha)
+                {
+                    max_val = std::max(max_val, std::abs(wing_ref[f](mu, alpha)));
+                    max_diff = std::max(max_diff,
+                                        std::abs(wing_fast[f](mu, alpha) - wing_ref[f](mu, alpha)));
+                }
+        }
+        require_condition(max_val > 1e-3, "Expected non-trivial full-BZ wing reference magnitude");
+        require_double_close(max_diff, 0.0, 1e-13);
+        if (blacs_h.myid == 0)
+            std::cout << "FAST_FULL_BZ_WING_PASS n_spin=" << n_spin << " n_spinor=" << n_spinor
+                      << " root_only_cs=" << root_only_cs
+                      << " max_val=" << max_val << " max_diff=" << max_diff << '\n';
+    };
+
+    run_case(2, 1, false);
+    run_case(1, 2, true);
+}
+#endif
+
 int main(int argc, char *argv[])
 {
     int provided = 0;
@@ -5756,6 +6011,7 @@ int main(int argc, char *argv[])
         test_strict_2d_pw_wc_transforms_to_auxiliary_coulomb_basis();
         test_strict_2d_wc_blocks_match_dense_finite_q_inverse();
         test_strict_2d_wc_cell_average_matches_anisotropic_radial_quadrature();
+        test_strict_2d_wc_moments_match_asymmetric_quadrature();
         test_strict_2d_wc_cell_average_matches_cartesian_voronoi_subgrid();
         test_strict_2d_wc_blocks_have_finite_small_q_limits();
         test_strict_2d_wc_average_is_covariant_under_regular_body_rotation();
@@ -5801,6 +6057,9 @@ int main(int argc, char *argv[])
         test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h);
         test_gamma_only_dense_wq_fourier_weight_scales_as_inverse_bvk_cells();
         test_abf_space_wing_rewrite_matches_coulomb_basis(blacs_h);
+#ifdef LIBRPA_USE_LIBRI
+        test_full_bz_wing_fast_path_matches_reference(blacs_h);
+#endif
     }
 
     librpa_int::global::finalize_global_io();
