@@ -215,7 +215,8 @@ cplxdb inner(const Channel& left, const Channel& right)
 // Under an independent unitary change of each level, every sample transforms
 // by the same isometry X -> U^dagger X V. Orthogonalize the samples themselves
 // so scalar continuation only sees invariant Frobenius coordinates.
-std::vector<Channel> block_basis(const std::vector<Channel>& samples)
+std::vector<Channel> block_basis(const std::vector<Channel>& samples,
+                                 const double noise_floor = 0.0)
 {
     double scale = 0;
     for (const auto& x : samples)
@@ -225,6 +226,7 @@ std::vector<Channel> block_basis(const std::vector<Channel>& samples)
             throw std::runtime_error("QSGW block norm overflow");
         scale = std::max(scale, norm);
     }
+    const double cutoff = std::max(64 * std::numeric_limits<double>::epsilon() * scale, noise_floor);
     std::vector<Channel> basis;
     for (auto x : samples)
     {
@@ -235,7 +237,7 @@ std::vector<Channel> block_basis(const std::vector<Channel>& samples)
                 for (std::size_t i = 0; i < x.size(); ++i) x[i] -= q[i] * alpha;
             }
         const double norm = std::sqrt(inner(x, x).real());
-        if (norm <= 64 * std::numeric_limits<double>::epsilon() * scale) continue;
+        if (norm <= cutoff) continue;
         for (auto& value : x) value /= norm;
         basis.push_back(std::move(x));
         if (basis.size() == samples.front().size()) break;
@@ -259,7 +261,8 @@ std::vector<Channel> block_basis(const std::vector<Channel>& samples)
 
 Channel continue_block(const Level& rows, const Level& cols,
                        const std::vector<cplxdb>& points, const std::vector<const Matz*>& matrices,
-                       double left, double right, const CorrelationPotentialSettings& settings)
+                       double left, double right, const CorrelationPotentialSettings& settings,
+                       double noise_floor = 0.0)
 {
     const auto size = rows.size() * cols.size();
     std::vector<Channel> samples(matrices.size(), Channel(size));
@@ -270,7 +273,7 @@ Channel continue_block(const Level& rows, const Level& cols,
             for (int col : cols) samples[f][index++] = (*matrices[f])(row, col);
     }
     Channel result(size), data(points.size());
-    for (const auto& q : block_basis(samples))
+    for (const auto& q : block_basis(samples, noise_floor))
     {
         for (std::size_t f = 0; f < points.size(); ++f) data[f] = inner(q, samples[f]);
         const auto fit = fit_channel(points, data, settings, std::max(std::abs(left), std::abs(right)));
@@ -287,7 +290,8 @@ Channel continue_block(const Level& rows, const Level& cols,
 void fill_multiplets(Matz& result, const std::vector<Level>& levels,
                      const std::vector<double>& energies, const std::vector<cplxdb>& points,
                      const std::vector<const Matz*>& matrices,
-                     const CorrelationPotentialSettings& settings)
+                     const CorrelationPotentialSettings& settings,
+                     const double offdiag_noise_floor)
 {
     for (std::size_t a = 0; a < levels.size(); ++a)
         for (std::size_t b = a; b < levels.size(); ++b)
@@ -298,9 +302,11 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
             const bool at_zero = a != b && settings.mode == CorrelationPotentialMode::ModeB;
             const double left = at_zero ? 0.0 : energies[rows.front()];
             const double right = at_zero ? 0.0 : energies[cols.front()];
-            const auto forward = continue_block(rows, cols, points, matrices, left, right, settings);
+            const double floor = a == b ? 0.0 : offdiag_noise_floor;
+            const auto forward =
+                continue_block(rows, cols, points, matrices, left, right, settings, floor);
             const auto reverse = a == b ? forward :
-                continue_block(cols, rows, points, matrices, left, right, settings);
+                continue_block(cols, rows, points, matrices, left, right, settings, floor);
             for (std::size_t i = 0; i < rows.size(); ++i)
                 for (std::size_t j = 0; j < cols.size(); ++j)
                 {
@@ -387,8 +393,28 @@ Matz build_active_correlation_potential(
             it->push_back(i);
         }
     }
+    double active_matrix_scale = 0.0;
+    for (const Matz* matrix : source_matrices)
+    {
+        double max_abs = 0.0;
+        for (int i = 0; i < active; ++i)
+            for (int j = 0; j < active; ++j)
+                max_abs = std::max(max_abs, std::abs((*matrix)(i, j)));
+        if (max_abs > 0.0)
+        {
+            double norm2 = 0.0;
+            for (int i = 0; i < active; ++i)
+                for (int j = 0; j < active; ++j)
+                    norm2 += std::norm((*matrix)(i, j) / max_abs);
+            active_matrix_scale = std::max(active_matrix_scale, max_abs * std::sqrt(norm2));
+        }
+    }
+    const double offdiag_noise_floor =
+        64.0 * std::numeric_limits<double>::epsilon() * active_matrix_scale;
+
     if (levels.size() < static_cast<std::size_t>(active))
-        fill_multiplets(result, levels, energies, source_points, source_matrices, settings);
+        fill_multiplets(result, levels, energies, source_points, source_matrices, settings,
+                        offdiag_noise_floor);
 
     for (int row = 0; row < active; ++row)
     {
@@ -402,6 +428,16 @@ Matz build_active_correlation_potential(
         for (int column = row + 1; column < active; ++column)
         {
             if (multiple[column]) continue;
+            double pair_scale = 0.0;
+            for (const Matz* matrix : source_matrices)
+                pair_scale = std::max({pair_scale, std::abs((*matrix)(row, column)),
+                                       std::abs((*matrix)(column, row))});
+            if (pair_scale <= offdiag_noise_floor)
+            {
+                result(row, column) = {0.0, 0.0};
+                result(column, row) = {0.0, 0.0};
+                continue;
+            }
             const double column_energy =
                 meanfield.get_eigenvals()[spin](kpoint, column) - fermi_energy;
             const double offdiag_offset =
