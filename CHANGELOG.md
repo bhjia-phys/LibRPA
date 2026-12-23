@@ -47,6 +47,13 @@
 
 ### Added
 
+- Added `gamma_cell_quad = lebedev_norm|lebedev_raw|voronoi` (`LibrpaGammaCellQuad`,
+  default `lebedev_norm`) to select the 3D Gamma-point Wigner-Seitz cell quadrature
+  method while retaining all three implementations, together with optional Voro++
+  0.5.0 integration (`LIBRPA_USE_VORO=ON` by default, supporting managed archive
+  preparation, `VORO_SOURCE_DIR`, `VORO_PATH`, and parent targets `VORO::voro++` /
+  `voro::voro`) for exact Voronoi polyhedron face quadrature.
+
 - An opt-in magnetic projection for periodic SOC EXX and GW uses the
   spinor block operations below before the band transformation. QSGW
   checks the projection setting on restart. See the developer options.
