@@ -224,6 +224,7 @@ Dataset::Dataset(MPI_Comm comm, const bool input_blacs_matloc_row_major)
 
 void Dataset::free()
 {
+    wc_coulomb_cache.invalidate();
     finalize_comm_blacs_coul();
     desc_wfc_kb.reset_handler();
     desc_wfc_kb_full.reset_handler();
@@ -531,6 +532,7 @@ void Dataset::redistribute_coulomb_blacs2ap()
     sched.init(this->atpairs_unique_all, this->basis_aux, this->basis_aux, desc_abf, false);
     std::vector<std::pair<std::map<Vector3_Order<double>, Matz> &, atpair_k_cplx_mat_t &>>
         vq_src_dst_pair{{vq_redist, vq}, {vq_cut_redist, vq_cut}};
+    wc_coulomb_cache.invalidate();
     // both bare and cut coulomb
     for (auto &[vq_src, vq_dst]: vq_src_dst_pair)
     {

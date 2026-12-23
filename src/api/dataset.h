@@ -8,6 +8,7 @@
 #include "../core/atomic_basis.h"
 #include "../core/chi0.h"
 #include "../core/dielecmodel.h"
+#include "../core/epsilon.h"
 #include "../core/exx.h"
 #include "../core/geometry.h"
 #include "../core/gw.h"
@@ -148,6 +149,8 @@ public:
     int vq_lbcol = -1, vq_ubcol = -1;
     std::map<Vector3_Order<double>, Matz> vq_block_loc;
     std::map<Vector3_Order<double>, Matz> vq_cut_block_loc;
+    //! Reusable per-q bare/truncated Coulomb sqrt factorization cache across QSGW updates
+    WcCoulombSqrtCache wc_coulomb_cache;
     // Macroscopic dielectric functions at imaginary frequencies
     // Only used for head correction of GW calculation
     std::vector<double> epsmacs_imagfreq;

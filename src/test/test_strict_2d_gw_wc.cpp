@@ -258,13 +258,17 @@ void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
                   << " cpu_body=physical_radial_oracle" << std::endl;
     // The independent response/oracle above is unchanged. Select W's SCF
     // state explicitly here to test the k-group context boundary in isolation.
+    const auto saved_response = response.get_chi0_q();
     Chi0 screened(mf, basis_wfc, basis_abf, pbc, symmetry, grids, kctx, desc_wfc, kpara, false);
     auto response_data = response.take_chi0_q();
     screened.swap_chi0_q(response_data);
+    WcCoulombSqrtCache coulomb_cache;
+    const diele_func headwing_initial = headwing;
     const auto actual =
         compute_Wc_freq_q(screened, coulomb_blocks, wc_coulomb_blocks, threshold, true, 3, epsmac,
                                 &headwing, blacs_h, desc, false, ".",
-                                gpu, "scalapack", gpu ? "ddla" : "scalapack").complex_q;
+                                gpu, "scalapack", gpu ? "ddla" : "scalapack",
+                                &coulomb_cache).complex_q;
     assert(actual.size() == frequencies.size());
     double maximum_error = 0.;
     for (const auto &frequency : expected)
@@ -274,11 +278,66 @@ void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
             maximum_error = std::max(maximum_error,
                 check_matrix(collect_matrix(actual.at(frequency.first).at(q.first), desc), q.second));
     }
+
+    // Repeat with perturbed chi0 reusing the Coulomb sqrt cache across iterations,
+    // and verify bit-level/machine-precision parity against an uncached evaluation.
+    const auto misses_after_first = coulomb_cache.misses;
+    assert(misses_after_first > 0);
+    assert(coulomb_cache.hits == 0);
+    const auto make_perturbed_chi0 = [&](double scale)
+    {
+        Chi0QMap data;
+        for (const auto &[freq, qmap] : saved_response)
+            for (const auto &[q, imap] : qmap)
+                for (const auto &[I, jmap] : imap)
+                    for (const auto &[J, mat] : jmap)
+                    {
+                        auto &dst = data[freq][q][I][J];
+                        dst.create(mat.nr, mat.nc);
+                        for (int idx = 0; idx != mat.nr * mat.nc; ++idx)
+                            dst.c[idx] = scale * mat.c[idx];
+                    }
+        return data;
+    };
+    Chi0 screened_cached(mf, basis_wfc, basis_abf, pbc, symmetry, grids, kctx, desc_wfc, kpara, false);
+    auto data_cached = make_perturbed_chi0(0.85);
+    screened_cached.swap_chi0_q(data_cached);
+    diele_func headwing_cached = headwing_initial;
+    const auto actual_cached =
+        compute_Wc_freq_q(screened_cached, coulomb_blocks, wc_coulomb_blocks, threshold, true, 3, epsmac,
+                          &headwing_cached, blacs_h, desc, false, ".",
+                          gpu, "scalapack", gpu ? "ddla" : "scalapack",
+                          &coulomb_cache).complex_q;
+    assert(coulomb_cache.hits > 0);
+    assert(coulomb_cache.misses == misses_after_first);
+
+    Chi0 screened_uncached(mf, basis_wfc, basis_abf, pbc, symmetry, grids, kctx, desc_wfc, kpara, false);
+    auto data_uncached = make_perturbed_chi0(0.85);
+    screened_uncached.swap_chi0_q(data_uncached);
+    diele_func headwing_uncached = headwing_initial;
+    const auto actual_uncached =
+        compute_Wc_freq_q(screened_uncached, coulomb_blocks, wc_coulomb_blocks, threshold, true, 3, epsmac,
+                          &headwing_uncached, blacs_h, desc, false, ".",
+                          gpu, "scalapack", gpu ? "ddla" : "scalapack",
+                          nullptr).complex_q;
+    double cache_diff = 0.;
+    for (const auto &[freq, qmap] : actual_uncached)
+        for (const auto &[q, mat] : qmap)
+            cache_diff = std::max(cache_diff,
+                check_matrix(collect_matrix(actual_cached.at(freq).at(q), desc),
+                             collect_matrix(mat, desc)));
+    assert(cache_diff < 1e-12);
+
+    const auto prev_gen = coulomb_cache.generation;
+    coulomb_cache.invalidate();
+    assert(coulomb_cache.entries.empty());
+    assert(coulomb_cache.generation == prev_gen + 1);
     if (blacs_h.myid == 0)
         std::cout << "STRICT_2D_GW_CALLER_PASS backend=" << (gpu ? "gpu" : "cpu")
                   << " projections=cpu"
                   << " retained=" << retained
-                  << " max_error=" << maximum_error << std::endl;
+                  << " max_error=" << maximum_error
+                  << " cache_diff=" << cache_diff << std::endl;
 }
 }  // namespace
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <iterator>
@@ -13,6 +14,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <valarray>
@@ -2389,7 +2391,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
     bool use_gpu_replace_scalapack, const std::string &eigensolver_method,
     const std::string &linear_algorithm,
     const std::vector<Vector3_Order<double>> &qpts, WcPreparedInputs *prepared,
-    std::size_t q_index_offset = 0)
+    std::size_t q_index_offset = 0, WcCoulombSqrtCache *coulomb_cache = nullptr,
+    int cache_q_groups = 1)
 {
     using std::cout;
     using std::endl;
@@ -2478,6 +2481,46 @@ WcFreqQResult compute_Wc_freq_q_impl(
     configure_wc_descriptor(desc_nabf_nabf_opt, blacs_h, use_gpu_replace_scalapack,
                             eigensolver_method, linear_algorithm);
     const auto power_local_count = std::max<size_t>(1, as_size(work_desc.lld()) * work_desc.n_loc());
+    bool cache_active = coulomb_cache != nullptr && !use_real_gamma;
+    if (cache_active)
+    {
+        WcCoulombSqrtCache::Key expected_key;
+        expected_key.coulmat_eps_ptr = &coulmat_eps;
+        expected_key.coulmat_wc_ptr = &coulmat_wc;
+        expected_key.shared_coulomb = shared_coulomb;
+        expected_key.sqrt_coulomb_threshold = sqrt_coulomb_threshold;
+        expected_key.replace_w_head = replace_w_head;
+        expected_key.option_dielect_func = option_dielect_func;
+        expected_key.use_2d_dielectric = df_headwing && df_headwing->use_2d_dielectric;
+        expected_key.has_head_data = has_head_data;
+        expected_key.use_real_gamma = use_real_gamma;
+        expected_key.use_gpu = use_gpu_replace_scalapack;
+        expected_key.eigensolver_method = eigensolver_method;
+        expected_key.linear_algorithm = linear_algorithm;
+        expected_key.n_abf = n_abf;
+        expected_key.n_q_groups = cache_q_groups;
+        expected_key.nprows = blacs_h.nprows;
+        expected_key.npcols = blacs_h.npcols;
+        expected_key.myprow = blacs_h.myprow;
+        expected_key.mypcol = blacs_h.mypcol;
+        expected_key.nb_opt = nb_opt;
+        expected_key.generation = coulomb_cache->generation;
+
+        int key_match = (coulomb_cache->key == expected_key) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &key_match, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        if (!key_match)
+        {
+            if (prepared == nullptr)
+            {
+                coulomb_cache->clear_entries();
+                coulomb_cache->key = std::move(expected_key);
+            }
+            else
+            {
+                cache_active = false;
+            }
+        }
+    }
 #if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
     std::unique_ptr<ddla::vector<complex<double>>> device_complex_chi;
     std::array<std::unique_ptr<ddla::vector<double>>, 4> device_real_tiles;
@@ -2752,6 +2795,65 @@ WcFreqQResult compute_Wc_freq_q_impl(
             return filtered;
         };
 
+        size_t n_singular = 0;
+        ArrayDesc desc_gamma_head(blacs_h);
+        Matd real_head;
+        Matz complex_head;
+        if (gamma_head_only)
+        {
+            desc_gamma_head.init(n_abf, 1, work_desc.mb(), work_desc.nb(), 0, 0);
+            desc_gamma_head.set_linear_algorithm(linear_algorithm);
+#ifdef LIBRPA_USE_DDLA
+            desc_gamma_head.set_ddla_handle(work_desc.ddla_handle());
+#endif
+        }
+        std::vector<double> gamma_s_head;
+        matrix_m<std::complex<double>> sqrtveig_blacs;
+
+        int coulomb_cache_hit = 0;
+        if (cache_active)
+        {
+            const auto it_cache = coulomb_cache->entries.find(q);
+            if (it_cache != coulomb_cache->entries.end() &&
+                it_cache->second.has_external_wc == external_factor &&
+                it_cache->second.is_gamma == gamma_point)
+                coulomb_cache_hit = 1;
+            MPI_Allreduce(MPI_IN_PLACE, &coulomb_cache_hit, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        }
+
+        if (coulomb_cache_hit)
+        {
+            ++coulomb_cache->hits;
+            const auto &entry = coulomb_cache->entries.at(q);
+            // Copy in-place so raw pointers captured before the cache lookup
+            // (coul_block_ptr, coulwc_block_ptr) remain valid on CPU and GPU.
+            if (coul_block.size() != entry.coul_eps_sqrt.size())
+                throw LIBRPA_RUNTIME_ERROR("Wc Coulomb cache eps block size mismatch");
+            std::copy_n(entry.coul_eps_sqrt.ptr(), coul_block.size(), coul_block.ptr());
+            if (external_factor)
+            {
+                if (coulwc_block.size() != entry.coul_wc_sqrt.size())
+                    throw LIBRPA_RUNTIME_ERROR("Wc Coulomb cache wc block size mismatch");
+                std::copy_n(entry.coul_wc_sqrt.ptr(), coulwc_block.size(), coulwc_block.ptr());
+            }
+            n_singular = entry.n_singular;
+            if (gamma_point)
+            {
+                if (coul_eigen_block.size() != entry.coul_eigen_block.size())
+                    throw LIBRPA_RUNTIME_ERROR("Wc Coulomb cache eigenvector block size mismatch");
+                std::copy_n(entry.coul_eigen_block.ptr(), coul_eigen_block.size(),
+                            coul_eigen_block.ptr());
+                if (strict_2d_complete_wc_gamma) sqrtveig_blacs = entry.sqrtveig_blacs.copy();
+                if (!entry.eigenvalues.empty())
+                    std::copy_n(entry.eigenvalues.data(),
+                                std::min(as_size(n_abf), entry.eigenvalues.size()), eigenvalues.c);
+                gamma_s_head = entry.gamma_s_head;
+            }
+            global::profiler.start("epsilon_prepare_couleps_sqrt", "Prepare sqrt of bare Coulomb");
+        }
+        else
+        {
+        if (cache_active) ++coulomb_cache->misses;
         if (external_factor)
         {
             profiler.start("epsilon_prepare_coulwc_sqrt", "Prepare sqrt of truncated Coulomb");
@@ -2777,18 +2879,6 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     global::profiler.get_cpu_time_last("epsilon_prepare_coulwc_sqrt"));
         }
 
-        size_t n_singular = 0;
-        ArrayDesc desc_gamma_head(blacs_h);
-        Matd real_head;
-        Matz complex_head;
-        if (gamma_head_only)
-        {
-            desc_gamma_head.init(n_abf, 1, work_desc.mb(), work_desc.nb(), 0, 0);
-            desc_gamma_head.set_linear_algorithm(linear_algorithm);
-#ifdef LIBRPA_USE_DDLA
-            desc_gamma_head.set_ddla_handle(work_desc.ddla_handle());
-#endif
-        }
         global::profiler.start("epsilon_prepare_couleps_sqrt", "Prepare sqrt of bare Coulomb");
         if (use_real_gamma)
         {
@@ -2813,13 +2903,11 @@ WcFreqQResult compute_Wc_freq_q_impl(
             gather_coulomb(coulmat_eps, "bare Coulomb", C_ONE, temp_block, coul_block, false);
 
         // Extract from V before power_hemat overwrites it with sqrt(V).
-        std::vector<double> gamma_s_head;
         if ((!use_real_gamma && gamma_head_only && option_dielect_func == 5) ||
             (gamma_full_headwing && optical.s_projection))
             gamma_s_head = compute_gamma_s_head_vector(
                 chi0.atbasis_abf, coul_block, &desc_nabf_nabf_opt);
         if (debug_output) ofs_myid << get_timestamp() << " Start power hemat couleps\n";
-        matrix_m<std::complex<double>> sqrtveig_blacs;
         if (!use_real_gamma)
         {
             sqrtveig_blacs = LaConnector::power_hemat_la(
@@ -2828,6 +2916,41 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 eigensolver_method, coul_block_ptr, chi0_block_ptr, coul_chi0_block_ptr, gamma_point);
         }
         if (debug_output) ofs_myid << get_timestamp() << " Done power hemat couleps\n";
+        if (cache_active)
+        {
+            std::size_t entry_bytes = coul_block.size() * sizeof(std::complex<double>);
+            if (external_factor) entry_bytes += coulwc_block.size() * sizeof(std::complex<double>);
+            if (gamma_point)
+            {
+                entry_bytes += coul_eigen_block.size() * sizeof(std::complex<double>);
+                if (strict_2d_complete_wc_gamma)
+                    entry_bytes += sqrtveig_blacs.size() * sizeof(std::complex<double>);
+                entry_bytes += as_size(n_abf) * sizeof(double) +
+                               gamma_s_head.size() * sizeof(double);
+            }
+            int can_store =
+                (coulomb_cache->cached_bytes + entry_bytes <= coulomb_cache->max_bytes) ? 1 : 0;
+            MPI_Allreduce(MPI_IN_PLACE, &can_store, 1, MPI_INT, MPI_MIN, comm_h.comm);
+            if (can_store)
+            {
+                WcCoulombSqrtCache::Entry entry;
+                entry.coul_eps_sqrt = coul_block.copy();
+                if (external_factor) entry.coul_wc_sqrt = coulwc_block.copy();
+                entry.n_singular = n_singular;
+                entry.has_external_wc = external_factor;
+                entry.is_gamma = gamma_point;
+                if (gamma_point)
+                {
+                    entry.coul_eigen_block = coul_eigen_block.copy();
+                    if (strict_2d_complete_wc_gamma) entry.sqrtveig_blacs = sqrtveig_blacs.copy();
+                    entry.eigenvalues.assign(eigenvalues.c, eigenvalues.c + n_abf);
+                    entry.gamma_s_head = gamma_s_head;
+                }
+                coulomb_cache->entries[q] = std::move(entry);
+                coulomb_cache->cached_bytes += entry_bytes;
+            }
+        }
+        }
         const size_t n_nonsingular = n_abf - n_singular;
         if (gamma_full_headwing && !strict_2d_complete_wc_gamma && n_nonsingular == 0)
             throw LIBRPA_RUNTIME_ERROR("Gamma head/wing correction requires retained Coulomb modes");
@@ -3652,8 +3775,13 @@ WcFreqQResult compute_Wc_freq_q(
     const std::vector<double> &epsmac_LF_imagfreq, diele_func *df_headwing,
     const BlacsCtxtHandler &blacs_h, const ArrayDesc &ad, bool debug, const char *output_dir,
     bool use_gpu_replace_scalapack, const std::string &eigensolver_method,
-    const std::string &linear_algorithm)
+    const std::string &linear_algorithm, WcCoulombSqrtCache *coulomb_cache)
 {
+    const char *cache_env = std::getenv("LIBRPA_WC_COULOMB_CACHE");
+    WcCoulombSqrtCache *active_cache =
+        (coulomb_cache != nullptr && !(cache_env && std::string_view(cache_env) == "0"))
+            ? coulomb_cache
+            : nullptr;
     const auto &world = blacs_h.comm_h();
     const auto &scf = chi0.kblacs_ctxt;
     const int enabled = chi0.is_mf_eigvec_k_distributed();
@@ -3686,7 +3814,7 @@ WcFreqQResult compute_Wc_freq_q(
         return compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc, sqrt_coulomb_threshold,
             replace_w_head, option_dielect_func, epsmac_LF_imagfreq, df_headwing,
             blacs_h, ad, debug, output_dir, use_gpu_replace_scalapack,
-            eigensolver_method, linear_algorithm, qpoints, nullptr);
+            eigensolver_method, linear_algorithm, qpoints, nullptr, 0, active_cache, 1);
 #ifndef LIBRPA_USE_LIBRI
     throw LIBRPA_RUNTIME_ERROR("W q parallelism requires LibRI");
 #else
@@ -3719,6 +3847,41 @@ WcFreqQResult compute_Wc_freq_q(
     if (capacity > 1)
         global::ofs_myid << "Wc pool chi0 batch: capacity=" << capacity << "\n";
     const WcCollectionRequest empty_request;
+    int local_separate_coul = (&coulmat_eps == &coulmat_wc) ? 0 : 1;
+    int global_separate_coul = 0;
+    world.allreduce(&local_separate_coul, &global_separate_coul, 1, MPI_MAX);
+    const bool shared_coulomb_pool = global_separate_coul == 0;
+    if (active_cache != nullptr)
+    {
+        WcCoulombSqrtCache::Key pool_key;
+        pool_key.coulmat_eps_ptr = &coulmat_eps;
+        pool_key.coulmat_wc_ptr = &coulmat_wc;
+        pool_key.shared_coulomb = shared_coulomb_pool;
+        pool_key.sqrt_coulomb_threshold = sqrt_coulomb_threshold;
+        pool_key.replace_w_head = replace_w_head;
+        pool_key.option_dielect_func = option_dielect_func;
+        pool_key.use_2d_dielectric = df_headwing && df_headwing->use_2d_dielectric;
+        pool_key.has_head_data = !epsmac_LF_imagfreq.empty();
+        pool_key.use_real_gamma = false;
+        pool_key.use_gpu = use_gpu_replace_scalapack;
+        pool_key.eigensolver_method = eigensolver_method;
+        pool_key.linear_algorithm = linear_algorithm;
+        pool_key.n_abf = n;
+        pool_key.n_q_groups = n_q_groups;
+        pool_key.nprows = grid.nprows;
+        pool_key.npcols = grid.npcols;
+        pool_key.myprow = grid.myprow;
+        pool_key.mypcol = grid.mypcol;
+        pool_key.nb_opt = std::min(128, local_desc.nb());
+        pool_key.generation = active_cache->generation;
+        int match = (active_cache->key == pool_key) ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &match, 1, MPI_INT, MPI_MIN, world.comm);
+        if (!match)
+        {
+            active_cache->clear_entries();
+            active_cache->key = std::move(pool_key);
+        }
+    }
     global::lib_printf_root("W q parallelism: %d groups, %d MPI ranks per group, %d x %d BLACS grid\n",
         n_q_groups, world.nprocs / n_q_groups, grid.nprows, grid.npcols);
     WcMatrices result;
@@ -3729,14 +3892,30 @@ WcFreqQResult compute_Wc_freq_q(
         printf_comm_root(world, "Computing Wc(q) batch, %zu-%zu / %zu\n",
                          wave + 1, end, qpoints.size());
         global::profiler.start("epsilon_q_pool_collect");
+        std::vector<int> q_cached(end - wave, active_cache != nullptr ? 1 : 0);
+        if (active_cache != nullptr)
+        {
+            for (std::size_t iq = wave; iq < end; ++iq)
+            {
+                const bool target = pool.kpoint_group_id() == static_cast<int>(iq - wave);
+                if (target && !active_cache->entries.count(qpoints[iq])) q_cached[iq - wave] = 0;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, q_cached.data(), static_cast<int>(q_cached.size()),
+                          MPI_INT, MPI_MIN, world.comm);
+        }
         for (std::size_t iq = wave; iq < end; ++iq)
         {
+            if (q_cached[iq - wave]) continue;
             const bool target = pool.kpoint_group_id() == static_cast<int>(iq - wave);
             // The descriptor and basis do not change between q points or frequencies.
             const auto &request = target ? collection_request : empty_request;
             auto veps = collect_wc_coulomb(chi0, coulmat_eps, qpoints[iq], world, local_desc, target, request);
-            auto vwc = collect_wc_coulomb(chi0, coulmat_wc, qpoints[iq], world, local_desc, target, request, true);
-            if (target) { input.coulomb_eps = std::move(veps); input.coulomb_wc = std::move(vwc); }
+            if (!shared_coulomb_pool)
+            {
+                auto vwc = collect_wc_coulomb(chi0, coulmat_wc, qpoints[iq], world, local_desc, target, request, true);
+                if (target) input.coulomb_wc = std::move(vwc);
+            }
+            if (target) input.coulomb_eps = std::move(veps);
         }
         const std::size_t iq_local = wave + pool.kpoint_group_id();
         for (std::size_t first = wave; first < end; first += capacity)
@@ -3768,7 +3947,7 @@ WcFreqQResult compute_Wc_freq_q(
                     sqrt_coulomb_threshold, replace_w_head, option_dielect_func,
                     epsmac_LF_imagfreq, df_headwing, grid, local_desc, debug, output_dir,
                     use_gpu_replace_scalapack, eigensolver_method, linear_algorithm,
-                    {qpoints[iq]}, &input, iq);
+                    {qpoints[iq]}, &input, iq, active_cache, n_q_groups);
                 if (!screened.real_q.empty())
                     throw LIBRPA_RUNTIME_ERROR("W q groups require complex multi-k screening");
                 local = std::move(screened.complex_q);

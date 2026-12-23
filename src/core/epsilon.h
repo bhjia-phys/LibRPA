@@ -1,5 +1,6 @@
 #pragma once
 #include <complex>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -88,6 +89,85 @@ struct WcFreqQResult
     WcFreqQ<std::complex<double>> complex_q;
 };
 
+struct WcCoulombSqrtCache
+{
+    struct Key
+    {
+        const void *coulmat_eps_ptr = nullptr;
+        const void *coulmat_wc_ptr = nullptr;
+        bool shared_coulomb = false;
+        double sqrt_coulomb_threshold = 0.0;
+        bool replace_w_head = false;
+        int option_dielect_func = 0;
+        bool use_2d_dielectric = false;
+        bool has_head_data = false;
+        bool use_real_gamma = false;
+        bool use_gpu = false;
+        std::string eigensolver_method;
+        std::string linear_algorithm;
+        int n_abf = 0;
+        int n_q_groups = 0;
+        int nprows = 0;
+        int npcols = 0;
+        int myprow = 0;
+        int mypcol = 0;
+        int nb_opt = 0;
+        std::uint64_t generation = 0;
+
+        bool operator==(const Key &o) const
+        {
+            return coulmat_eps_ptr == o.coulmat_eps_ptr && coulmat_wc_ptr == o.coulmat_wc_ptr &&
+                   shared_coulomb == o.shared_coulomb &&
+                   sqrt_coulomb_threshold == o.sqrt_coulomb_threshold &&
+                   replace_w_head == o.replace_w_head &&
+                   option_dielect_func == o.option_dielect_func &&
+                   use_2d_dielectric == o.use_2d_dielectric &&
+                   has_head_data == o.has_head_data && use_real_gamma == o.use_real_gamma &&
+                   use_gpu == o.use_gpu && eigensolver_method == o.eigensolver_method &&
+                   linear_algorithm == o.linear_algorithm &&
+                   n_abf == o.n_abf && n_q_groups == o.n_q_groups &&
+                   nprows == o.nprows && npcols == o.npcols &&
+                   myprow == o.myprow && mypcol == o.mypcol && nb_opt == o.nb_opt &&
+                   generation == o.generation;
+        }
+        bool operator!=(const Key &o) const { return !(*this == o); }
+    };
+
+    struct Entry
+    {
+        Matz coul_eps_sqrt;
+        Matz coul_wc_sqrt;
+        Matz coul_eigen_block;
+        Matz sqrtveig_blacs;
+        std::vector<double> eigenvalues;
+        std::vector<double> gamma_s_head;
+        std::size_t n_singular = 0;
+        bool has_external_wc = false;
+        bool is_gamma = false;
+    };
+
+    Key key;
+    std::uint64_t generation = 0;
+    std::size_t cached_bytes = 0;
+    std::size_t max_bytes = 1536ULL << 20;
+    std::map<Vector3_Order<double>, Entry> entries;
+    std::size_t hits = 0;
+    std::size_t misses = 0;
+
+    void invalidate()
+    {
+        ++generation;
+        entries.clear();
+        cached_bytes = 0;
+    }
+
+    void clear_entries()
+    {
+        entries.clear();
+        cached_bytes = 0;
+    }
+};
+
 //! Only eligible scalar single-Gamma real-basis calculations populate real_q.
 //! Spinor, multi-k, full head/wing and symmetry-restored calculations populate complex_q.
 //! Imaginary-frequency scalar head targets are real, matching the public dielectric input.
@@ -98,7 +178,8 @@ WcFreqQResult compute_Wc_freq_q(
     const BlacsCtxtHandler &blacs_h, const librpa_int::ArrayDesc &ad, bool debug = false,
     const char *output_dir = ".",
     bool use_gpu_replace_scalapack = false, const std::string &eigensolver_method = "scalapack",
-    const std::string &linear_algorithm = "scalapack");
+    const std::string &linear_algorithm = "scalapack",
+    WcCoulombSqrtCache *coulomb_cache = nullptr);
 
 void unfold_Wc_freq_q_blacs(
     std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,

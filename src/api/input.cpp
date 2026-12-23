@@ -428,6 +428,7 @@ void librpa_set_ao_basis_aux(LibrpaHandler* h,
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     set_ao_basis(pds->basis_aux, natoms, nbs_aux, nshells, l_shells);
 
     // After auxiliary basis is set, we can initialize the global (continous) array descriptor for N_abf size basis.
@@ -459,6 +460,7 @@ void librpa_set_ao_basis_aux_shrink(LibrpaHandler* h,
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     set_ao_basis(pds->basis_aux_shrink, natoms, nbs_aux_shrink, nshells, l_shells);
 
     pds->desc_abf_shrink.reset_handler(pds->blacs_h);
@@ -1096,6 +1098,7 @@ void librpa_set_aux_bare_coulomb_k_atom_pair(LibrpaHandler* h, int ik, int I, in
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _set_aux_coulomb_k_atom_pair(qvec, I, J, naux_mu, naux_nu, Vq_real_in, Vq_imag_in, pds->vq, vq_threshold);
 
@@ -1113,6 +1116,7 @@ void librpa_set_aux_bare_coulomb_k_atom_pair_packed(LibrpaHandler* h, int ik, in
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _set_aux_coulomb_k_atom_pair_packed(qvec, I, J, naux_mu, naux_nu, Vq_ri_in,
                                         pds->vq, vq_threshold);
@@ -1130,6 +1134,7 @@ void librpa_set_aux_cut_coulomb_k_atom_pair(LibrpaHandler* h, int ik, int I, int
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _set_aux_coulomb_k_atom_pair(qvec, I, J, naux_mu, naux_nu, Vq_real_in, Vq_imag_in, pds->vq_cut, vq_threshold);
 
@@ -1147,6 +1152,7 @@ void librpa_set_aux_cut_coulomb_k_atom_pair_packed(LibrpaHandler* h, int ik, int
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _set_aux_coulomb_k_atom_pair_packed(qvec, I, J, naux_mu, naux_nu, Vq_ri_in,
                                         pds->vq_cut, vq_threshold);
@@ -1238,6 +1244,7 @@ void librpa_set_aux_bare_coulomb_k_2d_block(LibrpaHandler* h, int ik, int mu_beg
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _parse_vq_dims(pds->vq_lbrow, pds->vq_ubrow, pds->vq_lbcol, pds->vq_ubcol,
                    mu_begin, mu_end, nu_begin, nu_end);
@@ -1257,6 +1264,7 @@ void librpa_set_aux_bare_coulomb_k_2d_block_packed(LibrpaHandler* h, int ik, int
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _parse_vq_dims(pds->vq_lbrow, pds->vq_ubrow, pds->vq_lbcol, pds->vq_ubcol,
                    mu_begin, mu_end, nu_begin, nu_end);
@@ -1276,6 +1284,7 @@ void librpa_set_aux_cut_coulomb_k_2d_block(LibrpaHandler* h, int ik, int mu_begi
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _parse_vq_dims(pds->vq_lbrow, pds->vq_ubrow, pds->vq_lbcol, pds->vq_ubcol,
                    mu_begin, mu_end, nu_begin, nu_end);
@@ -1295,6 +1304,7 @@ void librpa_set_aux_cut_coulomb_k_2d_block_packed(LibrpaHandler* h, int ik, int 
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->wc_coulomb_cache.invalidate();
     const auto &qvec = pds->pbc.klist[ik];
     _parse_vq_dims(pds->vq_lbrow, pds->vq_ubrow, pds->vq_lbcol, pds->vq_ubcol,
                    mu_begin, mu_end, nu_begin, nu_end);
