@@ -2,7 +2,7 @@
 
 The public finite-temperature GW route uses independent external
 operators from `fn_thermal_gw_grid`. Scalar-spin 3D calculations support
-LibRI with ScaLAPACK on CPU and fresh G0W0 with HIP acceleration.
+LibRI with ScaLAPACK on CPU and fresh G0W0/QSGW with HIP acceleration.
 The SCF input may use either the full
 BvK k grid or a symmetry-reduced IBZ/k-star representation, with optional EXX, response/q-star
 and real-space Sigma symmetry. It is under synthetic and
@@ -14,11 +14,11 @@ and `LIBRPA_USE_LIBRI_GPU` enabled. Select `parallel_routing = libri` and
 `use_gpu = true` with replicated scalar SCF states. The response, exchange
 and complex thermal self-energy contractions use LibRI GPU, and the screened
 matrix uses DDLA. Real-space reconstruction and thermal transforms still use
-the host. The thermal QSGW, shared-response and 2D GPU routes remain disabled.
+the host. Shared-response and 2D GPU routes remain disabled.
 On an allocated HIP node, run the CTest cases matching
-`test_thermal_(gw_spacetime|sigc_symmetry_api)_device_np(1|4)` to check
-complex contractions against explicit sums and compare full-grid with
-symmetry-reduced self-energies and quasiparticle energies.
+`test_(thermal_(gw_spacetime|sigc_symmetry_api)|generic_thermal_gw_api)_device_np(1|4)` to check
+complex contractions against explicit sums, compare full-grid with
+symmetry-reduced self-energies and QSGW updates, and verify GPU checkpoint restart.
 
 ## Internal Spacetime Data Flow
 

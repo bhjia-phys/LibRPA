@@ -22,7 +22,7 @@ void require(bool condition, const char *message)
 }
 
 // Recreate the same immutable reference for a continuous run and a resumed one.
-std::vector<double> check_public_route(int steps = 0, const char *save = "none",
+std::vector<double> check_public_route(bool device = false, int steps = 0, const char *save = "none",
                                       const char *restart = "none")
 {
     librpa::Handler h(MPI_COMM_WORLD);
@@ -98,7 +98,7 @@ std::vector<double> check_public_route(int steps = 0, const char *save = "none",
     opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
     opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G = opts.libri_g0w0_threshold_Wc = 0;
     opts.libri_exx_threshold_C = opts.libri_exx_threshold_D = opts.libri_exx_threshold_V = 0;
-    opts.use_gpu = LIBRPA_SWITCH_OFF;
+    opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
     if (steps)
     {
         const double gamma[]{0, 0, 0};
@@ -228,7 +228,7 @@ std::vector<double> check_public_route(int steps = 0, const char *save = "none",
             "generic thermal public API did not produce self-energy");
     require(ds->tfg.get_freq_nodes().size() == 3 && ds->tfg.get_freq_nodes()[0] == 0,
             "self-energy replaced the bosonic response grid");
-    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h);
+    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
     double largest = 0;
     std::string message;
     if (rank == 0)
@@ -297,7 +297,7 @@ std::vector<double> check_public_route(int steps = 0, const char *save = "none",
     return {};
 }
 
-void check_qsgw_restart()
+void check_qsgw_restart(bool device)
 {
     int rank, size;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -305,17 +305,19 @@ void check_qsgw_restart()
     long long nonce = std::chrono::system_clock::now().time_since_epoch().count();
     MPI_Bcast(&nonce, 1, MPI_LONG_LONG_INT, 0, MPI_COMM_WORLD);
     const auto path = std::filesystem::absolute(
-        "thermal_qsgw_api_np" + std::to_string(size) + "_" + std::to_string(nonce) + ".bin").string();
-    const auto continuous = check_public_route(2);
-    const auto first = check_public_route(1, path.c_str());
-    const auto resumed = check_public_route(2, "none", path.c_str());
+        "thermal_qsgw_api_" + std::string(device ? "gpu_" : "cpu_") + "np" + std::to_string(size) +
+        "_" + std::to_string(nonce) + ".bin").string();
+    const auto continuous = check_public_route(device, 2);
+    const auto first = check_public_route(device, 1, path.c_str());
+    const auto resumed = check_public_route(device, 2, "none", path.c_str());
     if (rank == 0) std::filesystem::remove(path);
     require(std::abs(first[0] - continuous[0]) > 1e-10, "second FD update had no effect");
     for (std::size_t i = 0; i < continuous.size(); ++i)
         require(std::abs(continuous[i] - resumed.at(i)) < 1e-11,
                 "thermal QSGW restart changed spectrum or occupations");
     if (rank == 0)
-        std::cout << "THERMAL_QSGW_RESTART_PASS mu1=" << first[0] << " mu2=" << resumed[0] << '\n';
+        std::cout << "THERMAL_QSGW_RESTART_PASS device=" << device << " mu1=" << first[0]
+                  << " mu2=" << resumed[0] << '\n';
 }
 }  // namespace
 
@@ -326,8 +328,9 @@ int main(int argc, char **argv)
     int status = 0;
     try
     {
-        check_public_route();
-        check_qsgw_restart();
+        const bool device = argc == 2 && std::string(argv[1]) == "--device";
+        check_public_route(device);
+        check_qsgw_restart(device);
     }
     catch (const std::exception &error)
     {

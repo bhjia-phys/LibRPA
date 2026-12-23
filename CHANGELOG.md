@@ -4,8 +4,10 @@
 
 ### Added
 
-- Enabled HIP for scalar 3D finite-temperature G0W0 with replicated SCF
-  states, LibRI GPU contractions and DDLA. Thermal QSGW still requires CPU.
+- Enabled HIP for scalar 3D finite-temperature G0W0 and QSGW with replicated
+  SCF states, LibRI GPU contractions and DDLA. In finite-temperature QSGW mode,
+  the optional Hamiltonian cut now closes both near-degenerate live shells and
+  initial reference multiplets.
 
 ### Breaking changes
 

@@ -155,6 +155,154 @@ std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = fal
     }
     return result;
 }
+
+std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input)
+{
+    librpa::Handler h(MPI_COMM_WORLD);
+    const auto ds = api::get_dataset_instance(h);
+    const double lattice[]{4, 0, 0, 0, 5, 0, 0, 0, 6};
+    const double pi = std::acos(-1.0);
+    const double reciprocal[]{2 * pi / 4, 0, 0, 0, 2 * pi / 5, 0, 0, 0, 2 * pi / 6};
+    h.set_latvec_and_G(lattice, reciprocal);
+    h.set_atoms({0, 0}, {1, 0, 0, 3, 0, 0});
+    h.set_ao_basis_wfc({1, 1}, {{0}, {0}});
+    h.set_ao_basis_aux({1, 1}, {{0}, {0}});
+    h.set_basis_convention(-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M,
+                           LIBRPA_RSH_COEFF_1_M);
+    const int rotations[]{1, 0, 0, 0, 1, 0, 0, 0, 1, -1, 0, 0, 0, -1, 0, 0, 0, -1};
+    const double translations[]{0, 0, 0, 1, 0, 0};
+    h.set_symmetry_operations(2, 1, rotations, translations);
+    constexpr int nk = 3;
+    const std::vector<int> loaded_full_indices = ibz_input ? std::vector<int>{0, 1}
+                                                           : std::vector<int>{0, 1, 2};
+    const int n_loaded_kpoints = static_cast<int>(loaded_full_indices.size());
+    std::vector<double> kpoints, energies, occupations, kweights;
+    constexpr double BETA = 8, MU = 0.1;
+    for (const int ik_full : loaded_full_indices)
+    {
+        kpoints.insert(kpoints.end(), {2 * pi * ik_full / (4 * nk), 0, 0});
+        const double weight = 1.0 / nk;
+        kweights.push_back(ibz_input && ik_full == 1 ? 2 * weight : weight);
+        const double occ_scale = ibz_input ? n_loaded_kpoints * kweights.back() : 1.0;
+        for (double e : {-0.2, 0.4})
+        {
+            energies.push_back(e + 0.03 * std::cos(2 * pi * ik_full / nk));
+            occupations.push_back(occ_scale * 2.0 / (1 + std::exp(BETA * (energies.back() - MU))));
+        }
+    }
+    if (ibz_input)
+        h.set_kgrids_kvec(nk, 1, 1, kpoints, kweights);
+    else
+        h.set_kgrids_kvec(nk, 1, 1, kpoints);
+    h.set_scf_dimension(1, n_loaded_kpoints, 2, 2);
+    h.set_wg_ekb_efermi(1, n_loaded_kpoints, 2, occupations.data(), energies.data(), MU);
+    h.set_fermi_dirac_reference(1 / BETA, MU, 2, 1e-12);
+    const double a = 1 / std::sqrt(2.0);
+    const Z orbitals[]{a, a, -a, a};
+    for (int ik = 0; ik < n_loaded_kpoints; ++ik) h.set_wfc_packed(0, ik, 2, 2, orbitals);
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (rank == 0)
+    {
+        const int r[]{0, 0, 0};
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j)
+            {
+                const double c = i == j ? 0.2 : 0.035;
+                h.set_lri_coeff(LIBRPA_ROUTING_LIBRI, i, j, 1, 1, 1, r, &c);
+                if (j < i) continue;
+                const Z full = i == j ? 0.7 : 0.08;
+                const Z cut = i == j ? 0.5 : 0.04;
+                for (int ik = 0; ik < n_loaded_kpoints; ++ik)
+                {
+                    const double scale =
+                        1 + 0.2 * std::cos(2 * pi * loaded_full_indices[ik] / nk);
+                    const Z v = full * scale, vc = cut * scale;
+                    h.set_aux_bare_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &v, 0);
+                    h.set_aux_cut_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &vc, 0);
+                }
+            }
+    }
+    const std::vector<double> times{1, 3, 5, 7}, weights(4, 2);
+    const std::vector<int> bosons{0, 1, -1, 2, -2}, fermions{0, -1, 1, -2, 2, -3, 3, -4};
+    const auto transform =
+        ThermalGWTransform::from_quadrature(BETA, times, weights, bosons, fermions);
+    const auto b = transform.copy_bosonic_frequency_to_time();
+    const auto f = transform.copy_fermionic_time_to_frequency();
+    std::vector<double> br(b.size), bi(b.size), fr(f.size), fi(f.size);
+    for (int i = 0; i < b.size; ++i)
+    {
+        br[i] = b.c[i].real();
+        bi[i] = b.c[i].imag();
+    }
+    for (int i = 0; i < f.size; ++i)
+    {
+        fr[i] = f.c[i].real();
+        fi[i] = f.c[i].imag();
+    }
+    h.set_external_thermal_gw_grid(BETA, 1, 2, 3, 1e-10, 4, 5, 8, times.data(), bosons.data(),
+                                   fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
+    librpa::Options opts;
+    opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
+    opts.nfreq = 3;
+    opts.ntau = 4;
+    opts.use_symmetry_exx = symmetry_flags & 1 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.use_symmetry_rpa = symmetry_flags & 2 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.use_symmetry_gw = symmetry_flags & 4 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+    opts.use_shrink_abfs = opts.use_shrink_chi = LIBRPA_SWITCH_OFF;
+    opts.replace_w_head = LIBRPA_SWITCH_OFF;
+    opts.use_fullcoul_eps = LIBRPA_SWITCH_ON;
+    opts.use_fullcoul_wc = opts.use_fullcoul_exx = LIBRPA_SWITCH_OFF;
+    opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
+    opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G = opts.libri_g0w0_threshold_Wc = 0;
+    opts.libri_exx_threshold_C = opts.libri_exx_threshold_D = opts.libri_exx_threshold_V = 0;
+    opts.n_params_anacon = -1;
+    opts.option_qpe_solver = 2;
+
+    LibrpaQsgwControls controls{};
+    librpa_init_qsgw_controls(&controls);
+    controls.min_iterations = controls.max_iterations = 2;
+    controls.checkpoint_file = "none";
+    controls.restart_file = "none";
+    controls.export_hamiltonian = 0;
+    controls.update_hartree = 0;
+    controls.output_qp = 1;
+    controls.state_high = 2;
+    controls.expand_ibz = ibz_input ? 1 : 0;
+    controls.cut_mode = 1;
+    controls.unoccupied_keep = 1;
+    controls.cut_shift_ha = 0.0;
+
+    std::vector<double> vxc_buf(n_loaded_kpoints * 8, 0.0);
+    std::vector<LibrpaQsgwMatrix> vxc_views;
+    for (int ik = 0; ik < n_loaded_kpoints; ++ik)
+    {
+        vxc_buf[ik * 8 + 0] = -0.02;
+        vxc_buf[ik * 8 + 6] = 0.015;
+        vxc_views.push_back({0, ik, 2, 1, vxc_buf.data() + ik * 8});
+    }
+    LibrpaQsgwInput input{};
+    input.n_vxc = static_cast<int>(vxc_views.size());
+    input.vxc = vxc_views.data();
+
+    auto task = h.create_qsgw_task(opts, controls);
+    librpa_prepare_qsgw_task(task.get());
+    librpa_set_qsgw_input(task.get(), rank ? nullptr : &input);
+    librpa_run_qsgw_task(task.get());
+    if (ds->mf.get_n_kpoints() != nk)
+        throw std::runtime_error("IBZ thermal QSGW did not expand to the full BvK grid");
+    std::vector<double> state{ds->mf.get_efermi()};
+    for (int ik = 0; ik < nk; ++ik)
+        for (int b_idx = 0; b_idx < 2; ++b_idx)
+        {
+            state.push_back(ds->mf.get_eigenvals()[0](ik, b_idx));
+            state.push_back(ds->mf.get_weight()[0](ik, b_idx));
+        }
+    return state;
+}
 }  // namespace
 
 int main(int argc, char **argv)
@@ -225,6 +373,22 @@ int main(int argc, char **argv)
                 for (std::size_t i = 16; i < full.size(); ++i)
                     std::cout << "THERMAL_SIGC_IBZ_VALUE i=" << i << " full=" << full[i]
                               << " ibz=" << ibz[i] << '\n';
+        }
+        const auto qsgw_full = run_qsgw(device, 0, false);
+        const auto qsgw_ibz = run_qsgw(device, 7, true);
+        if (rank == 0)
+        {
+            double qsgw_error = 0.0;
+            if (qsgw_full.size() != qsgw_ibz.size() || qsgw_full.size() != 13) status = 1;
+            if (!status)
+                for (std::size_t i = 0; i < qsgw_full.size(); ++i)
+                {
+                    if (!std::isfinite(qsgw_ibz[i])) status = 1;
+                    qsgw_error = std::max(qsgw_error, std::abs(qsgw_full[i] - qsgw_ibz[i]));
+                }
+            if (qsgw_error > 1e-10) status = 1;
+            std::cout << "THERMAL_QSGW_IBZ_API device=" << device
+                      << " max_state_error=" << qsgw_error << " mu=" << qsgw_ibz[0] << '\n';
         }
     }
     catch (const std::exception &error)

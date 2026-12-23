@@ -520,7 +520,7 @@ void librpa_int::api::build_gw_sigma_for_task(
                 unsupported("thermal GPU contractions require HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
 #endif
                 if (strict_2d || on_response || opts.read_sigc_mat_rf == LIBRPA_SWITCH_ON)
-                    unsupported("thermal GPU execution requires a fresh 3D G0W0 calculation");
+                    unsupported("thermal GPU execution requires a fresh 3D GW calculation without shared cRPA");
             }
             if (opts.parallel_routing != LIBRPA_ROUTING_AUTO &&
                 opts.parallel_routing != LIBRPA_ROUTING_LIBRI)

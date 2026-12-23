@@ -38,7 +38,8 @@ The task API is available without building the command-line driver.
 
 ## Finite-temperature QSGW for metals
 
-Use the experimental three-dimensional scalar-spin CPU path with LibRI.
+Use the experimental three-dimensional scalar-spin LibRI path on CPU, or on
+HIP/DCU builds with `use_gpu = true`, DDLA and `LIBRPA_USE_LIBRI_GPU`.
 Start from a complete QSGW input, including the usual Hartree files when
 feedback is enabled. Select the thermal route explicitly. For example, the
 following additional settings describe an illustrative grid at
@@ -85,14 +86,15 @@ when occupations disagree. A sidecar alone does not activate this mode.
 The SCF mesh fixes the electron count. Each trial of the inner Hartree
 loop solves for a common chemical potential and refills the mesh. Updated
 band-path occupations use that chemical potential and contribute no charge
-to the solve. The optional Hamiltonian cut expands across adjacent live
-levels separated by at most `1e-4 Ha` in this mode.
+to the solve. The optional Hamiltonian cut expands across adjacent live levels separated by
+at most `1e-4 Ha` and closes any split initial reference multiplets in this
+mode, keeping the fixed-frame projector symmetry-safe across outer iterations.
 
 For analytic head and wing corrections use `option_dielect_func = 3`
 and velocities with intraband matrix elements. With an interband-only
 input use `qsgw_headwing_velocity = current_hr` and the corresponding
 native operators. The thermal QSGW implementation excludes SOC, strict
-2D screening, GPU execution and distributed SCF eigenvectors.
+2D screening, shared cRPA on GPU and distributed SCF eigenvectors.
 Use `qsgw_checkpoint_file` and `qsgw_restart_file` for continuation.
 Both thermal transforms and the temperature must match on restart.
 Reading a fixed `SigcRF` at every step is rejected.

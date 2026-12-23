@@ -325,7 +325,8 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
                                      const std::vector<double>& frequencies,
                                      const LibrpaOptions& options,
                                      const librpa_int::qsgw::HamiltonianCutOptions* cut,
-                                     bool spinor_pt)
+                                     bool spinor_pt,
+                                     const SpinKMatrixMap* reference_hamiltonian = nullptr)
 {
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
@@ -355,7 +356,9 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
         {
             try
             {
-                const int active = cut ? active_band_count(live, spin, kpoint, *cut)
+                const Matz* ref_block =
+                    reference_hamiltonian ? &reference_hamiltonian->at(spin).at(kpoint) : nullptr;
+                const int active = cut ? active_band_count(live, spin, kpoint, *cut, ref_block)
                                        : live.get_n_bands();
                 blocks[kpoint] = build_active_correlation_potential(
                     live, frequencies, data.at(kpoint), spin, kpoint, settings, active);
@@ -1555,13 +1558,14 @@ void Task::run()
                 const auto* window =
                     apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
                 const SpinKMatrixMap correlation =
-                    build_correlation_map(dataset->mf, sigma, frequencies, opts, window, spinor_pt);
+                    build_correlation_map(dataset->mf, sigma, frequencies, opts, window, spinor_pt,
+                                          &reference_hamiltonian);
                 SpinKMatrixMap correlation_band;
                 if (compute_band)
                 {
                     correlation_band =
                         build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts,
-                                              window, spinor_pt);
+                                              window, spinor_pt, &band_reference_hamiltonian);
                 }
                 HermiticityResidual skew;
                 const auto report_skew = [&](const char* channel)

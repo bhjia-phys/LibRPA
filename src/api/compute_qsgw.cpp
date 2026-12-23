@@ -274,11 +274,18 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                         "Thermal QSGW requires FD occupations and an external GW transform");
                 if (options->use_2d_dielectric == LIBRPA_SWITCH_ON ||
                     options->use_kpara_scf_eigvec == LIBRPA_SWITCH_ON ||
-                    options->use_gpu == LIBRPA_SWITCH_ON || ds->mf.get_n_spinor() != 1 ||
+                    ds->mf.get_n_spinor() != 1 ||
                     (options->parallel_routing != LIBRPA_ROUTING_AUTO &&
                      options->parallel_routing != LIBRPA_ROUTING_LIBRI))
                     throw LIBRPA_INVALID_ARGUMENT(
-                        "Thermal QSGW requires 3D, scalar spin, CPU LibRI and replicated SCF states");
+                        "Thermal QSGW requires 3D, scalar spin, LibRI and replicated SCF states");
+                if (options->use_gpu == LIBRPA_SWITCH_ON)
+                {
+#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)
+                    throw LIBRPA_INVALID_ARGUMENT(
+                        "Thermal GPU QSGW requires HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
+#endif
+                }
                 if (tetrahedron_source_g_requested())
                     throw LIBRPA_INVALID_ARGUMENT("Thermal QSGW requires direct mesh summation");
                 if (options->read_sigc_mat_rf == LIBRPA_SWITCH_ON)
