@@ -157,6 +157,17 @@ int main(int argc, char **argv)
         require(driver::driver_params.qsgw_mixer == "pulay" &&
                     driver::driver_params.qsgw_mixing_beta == 0.75,
                 "valid qsgw_mixer = pulay was not preserved");
+        parse(path,
+              "use_2d_dielectric = true\n"
+              "prefix_coul_hartree = v1_coulomb_hartree_iq_\n"
+              "prefix_lri_coeff_hartree = v1_Cs_hartree_data_\n"
+              "qsgw_mixer = pulay\n",
+              true, "qsgw");
+        require(driver::driver_params.qsgw_update_hartree &&
+                    driver::get_bool(driver::opts.use_2d_dielectric) &&
+                    driver::driver_params.prefix_coul_hartree == "v1_coulomb_hartree_iq_" &&
+                    driver::driver_params.prefix_lri_coeff_hartree == "v1_Cs_hartree_data_",
+                "default-on QSGW Hartree with use_2d_dielectric=true did not parse cleanly");
         bool rejected_mixer = false;
         try { parse(path, "qsgw_update_hartree = false\nqsgw_mixer = bogus\n", true, "qsgw"); }
         catch (const std::runtime_error &error)
