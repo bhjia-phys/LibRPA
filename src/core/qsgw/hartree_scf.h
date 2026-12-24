@@ -26,11 +26,12 @@ public:
 };
 
 double hartree_error(const HartreeGrid& trial, const HartreeGrid& output);
-SpinKMatrixMap project_hartree(const HartreeGrid& ao, const MeanField& reference);
+SpinKMatrixMap project_hartree(const HartreeGrid& ao, const MeanField& reference,
+                               bool validate_reference = true);
 // Root supplies the complete AO mesh. Each rank owns the same reference.
 // Only root receives the mesh in the reference basis.
 SpinKMatrixMap project_hartree_root(const HartreeGrid& ao, const MeanField& reference,
-                                    const MpiCommHandler& comm);
+                                    const MpiCommHandler& comm, bool validate_reference = true);
 SpinKMatrixMap replace_hartree(const SpinKMatrixMap& initial, const SpinKMatrixMap& entering,
                                const SpinKMatrixMap& trial, const SpinKMatrixMap& reference,
                                const MeanField& frozen, const HamiltonianCutOptions& cut);

@@ -23,6 +23,7 @@
 #include "../../utils/constants.h"
 #include "../../utils/ordered_text.h"
 #include "../../utils/profiler.h"
+#include "../../utils/utils_mem.h"
 #include "../gw_qp.h"
 #include "../soc_sector_projection.h"
 #include "band_remap.h"
@@ -984,11 +985,21 @@ void Task::run()
     HartreeGrid delta_hartree_ao, delta_hartree_path;
     double density_delta_frobenius = 0.0;
     const bool inner = controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner;
+    if (controls_.qsgw_update_hartree)
+    {
+        collective_all_stage(dataset->comm_h, "QSGW Hartree reference validation",
+                             [&]
+                             {
+                                 validate_vxc_reference_meanfield(reference);
+                                 if (compute_band && dataset->comm_h.is_root())
+                                     validate_vxc_reference_meanfield(*band_reference);
+                             });
+    }
     int owner_density = 0;
     if (inner && dataset->comm_h.nprocs > 1)
     {
         const char* option = std::getenv("LIBRPA_HARTREE_K_OWNER");
-        const int request = option && option[0] == '1' && !option[1];
+        const int request = !(option && option[0] == '0' && !option[1]);
         dataset->comm_h.allreduce(&request, &owner_density, 1, MPI_MIN);
         if (owner_density && dataset->comm_h.is_root())
             lib_printf("QSGW Hartree: k-owner density, synchronize accepted eigenpairs only\n");
@@ -1021,11 +1032,11 @@ void Task::run()
     const auto install_hartree = [&](HartreeGrid mesh)
     {
         delta_hartree_ao = std::move(mesh);
-        delta_hartree = project_hartree(delta_hartree_ao, reference);
+        delta_hartree = project_hartree(delta_hartree_ao, reference, false);
         if (compute_band)
         {
             delta_hartree_path = band_field(delta_hartree_ao);
-            delta_hartree_band = project_hartree(delta_hartree_path, *band_reference);
+            delta_hartree_band = project_hartree(delta_hartree_path, *band_reference, false);
         }
     };
     const auto report_hartree = [&](int state, const char* phase)
@@ -1086,33 +1097,45 @@ void Task::run()
                             row(out, "summary", 0, 0, 0.0);
                             if (offset == 0)
                             {
-                                const auto write = [&](const char* kind, const auto& block)
+                                if (controls_.qsgw_write_iteration_matrices)
                                 {
-                                    utils::ordered_text_rows(block.nr(), block.nc(),
-                                        [&](std::ostream& line, int i)
-                                        {
-                                            line << std::scientific << std::setprecision(17);
-                                            for (int j = 0; j != block.nc(); ++j)
-                                                row(line, kind, i + 1, j + 1, block(i, j));
-                                        },
-                                        [&](const std::string& text) { out << text; });
-                                };
-                                write("ao", ao);
-                                write("ks", matrix);
+                                    const auto write = [&](const char* kind, const auto& block)
+                                    {
+                                        utils::ordered_text_rows(block.nr(), block.nc(),
+                                            [&](std::ostream& line, int i)
+                                            {
+                                                line << std::scientific << std::setprecision(17);
+                                                for (int j = 0; j != block.nc(); ++j)
+                                                    row(line, kind, i + 1, j + 1, block(i, j));
+                                            },
+                                            [&](const std::string& text) { out << text; });
+                                    };
+                                    write("ao", ao);
+                                    write("ks", matrix);
+                                }
                             }
                             else
                                 for (int i = 0; i != matrix.nr(); ++i)
                                     row(out, "ks_diagonal", i + 1, i + 1, matrix(i, i));
-                            // Append complete k blocks in their original order. Keep the callback
-                            // payload bounded independently of the number of k points.
-                            output_text(OutputKind::Hartree, out.str(), state, 0, true);
-                            out.str("");
-                            out.clear();
+                            // Flush periodically so the callback payload stays bounded without
+                            // opening/closing the file per k-point in summary-only mode.
+                            if (controls_.qsgw_write_iteration_matrices || out.tellp() >= (4 << 20))
+                            {
+                                output_text(OutputKind::Hartree, out.str(), state, 0, true);
+                                out.str("");
+                                out.clear();
+                            }
                         }
                 };
                 write_channel("grid", 0, delta_hartree);
                 if (compute_band)
                     write_channel("band", reference.get_n_kpoints(), delta_hartree_band);
+                if (out.tellp() > 0)
+                {
+                    output_text(OutputKind::Hartree, out.str(), state, 0, true);
+                    out.str("");
+                    out.clear();
+                }
                 if (controls_.qsgw_write_iteration_matrices)
                 {
                     const std::string component = std::string("delta_vh_") + phase;
@@ -1414,9 +1437,26 @@ void Task::run()
                 });
         }
     };
+    HartreeKernel hartree_kernel;
+    if (inner && opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+    {
+        const auto& aux =
+            enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
+        hartree_kernel = prepare_qsgw_hartree(
+            dataset->basis_wfc, aux, *input_.hartree_cs_raw, *input_.hartree_coulomb_q0,
+            dataset->pbc, dataset->comm_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+    }
     if (controls_.qsgw_update_hartree)
     {
-        auto mesh = evaluate_hartree({}, dataset->build_hartree_density());
+        // Once the packed Hartree plan is prepared (or on non-root ranks that never
+        // serialize checkpoints or run the root-only LibRI fallback), release raw Cs.
+        if (!dataset->comm_h.is_root() ||
+            (hartree_kernel && controls_.qsgw_checkpoint_file == "none"))
+        {
+            input_.hartree_cs_raw.reset();
+            release_free_mem();
+        }
+        auto mesh = evaluate_hartree(hartree_kernel, dataset->build_hartree_density());
         collective_root_stage(dataset->comm_h, "QSGW entering Hartree projection",
                               [&] { install_hartree(std::move(mesh)); });
     }
@@ -1425,7 +1465,8 @@ void Task::run()
     {
         completed_iterations = iteration;
         const EigenvalueSnapshot previous = eigenvalue_snapshot(dataset->mf);
-        report_hartree(iteration - 1, "entering");
+        if (controls_.qsgw_write_iteration_matrices || iteration == starting_iteration + 1)
+            report_hartree(iteration - 1, "entering");
         dataset->invalidate_compute_objects();
         profiler.start("qsgw_prepare_optical");
         // Invalidation clears the context. The previous update already checked
@@ -1669,15 +1710,6 @@ void Task::run()
         if (inner && apply_cut)
             collective_root_stage(dataset->comm_h, "QSGW frozen cut",
                                   [&] { frozen.emplace(dataset->mf); });
-        HartreeKernel kernel;
-        if (inner && opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
-        {
-            const auto& aux =
-                enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
-            kernel = prepare_qsgw_hartree(dataset->basis_wfc, aux, *input_.hartree_cs_raw,
-                                          *input_.hartree_coulomb_q0, dataset->pbc, dataset->comm_h,
-                                          opts.use_gpu == LIBRPA_SWITCH_ON);
-        }
         HartreeMixer mixer;
         HartreeGrid trial = delta_hartree_ao;
         auto trial_ks = delta_hartree;
@@ -1707,7 +1739,7 @@ void Task::run()
             if (!controls_.qsgw_update_hartree) break;
             const double build_start = MPI_Wtime();
             if (!owner_density) density = dataset->build_hartree_density();
-            auto mesh = evaluate_hartree(kernel, std::move(density));
+            auto mesh = evaluate_hartree(hartree_kernel, std::move(density));
             const double build_end = MPI_Wtime();
             int accepted = 0;
             double error_ev = 0;
@@ -1725,7 +1757,7 @@ void Task::run()
                     {
                         // Test the uncut fixed-basis residual, including the path.
                         // Only a trial close on the mesh needs a path transform.
-                        const auto candidate = project_hartree(mesh, reference);
+                        const auto candidate = project_hartree(mesh, reference, false);
                         error_ev = std::max(
                             error_ev,
                             HA2EV *
@@ -1736,8 +1768,8 @@ void Task::run()
                         {
                             path = band_field(mesh);
                             const auto path_trial = band_field(trial);
-                            candidate_band = project_hartree(path, *band_reference);
-                            trial_band = project_hartree(path_trial, *band_reference);
+                            candidate_band = project_hartree(path, *band_reference, false);
+                            trial_band = project_hartree(path_trial, *band_reference, false);
                             error_ev = std::max({error_ev, HA2EV * hartree_error(path_trial, path),
                                                  HA2EV * measure_spin_k_hamiltonian_residual(
                                                              candidate_band, trial_band)
@@ -1763,14 +1795,14 @@ void Task::run()
             dataset->comm_h.bcast(&accepted, 1, 0);
             const bool advance = !accepted && step < controls_.qsgw_hartree_max_iter;
             if (advance && owner_density)
-                trial_ks = project_hartree_root(trial, reference, dataset->comm_h);
+                trial_ks = project_hartree_root(trial, reference, dataset->comm_h, false);
             collective_root_stage(
                 dataset->comm_h, "QSGW Hartree trial replacement",
                 [&]
                 {
                     if (advance)
                     {
-                        if (!owner_density) trial_ks = project_hartree(trial, reference);
+                        if (!owner_density) trial_ks = project_hartree(trial, reference, false);
                         mixed_hamiltonian =
                             replace_hartree(fixed, delta_hartree, trial_ks, reference_hamiltonian,
                                             frozen ? *frozen : reference, cut_options);

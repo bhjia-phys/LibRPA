@@ -623,6 +623,29 @@ int main(int argc, char** argv)
             }
             require(norm > 1e-4, "Hartree oracle fixture is accidentally zero");
             require(error < 2e-12, "Hartree differs from finite-supercell AO ERI oracle");
+            if (shift == 0.0)
+            {
+                const auto kernel = prepare_qsgw_hartree(fixture.ao, fixture.aux, fixture.all_cs,
+                                                         fixture.metric, fixture.pbc, comm, gpu);
+                require(static_cast<bool>(kernel),
+                        "Packed QSGW Hartree kernel failed to prepare on unshifted mesh");
+                const auto packed = kernel(fixture.density);
+                if (comm.is_root())
+                {
+                    double packed_error = 0.0;
+                    for (int k = 0; k != nk; ++k)
+                        packed_error = std::max(packed_error, matrix_error(packed.at(k), reference[k]));
+                    require(packed_error < 2e-12,
+                            "Packed real-space Hartree kernel differs from AO ERI oracle");
+                }
+                std::vector<Matz> zero_packed;
+                for (int k = 0; k != nk; ++k) zero_packed.emplace_back(nao, nao, MAJOR::COL);
+                const auto packed_zero = kernel(zero_packed);
+                if (comm.is_root())
+                    for (int k = 0; k != nk; ++k)
+                        require(matrix_error(packed_zero.at(k), zero_packed[k]) < 1e-15,
+                                "Packed real-space Hartree kernel failed zero-density control");
+            }
             std::vector<Vector3_Order<double>> targets = fixture.pbc.kfrac_list;
             targets.push_back({0.173, 0.0, 0.0});
             targets.push_back({-0.219, 0.0, 0.0});

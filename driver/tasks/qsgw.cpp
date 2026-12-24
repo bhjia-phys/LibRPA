@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../../src/utils/gw_options.h"
+#include "../../src/utils/utils_mem.h"
 #include "../../src/io/fs.h"
 #include "../../src/io/global_io.h"
 #include "../../src/mpi/collective_stage.h"
@@ -338,6 +339,15 @@ void driver::task_qsgw()
             }
         });
     librpa_set_qsgw_input(task.get(), mpi_comm_global_h.is_root() ? &input : nullptr);
+    // Release host copies that have already been copied into the QSGW task.
+    std::vector<librpa::reader::HartreeLriBlock>().swap(hartree_lri);
+    std::vector<LibrpaQsgwLriBlock>().swap(hartree_lri_views);
+    hartree_metric.reset();
+    vxc.clear();
+    vxc_band.clear();
+    std::vector<LibrpaQsgwMatrix>().swap(vxc_views);
+    std::vector<LibrpaQsgwMatrix>().swap(band_views);
+    release_free_mem();
     OutputFiles outputs{opts.output_dir, native ? &*native : nullptr, ns, {}};
     librpa_set_qsgw_output_sink(
         task.get(), [](const LibrpaQsgwOutput* event, void* context)
