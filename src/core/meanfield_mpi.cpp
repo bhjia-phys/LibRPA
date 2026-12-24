@@ -219,165 +219,189 @@ void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basi
     const int stride = owners ? owners->nprocs : 1;
     if (stride <= 0 || (owners && (owners->myid < 0 || owners->myid >= stride)))
         throw LIBRPA_RUNTIME_ERROR("Invalid magnetic covariance owner communicator");
+    std::vector<int> targets;
     for (int target = owners ? owners->myid : 0; target < mf.get_n_kpoints(); target += stride)
+        targets.push_back(target);
+    std::exception_ptr first_error;
+    int has_error = 0;
+#pragma omp parallel for schedule(dynamic) if (targets.size() > 1)
+    for (int idx = 0; idx < static_cast<int>(targets.size()); ++idx)
     {
-        std::vector<ComplexMatrix> inverse;
-        for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+        int failed = 0;
+#pragma omp atomic read
+        failed = has_error;
+        if (failed) continue;
+        try
         {
-            auto c = packed(spin, target);
-            const auto adjoint = transpose(c, true);
-            const bool rectangular = bands != dimension;
-            if (rectangular) c = adjoint * c;
-            const auto gram = c;
-            std::vector<int> pivot(bands);
-            std::vector<std::complex<double>> work(bands);
-            int info = 0;
-            LapackConnector::getrf(bands, bands, c.c, bands, pivot.data(), info);
-            if (!info)
-                LapackConnector::getri(bands, c.c, bands, pivot.data(), work.data(), bands, info);
-            if (info)
-                throw LIBRPA_RUNTIME_ERROR("magnetic endpoint weights found a singular KS frame");
-            if (rectangular)
-            {
-                const auto infinity_norm = [](const ComplexMatrix &matrix)
-                {
-                    double result = 0;
-                    for (int row = 0; row < matrix.nr; ++row)
-                    {
-                        double sum = 0;
-                        for (int col = 0; col < matrix.nc; ++col)
-                            sum += std::abs(matrix(row, col));
-                        if (!std::isfinite(sum))
-                            return std::numeric_limits<double>::infinity();
-                        result = std::max(result, sum);
-                    }
-                    return result;
-                };
-                const double condition = infinity_norm(gram) * infinity_norm(c);
-                if (!std::isfinite(condition) ||
-                    condition * std::numeric_limits<double>::epsilon() > tolerance)
-                    throw LIBRPA_RUNTIME_ERROR("magnetic covariance found an ill-conditioned KS frame");
-                // A left inverse recovers the sewing only inside the retained
-                // span. The reconstruction check below must also pass.
-                c = c * adjoint;
-            }
-            inverse.push_back(std::move(c));
-        }
-        for (std::size_t operation = 0; operation < context.spin_operations.size(); ++operation)
-        {
-            const auto &op = context.spin_operations[operation];
-            auto source_k = apply_space_group_rotation_to_kpoint(
-                context.rspace_operations.at(op.spatial_id), pbc.kfrac_list[target]);
-            if (op.antiunitary) source_k = source_k * -1.0;
-            const int source =
-                fold_fractional_kpoint_to_targets(source_k, pbc.kfrac_list, 1e-8).target_k_index;
-            if (source < 0)
-                throw LIBRPA_RUNTIME_ERROR(
-                    "magnetic endpoint weights require a symmetry-closed k grid");
-            auto member = build_symmetry_kspace_operation_member(
-                context, static_cast<int>(op.spatial_id), op.antiunitary, pbc.kfrac_list[target],
-                pbc.kfrac_list[source], lmax);
-            member.action_id = operation;
+            const int target = targets[idx];
+            std::vector<ComplexMatrix> inverse;
             for (int spin = 0; spin < mf.get_n_spins(); ++spin)
             {
-                ComplexMatrix generated(dimension, bands);
-                if (components == 2)
+                auto c = packed(spin, target);
+                const auto adjoint = transpose(c, true);
+                const bool rectangular = bands != dimension;
+                if (rectangular) c = adjoint * c;
+                const auto gram = c;
+                std::vector<int> pivot(bands);
+                std::vector<std::complex<double>> work(bands);
+                int info = 0;
+                LapackConnector::getrf(bands, bands, c.c, bands, pivot.data(), info);
+                if (!info)
+                    LapackConnector::getri(bands, c.c, bands, pivot.data(), work.data(), bands, info);
+                if (info)
+                    throw LIBRPA_RUNTIME_ERROR("magnetic endpoint weights found a singular KS frame");
+                if (rectangular)
                 {
-                    const std::array<ComplexMatrix, 2> source_c{*mf.find_wfc(spin, 0, source),
-                                                                *mf.find_wfc(spin, 1, source)};
-                    const auto rotated = rotate_headwing_spinor_wfc_to_kstar_member(
-                        context, member, layouts, atom_nw, pbc.kfrac_list[source], source_c,
-                        &pbc.kfrac_list[target]);
-                    for (int component = 0; component < 2; ++component)
-                        for (int ao = 0; ao < naos; ++ao)
-                            for (int band = 0; band < bands; ++band)
-                                generated(component * naos + ao, band) =
-                                    rotated[component](band, ao);
-                }
-                else
-                    generated =
-                        transpose(rotate_headwing_wfc_to_kstar_member(
-                                      context, member, layouts, atom_nw, pbc.kfrac_list[source],
-                                      *mf.find_wfc(spin, 0, source), &pbc.kfrac_list[target]),
-                                  false);
-                const auto sewing = inverse[spin] * generated;
-                const auto metric = transpose(sewing, true) * sewing;
-                // Sewing maps source columns into target rows. B^dagger B acts
-                // on the source only. Report its indices separately from the
-                // energy/occupation commutators, which have one index at each k.
-                struct Peak
-                {
-                    double value = 0;
-                    int row = -1, col = -1;
-                    void record(double x, int i, int j)
+                    const auto infinity_norm = [](const ComplexMatrix &matrix)
                     {
-                        if (!std::isfinite(x))
-                            throw LIBRPA_RUNTIME_ERROR("magnetic covariance found non-finite residual");
-                        if (x > value) *this = {x, i, j};
-                    }
-                };
-                Peak span, unitarity, energy, occupation, endpoint;
-                if (bands != dimension)
-                {
-                    const auto reconstructed = packed(spin, target) * sewing;
-                    double scale = 0;
-                    for (int i = 0; i < generated.size; ++i)
-                    {
-                        span.record(std::abs(reconstructed.c[i] - generated.c[i]),
-                                    i / bands, i % bands);
-                        scale = std::max(scale, std::abs(generated.c[i]));
-                    }
-                    if (!(scale > 0))
-                        throw LIBRPA_RUNTIME_ERROR("magnetic covariance found a zero KS frame");
-                    span.value /= scale;
-                }
-                for (int row = 0; row < bands; ++row)
-                    for (int col = 0; col < bands; ++col)
-                    {
-                        unitarity.record(std::abs(metric(row, col) - (row == col ? 1.0 : 0.0)),
-                                         row, col);
-                        const double b = std::abs(sewing(row, col));
-                        const double et = mf.get_eigenvals()[spin](target, row);
-                        const double es = mf.get_eigenvals()[spin](source, col);
-                        energy.record(b * std::abs(et - es) /
-                                          std::max({1.0, std::abs(et), std::abs(es)}),
-                                      row, col);
-                        occupation.record(b * mf.get_n_kpoints() *
-                                              std::abs(mf.get_weight()[spin](target, row) -
-                                                       mf.get_weight()[spin](source, col)),
-                                          row, col);
-                        if (!weights.empty())
-                            endpoint.record(b * std::abs(weights[spin][target][row] -
-                                                         weights[spin][source][col]),
-                                            row, col);
-                    }
-                const auto residual = std::max({span.value, unitarity.value, energy.value,
-                                                occupation.value, endpoint.value});
-                if (!std::isfinite(residual) || residual > tolerance)
-                {
-                    std::ostringstream message;
-                    message << "magnetic KS/endpoint-weight covariance failed: k=" << target
-                            << ", source=" << source << ", spin=" << spin
-                            << ", operation=" << operation << ", residual=" << residual
-                            << ", spatial_id=" << op.spatial_id << ", antiunitary=" << op.antiunitary
-                            << ", tolerance=" << tolerance;
-                    const auto report = [&](const char *name, const Peak &peak, const char *indices)
-                    {
-                        message << ", " << name << "=" << peak.value;
-                        if (peak.value > tolerance)
-                            message << " (" << indices << " 1-based: " << peak.row + 1
-                                    << "," << peak.col + 1 << ")";
+                        double result = 0;
+                        for (int row = 0; row < matrix.nr; ++row)
+                        {
+                            double sum = 0;
+                            for (int col = 0; col < matrix.nc; ++col)
+                                sum += std::abs(matrix(row, col));
+                            if (!std::isfinite(sum))
+                                return std::numeric_limits<double>::infinity();
+                            result = std::max(result, sum);
+                        }
+                        return result;
                     };
-                    if (bands != dimension) report("span", span, "component-AO/source band");
-                    report("unitarity", unitarity, "source/source bands");
-                    report("energy", energy, "target/source bands");
-                    report("occupation", occupation, "target/source bands");
-                    if (!weights.empty()) report("endpoint", endpoint, "target/source bands");
-                    throw LIBRPA_RUNTIME_ERROR(message.str());
+                    const double condition = infinity_norm(gram) * infinity_norm(c);
+                    if (!std::isfinite(condition) ||
+                        condition * std::numeric_limits<double>::epsilon() > tolerance)
+                        throw LIBRPA_RUNTIME_ERROR("magnetic covariance found an ill-conditioned KS frame");
+                    // A left inverse recovers the sewing only inside the retained
+                    // span. The reconstruction check below must also pass.
+                    c = c * adjoint;
+                }
+                inverse.push_back(std::move(c));
+            }
+            for (std::size_t operation = 0; operation < context.spin_operations.size(); ++operation)
+            {
+                const auto &op = context.spin_operations[operation];
+                auto source_k = apply_space_group_rotation_to_kpoint(
+                    context.rspace_operations.at(op.spatial_id), pbc.kfrac_list[target]);
+                if (op.antiunitary) source_k = source_k * -1.0;
+                const int source =
+                    fold_fractional_kpoint_to_targets(source_k, pbc.kfrac_list, 1e-8).target_k_index;
+                if (source < 0)
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "magnetic endpoint weights require a symmetry-closed k grid");
+                auto member = build_symmetry_kspace_operation_member(
+                    context, static_cast<int>(op.spatial_id), op.antiunitary, pbc.kfrac_list[target],
+                    pbc.kfrac_list[source], lmax);
+                member.action_id = operation;
+                for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+                {
+                    ComplexMatrix generated(dimension, bands);
+                    if (components == 2)
+                    {
+                        const std::array<ComplexMatrix, 2> source_c{*mf.find_wfc(spin, 0, source),
+                                                                    *mf.find_wfc(spin, 1, source)};
+                        const auto rotated = rotate_headwing_spinor_wfc_to_kstar_member(
+                            context, member, layouts, atom_nw, pbc.kfrac_list[source], source_c,
+                            &pbc.kfrac_list[target]);
+                        for (int component = 0; component < 2; ++component)
+                            for (int ao = 0; ao < naos; ++ao)
+                                for (int band = 0; band < bands; ++band)
+                                    generated(component * naos + ao, band) =
+                                        rotated[component](band, ao);
+                    }
+                    else
+                        generated =
+                            transpose(rotate_headwing_wfc_to_kstar_member(
+                                          context, member, layouts, atom_nw, pbc.kfrac_list[source],
+                                          *mf.find_wfc(spin, 0, source), &pbc.kfrac_list[target]),
+                                      false);
+                    const auto sewing = inverse[spin] * generated;
+                    const auto metric = transpose(sewing, true) * sewing;
+                    // Sewing maps source columns into target rows. B^dagger B acts
+                    // on the source only. Report its indices separately from the
+                    // energy/occupation commutators, which have one index at each k.
+                    struct Peak
+                    {
+                        double value = 0;
+                        int row = -1, col = -1;
+                        void record(double x, int i, int j)
+                        {
+                            if (!std::isfinite(x))
+                                throw LIBRPA_RUNTIME_ERROR("magnetic covariance found non-finite residual");
+                            if (x > value) *this = {x, i, j};
+                        }
+                    };
+                    Peak span, unitarity, energy, occupation, endpoint;
+                    if (bands != dimension)
+                    {
+                        const auto reconstructed = packed(spin, target) * sewing;
+                        double scale = 0;
+                        for (int i = 0; i < generated.size; ++i)
+                        {
+                            span.record(std::abs(reconstructed.c[i] - generated.c[i]),
+                                        i / bands, i % bands);
+                            scale = std::max(scale, std::abs(generated.c[i]));
+                        }
+                        if (!(scale > 0))
+                            throw LIBRPA_RUNTIME_ERROR("magnetic covariance found a zero KS frame");
+                        span.value /= scale;
+                    }
+                    for (int row = 0; row < bands; ++row)
+                        for (int col = 0; col < bands; ++col)
+                        {
+                            unitarity.record(std::abs(metric(row, col) - (row == col ? 1.0 : 0.0)),
+                                             row, col);
+                            const double b = std::abs(sewing(row, col));
+                            const double et = mf.get_eigenvals()[spin](target, row);
+                            const double es = mf.get_eigenvals()[spin](source, col);
+                            energy.record(b * std::abs(et - es) /
+                                              std::max({1.0, std::abs(et), std::abs(es)}),
+                                          row, col);
+                            occupation.record(b * mf.get_n_kpoints() *
+                                                  std::abs(mf.get_weight()[spin](target, row) -
+                                                           mf.get_weight()[spin](source, col)),
+                                              row, col);
+                            if (!weights.empty())
+                                endpoint.record(b * std::abs(weights[spin][target][row] -
+                                                             weights[spin][source][col]),
+                                                row, col);
+                        }
+                    const auto residual = std::max({span.value, unitarity.value, energy.value,
+                                                    occupation.value, endpoint.value});
+                    if (!std::isfinite(residual) || residual > tolerance)
+                    {
+                        std::ostringstream message;
+                        message << "magnetic KS/endpoint-weight covariance failed: k=" << target
+                                << ", source=" << source << ", spin=" << spin
+                                << ", operation=" << operation << ", residual=" << residual
+                                << ", spatial_id=" << op.spatial_id << ", antiunitary=" << op.antiunitary
+                                << ", tolerance=" << tolerance;
+                        const auto report = [&](const char *name, const Peak &peak, const char *indices)
+                        {
+                            message << ", " << name << "=" << peak.value;
+                            if (peak.value > tolerance)
+                                message << " (" << indices << " 1-based: " << peak.row + 1
+                                        << "," << peak.col + 1 << ")";
+                        };
+                        if (bands != dimension) report("span", span, "component-AO/source band");
+                        report("unitarity", unitarity, "source/source bands");
+                        report("energy", energy, "target/source bands");
+                        report("occupation", occupation, "target/source bands");
+                        if (!weights.empty()) report("endpoint", endpoint, "target/source bands");
+                        throw LIBRPA_RUNTIME_ERROR(message.str());
+                    }
                 }
             }
         }
+        catch (...)
+        {
+#pragma omp critical(validate_sym_band_weights_err)
+            {
+                if (!first_error) first_error = std::current_exception();
+            }
+#pragma omp atomic write
+            has_error = 1;
+        }
     }
+    if (first_error) std::rethrow_exception(first_error);
 }
 
 void redistribute_meanfield_eigvecs_kblacs(

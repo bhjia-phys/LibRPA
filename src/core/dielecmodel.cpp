@@ -2534,34 +2534,57 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
             for (std::size_t r_begin = 0; r_begin < n_R; r_begin += r_block)
             {
                 const std::size_t r_len = std::min(r_block, n_R - r_begin);
-                // Precompute exp(+i 2pi k * R) for this R tile and local k points.
-                std::vector<std::complex<double>> phases(my_kpoints.size() * r_len);
-                for (std::size_t ik_loc = 0; ik_loc < my_kpoints.size(); ++ik_loc)
+                const std::size_t nk_loc = my_kpoints.size();
+                // Precompute exp(+/-i 2pi k * R) in col-major (nk_loc x r_len) for BLAS zgemm.
+                std::vector<std::complex<double>> phases_col(nk_loc * r_len);
+                std::vector<std::complex<double>> phases_conj_col(nk_loc * r_len);
+                for (std::size_t ro = 0; ro < r_len; ++ro)
                 {
-                    const auto &kfrac = kfrac_band[my_kpoints[ik_loc]];
-                    for (std::size_t ro = 0; ro < r_len; ++ro)
+                    const auto &Rv = all_R[r_begin + ro];
+                    auto *ph_dst = phases_col.data() + ro * nk_loc;
+                    auto *phc_dst = phases_conj_col.data() + ro * nk_loc;
+                    for (std::size_t ik_loc = 0; ik_loc < nk_loc; ++ik_loc)
                     {
-                        const auto &Rv = all_R[r_begin + ro];
+                        const auto &kfrac = kfrac_band[my_kpoints[ik_loc]];
                         const double ang =
                             (kfrac.x * Rv.x + kfrac.y * Rv.y + kfrac.z * Rv.z) * TWO_PI;
-                        phases[ik_loc * r_len + ro] = {std::cos(ang), std::sin(ang)};
+                        const std::complex<double> ph{std::cos(ang), std::sin(ang)};
+                        ph_dst[ik_loc] = ph;
+                        phc_dst[ik_loc] = std::conj(ph);
                     }
                 }
+
+                // Tiled k-batch size per OpenMP thread (~8 MiB cap for M_tile + M_tile_T).
+                const std::size_t k_tile_cap = std::max<std::size_t>(
+                    1, std::min<std::size_t>(
+                           std::max<std::size_t>(1, nk_loc),
+                           (8ULL << 20) / std::max<std::size_t>(1, 2 * n_ao2 * sizeof(std::complex<double>))));
+
+                // Collect active owned blocks in this R tile once.
+                std::vector<const OwnedCsBlock *> active_r_blocks;
+                for (const auto &blk : owned_blocks)
+                    if (blk.iR >= r_begin && blk.iR < r_begin + r_len)
+                        active_r_blocks.push_back(&blk);
 
                 for (std::size_t ch_begin = 0; ch_begin < n_ch; ch_begin += ch_block)
                 {
                     const std::size_t ch_len = std::min(ch_block, n_ch - ch_begin);
-                    std::vector<std::complex<double>> M_R(r_len * ch_len * n_ao2, {0.0, 0.0});
+                    // Layout: M_R[(c * r_len + ro) * n_ao2 + glob_ij], contiguous (n_ao2 x r_len) per channel.
+                    std::vector<std::complex<double>> M_R(ch_len * r_len * n_ao2, {0.0, 0.0});
 
-                    // Accumulate local k contributions: parallelized across disjoint ch slots.
                     const int ch_len_int = static_cast<int>(ch_len);
+                    const int m_ao2 = static_cast<int>(n_ao2);
+                    const int n_rlen = static_cast<int>(r_len);
 #pragma omp parallel
                     {
                         std::vector<std::complex<double>> P_col(as_size(n_states) *
                                                                 as_size(n_states));
                         std::vector<std::complex<double>> U_buf(as_size(n_basis) *
                                                                 as_size(n_states));
-                        std::vector<std::complex<double>> M_row(n_ao2);
+                        std::vector<std::complex<double>> M_tile(k_tile_cap * n_ao2);
+                        std::vector<std::complex<double>> M_tile_T(k_tile_cap * n_ao2);
+                        std::vector<std::complex<double>> ph_tile(k_tile_cap * r_len);
+                        std::vector<std::complex<double>> phc_tile(k_tile_cap * r_len);
 #pragma omp for schedule(static)
                         for (int c = 0; c < ch_len_int; ++c)
                         {
@@ -2569,11 +2592,41 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                             const std::size_t iomega = ch / 3;
                             const int alpha = static_cast<int>(ch % 3);
                             const double omega2 = this->omega[iomega] * this->omega[iomega];
+                            auto *M_R_c = M_R.data() + as_size(c) * r_len * n_ao2;
 
-                            for (std::size_t ik_loc = 0; ik_loc < my_kpoints.size(); ++ik_loc)
+                            std::size_t n_act = 0;
+                            std::vector<std::size_t> act_k;
+                            act_k.reserve(k_tile_cap);
+                            auto flush_k_tile = [&]() {
+                                if (n_act == 0) return;
+                                const int k_act = static_cast<int>(n_act);
+                                for (std::size_t ro = 0; ro < r_len; ++ro)
+                                {
+                                    const auto *ph_src = phases_col.data() + ro * nk_loc;
+                                    const auto *phc_src = phases_conj_col.data() + ro * nk_loc;
+                                    auto *ph_dst = ph_tile.data() + ro * n_act;
+                                    auto *phc_dst = phc_tile.data() + ro * n_act;
+                                    for (std::size_t a = 0; a < n_act; ++a)
+                                    {
+                                        ph_dst[a] = ph_src[act_k[a]];
+                                        phc_dst[a] = phc_src[act_k[a]];
+                                    }
+                                }
+                                zgemm_(&transN, &transN, &m_ao2, &n_rlen, &k_act,
+                                       &z_one, M_tile.data(), &m_ao2, ph_tile.data(), &k_act,
+                                       &z_one, M_R_c, &m_ao2);
+                                zgemm_(&transN, &transN, &m_ao2, &n_rlen, &k_act,
+                                       &z_one, M_tile_T.data(), &m_ao2, phc_tile.data(), &k_act,
+                                       &z_one, M_R_c, &m_ao2);
+                                n_act = 0;
+                                act_k.clear();
+                            };
+
+                            for (std::size_t ik_loc = 0; ik_loc < nk_loc; ++ik_loc)
                             {
                                 const int ik = my_kpoints[ik_loc];
-                                std::fill(M_row.begin(), M_row.end(), std::complex<double>{0.0, 0.0});
+                                auto *m_dst = M_tile.data() + n_act * n_ao2;
+                                std::fill_n(m_dst, n_ao2, std::complex<double>{0.0, 0.0});
                                 bool any_spin = false;
                                 for (int isp = 0; isp < n_spin; ++isp)
                                 {
@@ -2600,78 +2653,134 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                                                &z_zero, U_buf.data(), &n_basis);
                                         zgemm_(&transN, &transC, &n_basis, &n_basis, &n_states,
                                                &z_one, U_buf.data(), &n_basis, w->c, &n_basis,
-                                               &z_one, M_row.data(), &n_basis);
+                                               &z_one, m_dst, &n_basis);
                                     }
                                 }
                                 if (!any_spin) continue;
-                                for (std::size_t ro = 0; ro < r_len; ++ro)
-                                {
-                                    const auto ph = phases[ik_loc * r_len + ro];
-                                    const auto ph_c = std::conj(ph);
-                                    auto *dst = M_R.data() + (ro * ch_len + as_size(c)) * n_ao2;
-                                    for (int i = 0; i < n_basis; ++i)
-                                    {
-                                        auto *dst_row = dst + as_size(i) * as_size(n_basis);
-                                        const auto *m_row_i =
-                                            M_row.data() + as_size(i) * as_size(n_basis);
-                                        for (int j = 0; j < n_basis; ++j)
-                                        {
-                                            dst_row[j] +=
-                                                ph * m_row_i[j] +
-                                                ph_c * M_row[as_size(j) * as_size(n_basis) +
-                                                             as_size(i)];
-                                        }
-                                    }
-                                }
+                                auto *mt_dst = M_tile_T.data() + n_act * n_ao2;
+                                for (int i = 0; i < n_basis; ++i)
+                                    for (int j = 0; j < n_basis; ++j)
+                                        mt_dst[as_size(i) * as_size(n_basis) + as_size(j)] =
+                                            m_dst[as_size(j) * as_size(n_basis) + as_size(i)];
+                                act_k.push_back(ik_loc);
+                                ++n_act;
+                                if (n_act == k_tile_cap) flush_k_tile();
                             }
+                            flush_k_tile();
                         }
                     }
 
                     MPI_Allreduce(MPI_IN_PLACE, M_R.data(), static_cast<int>(M_R.size()),
                                   MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
 
-                    // Contract each rank's uniquely owned local Cs blocks directly via dgemm_.
-                    std::vector<std::complex<double>> B_blk;
-                    for (const auto &blk : owned_blocks)
+                    // Contract each rank's uniquely owned local Cs blocks in parallel via dgemm_.
+                    const std::size_t n_act_blk = active_r_blocks.size();
+                    const bool use_priv_wing =
+                        n_act_blk > 1 &&
+                        as_size(n_abf) * ch_len * sizeof(std::complex<double>) <= (16ULL << 20);
+                    if (use_priv_wing)
                     {
-                        if (blk.iR < r_begin || blk.iR >= r_begin + r_len) continue;
-                        const std::size_t ro = blk.iR - r_begin;
-                        const int n_abf_Mu = static_cast<int>(atomic_basis_abf_.get_atom_nb(blk.Mu));
-                        const int n_ao_Mu = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.Mu));
-                        const int n_ao_J = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.J));
-                        const int n_ij = n_ao_Mu * n_ao_J;
-                        if (n_abf_Mu == 0 || n_ij == 0) continue;
-                        const auto &tensor = *blk.tensor;
-                        const int r0 = static_cast<int>(wfc_part[blk.Mu]);
-                        const int c0 = static_cast<int>(wfc_part[blk.J]);
-                        const std::size_t abf0 = abf_part[blk.Mu];
-
-                        B_blk.resize(as_size(n_ij) * ch_len);
-                        for (int ia = 0; ia < n_ao_Mu; ++ia)
+#pragma omp parallel
                         {
-                            for (int ja = 0; ja < n_ao_J; ++ja)
+                            std::vector<std::complex<double>> B_blk;
+                            std::vector<std::complex<double>> wing_priv(as_size(n_abf) * ch_len,
+                                                                        {0.0, 0.0});
+                            const int m_d = static_cast<int>(2 * ch_len);
+                            const int ldc_priv = m_d;
+#pragma omp for schedule(dynamic)
+                            for (std::size_t ib = 0; ib < n_act_blk; ++ib)
                             {
-                                const std::size_t ij = as_size(ia * n_ao_J + ja);
-                                const std::size_t glob_ij =
-                                    as_size(r0 + ia) * as_size(n_basis) + as_size(c0 + ja);
-                                for (std::size_t c = 0; c < ch_len; ++c)
+                                const auto &blk = *active_r_blocks[ib];
+                                const std::size_t ro = blk.iR - r_begin;
+                                const int n_abf_Mu = static_cast<int>(atomic_basis_abf_.get_atom_nb(blk.Mu));
+                                const int n_ao_Mu = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.Mu));
+                                const int n_ao_J = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.J));
+                                const int n_ij = n_ao_Mu * n_ao_J;
+                                if (n_abf_Mu == 0 || n_ij == 0) continue;
+                                const auto &tensor = *blk.tensor;
+                                const int r0 = static_cast<int>(wfc_part[blk.Mu]);
+                                const int c0 = static_cast<int>(wfc_part[blk.J]);
+                                const std::size_t abf0 = abf_part[blk.Mu];
+
+                                B_blk.resize(as_size(n_ij) * ch_len);
+                                for (int ia = 0; ia < n_ao_Mu; ++ia)
                                 {
-                                    B_blk[ij * ch_len + c] =
-                                        M_R[(ro * ch_len + c) * n_ao2 + glob_ij];
+                                    for (int ja = 0; ja < n_ao_J; ++ja)
+                                    {
+                                        const std::size_t ij = as_size(ia * n_ao_J + ja);
+                                        const std::size_t glob_ij =
+                                            as_size(r0 + ia) * as_size(n_basis) + as_size(c0 + ja);
+                                        for (std::size_t c = 0; c < ch_len; ++c)
+                                        {
+                                            B_blk[ij * ch_len + c] =
+                                                M_R[(c * r_len + ro) * n_ao2 + glob_ij];
+                                        }
+                                    }
+                                }
+
+                                const int n_d = n_abf_Mu;
+                                const int k_d = n_ij;
+                                dgemm_(&transN, &transN, &m_d, &n_d, &k_d, &d_one,
+                                       reinterpret_cast<const double *>(B_blk.data()), &m_d,
+                                       tensor.ptr(), &k_d, &d_one,
+                                       reinterpret_cast<double *>(wing_priv.data() + abf0 * ch_len),
+                                       &ldc_priv);
+                            }
+#pragma omp critical(cal_wing_full_bz_reduce)
+                            {
+                                for (int mu = 0; mu < n_abf; ++mu)
+                                {
+                                    auto *dst = local_wing_mu.data() + as_size(mu) * n_ch + ch_begin;
+                                    const auto *src = wing_priv.data() + as_size(mu) * ch_len;
+                                    for (std::size_t c = 0; c < ch_len; ++c) dst[c] += src[c];
                                 }
                             }
                         }
+                    }
+                    else
+                    {
+                        std::vector<std::complex<double>> B_blk;
+                        for (const auto *pblk : active_r_blocks)
+                        {
+                            const auto &blk = *pblk;
+                            const std::size_t ro = blk.iR - r_begin;
+                            const int n_abf_Mu = static_cast<int>(atomic_basis_abf_.get_atom_nb(blk.Mu));
+                            const int n_ao_Mu = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.Mu));
+                            const int n_ao_J = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.J));
+                            const int n_ij = n_ao_Mu * n_ao_J;
+                            if (n_abf_Mu == 0 || n_ij == 0) continue;
+                            const auto &tensor = *blk.tensor;
+                            const int r0 = static_cast<int>(wfc_part[blk.Mu]);
+                            const int c0 = static_cast<int>(wfc_part[blk.J]);
+                            const std::size_t abf0 = abf_part[blk.Mu];
 
-                        const int m_d = static_cast<int>(2 * ch_len);
-                        const int n_d = n_abf_Mu;
-                        const int k_d = n_ij;
-                        const int ldc_d = static_cast<int>(2 * n_ch);
-                        dgemm_(&transN, &transN, &m_d, &n_d, &k_d, &d_one,
-                               reinterpret_cast<const double *>(B_blk.data()), &m_d, tensor.ptr(),
-                               &k_d, &d_one,
-                               reinterpret_cast<double *>(local_wing_mu.data() + abf0 * n_ch +
-                                                          ch_begin),
-                               &ldc_d);
+                            B_blk.resize(as_size(n_ij) * ch_len);
+                            for (int ia = 0; ia < n_ao_Mu; ++ia)
+                            {
+                                for (int ja = 0; ja < n_ao_J; ++ja)
+                                {
+                                    const std::size_t ij = as_size(ia * n_ao_J + ja);
+                                    const std::size_t glob_ij =
+                                        as_size(r0 + ia) * as_size(n_basis) + as_size(c0 + ja);
+                                    for (std::size_t c = 0; c < ch_len; ++c)
+                                    {
+                                        B_blk[ij * ch_len + c] =
+                                            M_R[(c * r_len + ro) * n_ao2 + glob_ij];
+                                    }
+                                }
+                            }
+
+                            const int m_d = static_cast<int>(2 * ch_len);
+                            const int n_d = n_abf_Mu;
+                            const int k_d = n_ij;
+                            const int ldc_d = static_cast<int>(2 * n_ch);
+                            dgemm_(&transN, &transN, &m_d, &n_d, &k_d, &d_one,
+                                   reinterpret_cast<const double *>(B_blk.data()), &m_d, tensor.ptr(),
+                                   &k_d, &d_one,
+                                   reinterpret_cast<double *>(local_wing_mu.data() + abf0 * n_ch +
+                                                              ch_begin),
+                                   &ldc_d);
+                        }
                     }
                 }
             }

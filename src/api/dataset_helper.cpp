@@ -55,7 +55,29 @@ void initialize_symmetry_context(Dataset &ds, const bool build_shell_rotations)
     }
 
     auto &ctx = ds.symmetry_context;
+    const int lmax = build_shell_rotations
+        ? max_basis_l({&ds.basis_wfc, &ds.basis_aux, &ds.basis_aux_shrink})
+        : -1;
+    const bool geometry_matches =
+        ctx.available &&
+        ds.symmetry_kpoints_built == ds.pbc.kfrac_list.size() &&
+        ds.symmetry_nspins_built == ds.mf.get_n_spins() &&
+        ds.symmetry_nspinor_built == ds.mf.get_n_spinor() &&
+        ds.symmetry_spin_ops_explicit_built == ds.spg_spin_ops_explicit &&
+        ds.symmetry_n_symops_built == spg_symops.size() &&
+        ctx.atom_to_type.size() == ds.atoms.types.size();
+    if (geometry_matches &&
+        (!build_shell_rotations || lmax < 0 ||
+         (ds.symmetry_shell_rotations_built && ds.symmetry_lmax_built >= lmax)))
+    {
+        if (ds.spg_spin_ops_explicit)
+            validate_spin_operations_for_storage(ctx, ds.mf.get_n_spins(), ds.mf.get_n_spinor());
+        return;
+    }
+
     ctx.clear();
+    ds.symmetry_shell_rotations_built = false;
+    ds.symmetry_lmax_built = -1;
     ctx.set_crystal_structure(ds.pbc.latvec, ds.pbc.G, ds.atoms.types, ds.atoms.coords_frac);
     ctx.set_rspace_operations(spg_symops);
     if (ds.spg_spin_ops_explicit)
@@ -69,8 +91,13 @@ void initialize_symmetry_context(Dataset &ds, const bool build_shell_rotations)
     }
     ctx.build_periodic_mappings(ds.pbc, ds.pbc.Rlist);
 
-    auto mark_available = [&ctx]() {
+    auto mark_available = [&]() {
         ctx.set_available();
+        ds.symmetry_kpoints_built = ds.pbc.kfrac_list.size();
+        ds.symmetry_nspins_built = ds.mf.get_n_spins();
+        ds.symmetry_nspinor_built = ds.mf.get_n_spinor();
+        ds.symmetry_spin_ops_explicit_built = ds.spg_spin_ops_explicit;
+        ds.symmetry_n_symops_built = spg_symops.size();
         ctx.print_summary(global::ofs_myid);
     };
 
@@ -80,7 +107,6 @@ void initialize_symmetry_context(Dataset &ds, const bool build_shell_rotations)
         return;
     }
 
-    const int lmax = max_basis_l({&ds.basis_wfc, &ds.basis_aux, &ds.basis_aux_shrink});
     if (lmax < 0)
     {
         mark_available();
@@ -96,6 +122,8 @@ void initialize_symmetry_context(Dataset &ds, const bool build_shell_rotations)
     ds.basis_convention = basis_convention;
     ctx.build_rsh_rotations(basis_convention, lmax);
     ctx.build_kstar_member_rotations(lmax);
+    ds.symmetry_shell_rotations_built = true;
+    ds.symmetry_lmax_built = lmax;
     mark_available();
 }
 

@@ -234,9 +234,19 @@ void Dataset::free()
     scfk_blacs_ctxt.finalize();
 }
 
-void Dataset::invalidate_compute_objects()
+void Dataset::invalidate_compute_objects(bool keep_symmetry)
 {
-    symmetry_context.clear();
+    if (!keep_symmetry)
+    {
+        symmetry_context.clear();
+        symmetry_shell_rotations_built = false;
+        symmetry_lmax_built = -1;
+        symmetry_kpoints_built = 0;
+        symmetry_nspins_built = 0;
+        symmetry_nspinor_built = 0;
+        symmetry_spin_ops_explicit_built = false;
+        symmetry_n_symops_built = 0;
+    }
     // p_headwing.reset();
     // The native head/wing full-BZ frame was differentiated from the same inputs
     // these compute objects depend on, and `make_analytic_headwing` selects it on

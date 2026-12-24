@@ -343,6 +343,61 @@ void test_qsgw_native_baseline_preserves_aliased_tail()
         operators.native_dft_hamiltonian = native;
         auto preserved = reconstruct_qsgw_hamiltonian(reference, target, operators, kpoints,
                                                       Vector3_Order<int>(4, 1, 1), lattice);
+        // Verify QsgwHamiltonianCache and VelocityOperatorCache match uncached evaluations.
+        {
+            QsgwHamiltonianCache hr_cache;
+            const auto first_cached = reconstruct_qsgw_hamiltonian(
+                reference, target, operators, kpoints, Vector3_Order<int>(4, 1, 1), lattice, {},
+                &hr_cache);
+            const auto second_cached = reconstruct_qsgw_hamiltonian(
+                reference, target, operators, kpoints, Vector3_Order<int>(4, 1, 1), lattice, {},
+                &hr_cache);
+            for (int spin = 0; spin < spins; ++spin)
+            {
+                assert(second_cached.hamiltonian[spin].size() == preserved.hamiltonian[spin].size());
+                for (const auto &[r, block] : preserved.hamiltonian[spin])
+                {
+                    const auto &c1 = first_cached.hamiltonian[spin].at(r);
+                    const auto &c2 = second_cached.hamiltonian[spin].at(r);
+                    for (std::size_t idx = 0; idx < block.size(); ++idx)
+                    {
+                        assert(std::abs(c1.ptr()[idx] - block.ptr()[idx]) < 1e-13);
+                        assert(std::abs(c2.ptr()[idx] - block.ptr()[idx]) < 1e-13);
+                    }
+                }
+            }
+            SpinKMatrixMap ref_h;
+            for (int spin = 0; spin < spins; ++spin)
+                for (int ik = 0; ik < 4; ++ik)
+                {
+                    Matz diag(2, 2, MAJOR::ROW);
+                    diag.zero_out();
+                    for (int band = 0; band < 2; ++band)
+                        diag(band, band) = reference.get_eigenvals()[spin](ik, band);
+                    ref_h[spin][ik] = std::move(diag);
+                }
+            VelocityOperatorCache vel_cache;
+            const auto v_uncached = compute_live_headwing_velocity(
+                reference, reference, ref_h, operators, kpoints, Vector3_Order<int>(4, 1, 1),
+                lattice);
+            const auto v_cached1 = compute_live_headwing_velocity(
+                reference, reference, ref_h, operators, kpoints, Vector3_Order<int>(4, 1, 1),
+                lattice, nullptr, nullptr, &vel_cache);
+            const auto v_cached2 = compute_live_headwing_velocity(
+                reference, reference, ref_h, operators, kpoints, Vector3_Order<int>(4, 1, 1),
+                lattice, nullptr, nullptr, &vel_cache);
+            assert(vel_cache.by_k.size() == kpoints.size());
+            for (int spin = 0; spin < spins; ++spin)
+                for (std::size_t ik = 0; ik < kpoints.size(); ++ik)
+                    for (int a = 0; a < 3; ++a)
+                        for (int idx = 0; idx < v_uncached.velocity[spin][ik][a].size; ++idx)
+                        {
+                            assert(std::abs(v_cached1.velocity[spin][ik][a].c[idx] -
+                                            v_uncached.velocity[spin][ik][a].c[idx]) < 1e-13);
+                            assert(std::abs(v_cached2.velocity[spin][ik][a].c[idx] -
+                                            v_uncached.velocity[spin][ik][a].c[idx]) < 1e-13);
+                        }
+        }
         double off_grid_error = 0.0, whole_error = 0.0, derivative_error = 0.0;
         for (int spin = 0; spin < spins; ++spin)
         {

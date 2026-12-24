@@ -664,7 +664,7 @@ void Task::prepare()
                 ibz_reference = dataset->mf;
             });
         const auto& full = expanded_reference->meanfield;
-        dataset->invalidate_compute_objects();
+        dataset->invalidate_compute_objects(false);
         dataset->mf = MeanField{};
         dataset->initialize_scf_dimension(full.get_n_spins(), full.get_n_kpoints(),
                                     full.get_n_bands(), full.get_n_aos(), full.get_n_spinor());
@@ -1239,6 +1239,8 @@ void Task::run()
     // Consume it once, before any live update. Never recycle a previous state.
     std::optional<HamiltonianReconstructionResult> exported_hr;
     int exported_state = -1;
+    QsgwHamiltonianCache hr_cache;
+    VelocityOperatorCache vel_cache;
     const auto export_hamiltonian = [&](const int iteration, const SpinKMatrixMap& hamiltonian)
     {
         if (!controls_.qsgw_export_hamiltonian_for_pyatb) return;
@@ -1249,7 +1251,7 @@ void Task::run()
             {
                 auto exported = reconstruct_qsgw_hamiltonian(
                     reference, hamiltonian, *ao_operators, dataset->pbc.kfrac_list,
-                    dataset->pbc.period, dataset->pbc.latvec, ao_centers_fractional);
+                    dataset->pbc.period, dataset->pbc.latvec, ao_centers_fractional, &hr_cache);
                 for (int spin = 0; spin < reference.get_n_spins(); ++spin)
                 {
                     output_hamiltonian(OutputKind::Hamiltonian, exported.hamiltonian.at(spin),
@@ -1346,7 +1348,8 @@ void Task::run()
                     else
                         hr = reconstruct_qsgw_hamiltonian(reference, entering, *ao_operators,
                                                          dataset->pbc.kfrac_list, dataset->pbc.period,
-                                                         dataset->pbc.latvec, ao_centers_fractional);
+                                                         dataset->pbc.latvec, ao_centers_fractional,
+                                                         &hr_cache);
                     exported_hr.reset();
                 });
                 for (auto& blocks : hr.hamiltonian)
@@ -1355,7 +1358,7 @@ void Task::run()
                 {
                     live_velocity.emplace(compute_live_headwing_velocity(
                         reference, dataset->mf, entering, *ao_operators, dataset->pbc.kfrac_list,
-                        dataset->pbc.period, dataset->pbc.latvec, &hr, &comm));
+                        dataset->pbc.period, dataset->pbc.latvec, &hr, &comm, &vel_cache));
                 });
                 auto& velocity = *live_velocity;
                 share_live_velocity(velocity, comm);
@@ -1467,7 +1470,8 @@ void Task::run()
         const EigenvalueSnapshot previous = eigenvalue_snapshot(dataset->mf);
         if (controls_.qsgw_write_iteration_matrices || iteration == starting_iteration + 1)
             report_hartree(iteration - 1, "entering");
-        dataset->invalidate_compute_objects();
+        // Geometry, k-mesh, and basis shells are invariant across outer QSGW iterations.
+        dataset->invalidate_compute_objects(true);
         profiler.start("qsgw_prepare_optical");
         // Invalidation clears the context. The previous update already checked
         // the entering electronic state, except on initial entry or restart.

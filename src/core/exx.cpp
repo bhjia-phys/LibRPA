@@ -1989,24 +1989,176 @@ void Exx::build_KS_blacs(const std::map<int, std::map<int, std::map<int, Complex
                     auto Hexx_nband_nband_fb =
                         init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
 
+                    // Precompute local (I, J) -> BLACS-element scatter entries and unique R cells
+                    // so Hexx(R) -> Hexx(k) executes as batched BLAS GEMM instead of per-element trig loops.
+                    struct ExxLocalEntry { int i_ab, j_ab, loc_idx; };
+                    std::map<atpair_t, std::vector<ExxLocalEntry>> local_entries;
+                    const int exx_m_loc = desc_nao_nao.m_loc();
+                    const int exx_n_loc = desc_nao_nao.n_loc();
+                    const std::size_t exx_loc_elems = static_cast<std::size_t>(exx_m_loc) * exx_n_loc;
+                    for (int jlo = 0; jlo < exx_n_loc; ++jlo)
+                    {
+                        int J_loc = 0, j_ab = 0;
+                        this->atbasis_wfc.get_local_index(desc_nao_nao.indx_l2g_c(jlo), J_loc, j_ab);
+                        for (int ilo = 0; ilo < exx_m_loc; ++ilo)
+                        {
+                            int I_loc = 0, i_ab = 0;
+                            this->atbasis_wfc.get_local_index(desc_nao_nao.indx_l2g_r(ilo), I_loc, i_ab);
+                            local_entries[{static_cast<atom_t>(I_loc), static_cast<atom_t>(J_loc)}]
+                                .push_back({i_ab, j_ab, ilo + jlo * exx_m_loc});
+                        }
+                    }
+                    std::vector<Vector3_Order<int>> exx_cells;
+                    std::map<Vector3_Order<int>, int> exx_cell_idx;
+                    auto collect_cells = [&](const auto &src_map) {
+                        for (const auto &[pair, _entries] : local_entries)
+                        {
+                            const auto it_I = src_map.find(pair.first);
+                            if (it_I == src_map.cend()) continue;
+                            const auto it_J = it_I->second.find(pair.second);
+                            if (it_J == it_I->second.cend()) continue;
+                            for (const auto &[cell, _mat] : it_J->second)
+                                if (exx_cell_idx.try_emplace(cell, static_cast<int>(exx_cells.size())).second)
+                                    exx_cells.push_back(cell);
+                        }
+                    };
+                    if (use_complex_exx_r) collect_cells(exx_is_local_cplx);
+                    else collect_cells(exx_is_local);
+
+                    const std::size_t n_k_target = kfrac_target.size();
+                    const std::size_t n_R_exx = exx_cells.size();
+                    const std::size_t k_batch_cap = exx_loc_elems == 0
+                        ? std::max<std::size_t>(1, n_k_target)
+                        : std::max<std::size_t>(
+                              1, std::min<std::size_t>(
+                                     n_k_target,
+                                     (64ULL << 20) / (exx_loc_elems * sizeof(complex<double>))));
+                    const std::size_t r_batch_cap = exx_loc_elems == 0
+                        ? std::max<std::size_t>(1, n_R_exx)
+                        : std::max<std::size_t>(
+                              1, std::min<std::size_t>(
+                                     n_R_exx,
+                                     (64ULL << 20) /
+                                         (exx_loc_elems *
+                                          (use_complex_exx_r ? sizeof(complex<double>) : sizeof(double)))));
+
+                    std::vector<complex<double>> hexx_k_batch_buf;
+                    std::size_t batch_k_begin = 0;
+                    std::size_t batch_k_end = 0;
+
+                    auto compute_hexx_k_batch = [&](std::size_t kb, std::size_t ke) {
+                        const std::size_t k_len = ke - kb;
+                        hexx_k_batch_buf.assign(exx_loc_elems * k_len, C_ZERO);
+                        if (exx_loc_elems == 0 || n_R_exx == 0 || k_len == 0) return;
+
+                        for (std::size_t rb = 0; rb < n_R_exx; rb += r_batch_cap)
+                        {
+                            const std::size_t r_len = std::min(r_batch_cap, n_R_exx - rb);
+                            const int m_blas = static_cast<int>(exx_loc_elems);
+                            const int n_blas_k = static_cast<int>(k_len);
+                            const int k_blas_r = static_cast<int>(r_len);
+                            if (use_complex_exx_r)
+                            {
+                                Matz panel(m_blas, k_blas_r, MAJOR::COL);
+                                panel.zero_out();
+                                for (const auto &[pair, entries] : local_entries)
+                                {
+                                    const auto it_I = exx_is_local_cplx.find(pair.first);
+                                    if (it_I == exx_is_local_cplx.cend()) continue;
+                                    const auto it_J = it_I->second.find(pair.second);
+                                    if (it_J == it_I->second.cend()) continue;
+                                    for (const auto &[cell, mat] : it_J->second)
+                                    {
+                                        const std::size_t ci = static_cast<std::size_t>(exx_cell_idx.at(cell));
+                                        if (ci < rb || ci >= rb + r_len) continue;
+                                        auto *col = panel.ptr() + (ci - rb) * exx_loc_elems;
+                                        for (const auto &e : entries)
+                                            col[e.loc_idx] = mat(e.i_ab, e.j_ab);
+                                    }
+                                }
+                                Matz phases(k_blas_r, n_blas_k, MAJOR::COL);
+#pragma omp parallel for schedule(static) if (k_len * r_len > 2048)
+                                for (int ik_off = 0; ik_off < n_blas_k; ++ik_off)
+                                {
+                                    const auto &kfrac = kfrac_target[kb + ik_off];
+                                    auto *pcol = phases.ptr() + static_cast<std::size_t>(ik_off) * r_len;
+                                    for (int ir = 0; ir < k_blas_r; ++ir)
+                                    {
+                                        const double ang = (kfrac * exx_cells[rb + ir]) * TWO_PI;
+                                        pcol[ir] = complex<double>{std::cos(ang), std::sin(ang)};
+                                    }
+                                }
+                                LapackConnector::gemm_f(
+                                    'N', 'N', m_blas, n_blas_k, k_blas_r, C_ONE,
+                                    panel.ptr(), m_blas, phases.ptr(), k_blas_r,
+                                    rb == 0 ? C_ZERO : C_ONE, hexx_k_batch_buf.data(), m_blas);
+                            }
+                            else
+                            {
+                                Matd panel(m_blas, k_blas_r, MAJOR::COL);
+                                panel.zero_out();
+                                for (const auto &[pair, entries] : local_entries)
+                                {
+                                    const auto it_I = exx_is_local.find(pair.first);
+                                    if (it_I == exx_is_local.cend()) continue;
+                                    const auto it_J = it_I->second.find(pair.second);
+                                    if (it_J == it_I->second.cend()) continue;
+                                    for (const auto &[cell, mat] : it_J->second)
+                                    {
+                                        const std::size_t ci = static_cast<std::size_t>(exx_cell_idx.at(cell));
+                                        if (ci < rb || ci >= rb + r_len) continue;
+                                        auto *col = panel.ptr() + (ci - rb) * exx_loc_elems;
+                                        for (const auto &e : entries)
+                                            col[e.loc_idx] = mat(e.i_ab, e.j_ab);
+                                    }
+                                }
+                                Matd phases_ri(k_blas_r, 2 * n_blas_k, MAJOR::COL);
+#pragma omp parallel for schedule(static) if (k_len * r_len > 2048)
+                                for (int ik_off = 0; ik_off < n_blas_k; ++ik_off)
+                                {
+                                    const auto &kfrac = kfrac_target[kb + ik_off];
+                                    double *c_col = phases_ri.ptr() + static_cast<std::size_t>(ik_off) * r_len;
+                                    double *s_col = phases_ri.ptr() + static_cast<std::size_t>(n_blas_k + ik_off) * r_len;
+                                    for (int ir = 0; ir < k_blas_r; ++ir)
+                                    {
+                                        const double ang = (kfrac * exx_cells[rb + ir]) * TWO_PI;
+                                        c_col[ir] = std::cos(ang);
+                                        s_col[ir] = std::sin(ang);
+                                    }
+                                }
+                                Matd out_ri(m_blas, 2 * n_blas_k, MAJOR::COL);
+                                LapackConnector::gemm_f(
+                                    'N', 'N', m_blas, 2 * n_blas_k, k_blas_r, 1.0,
+                                    panel.ptr(), m_blas, phases_ri.ptr(), k_blas_r,
+                                    0.0, out_ri.ptr(), m_blas);
+#pragma omp parallel for schedule(static) if (k_len * exx_loc_elems > 4096)
+                                for (int ik_off = 0; ik_off < n_blas_k; ++ik_off)
+                                {
+                                    const double *re = out_ri.ptr() + static_cast<std::size_t>(ik_off) * exx_loc_elems;
+                                    const double *im = out_ri.ptr() + static_cast<std::size_t>(n_blas_k + ik_off) * exx_loc_elems;
+                                    auto *dst = hexx_k_batch_buf.data() + static_cast<std::size_t>(ik_off) * exx_loc_elems;
+                                    for (std::size_t idx = 0; idx < exx_loc_elems; ++idx)
+                                        dst[idx] += complex<double>{re[idx], im[idx]};
+                                }
+                            }
+                        }
+                    };
+
                     // Each process have all KS eigenvectors, extract local blocks
                     for (size_t ik = 0; ik < kfrac_target.size(); ik++)
                     {
                         global::profiler.start("build_real_space_exx_6", "Hexx IJ -> 2D block");
-                        Hexx_nao_nao.zero_out();
-                        const auto& kfrac = kfrac_target[ik];
-                        const std::function<complex<double>(const atom_t, const atom_t, const Vector3_Order<int> &)>
-                            fourier = [kfrac](const atom_t I, const atom_t J, const Vector3_Order<int> &R)
-                            {
-                                const auto ang = (kfrac * R) * TWO_PI;
-                                return complex<double>{std::cos(ang), std::sin(ang)};
-                            };
-                        if (use_complex_exx_r)
-                            collect_block_from_IJ_storage_matrix_transform(Hexx_nao_nao, desc_nao_nao,
-                                    this->atbasis_wfc, this->atbasis_wfc, fourier, exx_is_local_cplx);
-                        else
-                            collect_block_from_IJ_storage_matrix_transform(Hexx_nao_nao, desc_nao_nao,
-                                    this->atbasis_wfc, this->atbasis_wfc, fourier, exx_is_local);
+                        if (ik >= batch_k_end)
+                        {
+                            batch_k_begin = ik;
+                            batch_k_end = std::min(n_k_target, ik + k_batch_cap);
+                            compute_hexx_k_batch(batch_k_begin, batch_k_end);
+                        }
+                        if (exx_loc_elems > 0)
+                            std::memcpy(
+                                Hexx_nao_nao.ptr(),
+                                hexx_k_batch_buf.data() + (ik - batch_k_begin) * exx_loc_elems,
+                                exx_loc_elems * sizeof(complex<double>));
                         global::profiler.stop("build_real_space_exx_6");
                         // global::lib_printf("%s\n", str(Hexx_nao_nao).c_str());
                         if (output_exx_mat_k)

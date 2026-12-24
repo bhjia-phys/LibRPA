@@ -29,6 +29,32 @@ struct LocalizedVelocityResult
     double velocity_upper_diagonal_imaginary_ha_bohr = 0.0;
 };
 
+// Precomputed k-space AO operators (S(k), dS/dk(k), r(k)) that depend only on
+// geometry, overlap/position matrices, and k-point, invariant across QSGW updates.
+struct CachedKOperators
+{
+    Matz overlap;
+    std::array<Matz, 3> overlap_derivative;
+    std::array<Matz, 3> position;
+};
+
+struct VelocityOperatorCache
+{
+    const HeadwingAoOperators* operators_ptr = nullptr;
+    int dimension = 0;
+    Matrix3 lattice{};
+    std::vector<Vector3_Order<double>> kpoints;
+    std::map<int, CachedKOperators> by_k;
+
+    void clear()
+    {
+        operators_ptr = nullptr;
+        dimension = 0;
+        kpoints.clear();
+        by_k.clear();
+    }
+};
+
 // A single spin and entering state. Borrow immutable blocks only for the
 // duration of the k loop. A missing translation in one operator contributes
 // nothing even when that translation occurs in another operator.
@@ -41,14 +67,17 @@ class LocalizedVelocityPlan
         std::array<const Matz*, 3> position{};
     };
     std::map<Vector3_Order<int>, Blocks> support_;
+    std::vector<std::pair<Vector3_Order<int>, const Matz*>> h_support_;
     Matrix3 lattice_;
     int n_;
 
 public:
     LocalizedVelocityPlan(const LocalizedMatrix& hamiltonian, const HeadwingAoOperators& operators,
                           const Matrix3& lattice);
+    CachedKOperators evaluate_invariant_operators(const Vector3_Order<double>& k) const;
     LocalizedVelocityResult project(const Vector3_Order<double>& k,
-                                    const std::vector<double>& energies, const Matz& ket) const;
+                                    const std::vector<double>& energies, const Matz& ket,
+                                    const CachedKOperators* cached_ops = nullptr) const;
 };
 
 // Native localized-orbital velocity. H is in Ha, S is dimensionless, r and the row

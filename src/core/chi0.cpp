@@ -9,6 +9,7 @@
 #include <cmath>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -1884,7 +1885,10 @@ static void chi_libri_ct_accumulate_R(
                 }
             }
             const Tdata scale = use_soc ? Tdata(trans) : Tdata(2.0 / nspins * trans);
-            *task.dst_by_freq[ifreq]->data += scale * *task.src->data;
+            auto &dst = *task.dst_by_freq[ifreq]->data;
+            const auto &src = *task.src->data;
+            if (src.size() > 0)
+                LapackConnector::axpy(static_cast<int>(src.size()), scale, &src[0], 1, &dst[0], 1);
         }
     }
 }
@@ -1896,14 +1900,20 @@ static void transform_chi0_pairs(
     const AtomicBasis &basis, const PeriodicBoundaryData &pbc, Chi0CollectMap<Tdata> &input,
     const vector<Vector3_Order<double>> &qs, const vector<atpair_t> &pairs,
     map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old> &out,
-    double scale, bool last_use, bool immediate)
+    double scale, bool last_use, bool immediate, SpatialFFT *cached_fft = nullptr)
 {
     for (const Vector3_Order<double> &q : qs) out.try_emplace(q);
     if (pairs.empty() || qs.empty()) return;
     constexpr SpatialFFT::Kind kind =
         std::is_same_v<Tdata, double> ? SpatialFFT::Kind::real_r_to_q
                                       : SpatialFFT::Kind::complex_r_to_q;
-    SpatialFFT fft(kind, pbc.period_array, pbc.latvec, qs);
+    std::optional<SpatialFFT> owned_fft;
+    if (!cached_fft)
+    {
+        owned_fft.emplace(kind, pbc.period_array, pbc.latvec, qs);
+        cached_fft = &*owned_fft;
+    }
+    SpatialFFT &fft = *cached_fft;
     std::size_t transformed = 0;
     for (const atpair_t &pair : pairs)
     {
@@ -3057,6 +3067,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     if (!use_shrink_chi || use_delayed_ft_shrink)
     {
         profiler.start("chi0_libri_routing_delayed_ft_Rq", "Delayed Fourier transform");
+        constexpr SpatialFFT::Kind delayed_fft_kind =
+            std::is_same_v<Tdata, double> ? SpatialFFT::Kind::real_r_to_q
+                                          : SpatialFFT::Kind::complex_r_to_q;
+        std::unique_ptr<SpatialFFT> delayed_fft;
+        std::vector<std::unique_ptr<SpatialFFT>> q_owner_ffts;
+        if (use_q_uhap_split)
+            q_owner_ffts.resize(q_uhap_process_shape.nprocs_outer);
         for (auto it_freq_R = chi0_freq_R.begin(); it_freq_R != chi0_freq_R.end(); )
         {
             const double freq = it_freq_R->first;
@@ -3095,8 +3112,11 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             {
                 map<double, map<Vector3_Order<double>,
                                 atom_mapping<ComplexMatrix>::pair_t_old>> chi0_q_large;
+                if (!delayed_fft && !qlist_chi0.empty() && !atpairs_chi0.empty())
+                    delayed_fft = std::make_unique<SpatialFFT>(
+                        delayed_fft_kind, pbc.period_array, pbc.latvec, qlist_chi0);
                 transform_chi0_pairs(abf_Cs, pbc, it_freq_R->second, qlist_chi0, atpairs_chi0,
-                                     chi0_q_large[freq], 1.0, true, false);
+                                     chi0_q_large[freq], 1.0, true, false, delayed_fft.get());
                 it_freq_R->second.clear();
                 // Shrink expects explicit zero blocks even for missing R pairs.
                 create_chi0_q_blocks(
@@ -3121,8 +3141,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                      atom_mapping<ComplexMatrix>::pair_t_old>> chi0_q_partial;
                     create_chi0_q_blocks(
                         chi0_q_partial, freq_one, qlist_owner, atpairs_chi0, atbasis_abf);
+                    if (!q_owner_ffts[q_owner] && !qlist_owner.empty() && !atpairs_chi0.empty())
+                        q_owner_ffts[q_owner] = std::make_unique<SpatialFFT>(
+                            delayed_fft_kind, pbc.period_array, pbc.latvec, qlist_owner);
                     transform_chi0_pairs(atbasis_abf, pbc, it_freq_R->second, qlist_owner,
-                                         atpairs_chi0, chi0_q_partial[freq], 1.0, false, false);
+                                         atpairs_chi0, chi0_q_partial[freq], 1.0, false, false,
+                                         q_owner_ffts[q_owner].get());
                     reduce_chi0_q_partial_to_q_owner(
                         chi0_q_partial, qlist_owner, atpairs_chi0, atbasis_abf,
                         q_owner, q_uhap_ctxt.comm_outer_h.comm, chi0_q_work);
@@ -3130,8 +3154,12 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             }
             else
             {
+                if (!delayed_fft && !qlist_chi0.empty() && !atpairs_chi0.empty())
+                    delayed_fft = std::make_unique<SpatialFFT>(
+                        delayed_fft_kind, pbc.period_array, pbc.latvec, qlist_chi0);
                 transform_chi0_pairs(atbasis_abf, pbc, it_freq_R->second, qlist_chi0,
-                                     atpairs_chi0, chi0_q_work[freq], 1.0, true, false);
+                                     atpairs_chi0, chi0_q_work[freq], 1.0, true, false,
+                                     delayed_fft.get());
             }
             it_freq_R = chi0_freq_R.erase(it_freq_R);
             release_free_mem();

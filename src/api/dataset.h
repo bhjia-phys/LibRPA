@@ -40,6 +40,13 @@ private:
     bool eigvecs_kpara_temporary_ = false;
     bool band_eigvecs_kpara_2d_redistributed_;
 public:
+    bool symmetry_shell_rotations_built = false;
+    int symmetry_lmax_built = -1;
+    std::size_t symmetry_kpoints_built = 0;
+    int symmetry_nspins_built = 0;
+    int symmetry_nspinor_built = 0;
+    bool symmetry_spin_ops_explicit_built = false;
+    std::size_t symmetry_n_symops_built = 0;
     /* Member variables */
     // Environment control
     // Global MPI communicators and BLACS context handlers
@@ -214,7 +221,7 @@ public:
     //! such a frame starts on a handler that may carry one.
     void invalidate_native_headwing_frame();
 
-    void invalidate_compute_objects();
+    void invalidate_compute_objects(bool keep_symmetry = false);
 
     /* Disable copy */
     Dataset(const Dataset &) = delete;

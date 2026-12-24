@@ -296,7 +296,7 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
         ds->symmetry_context, ds->tfg, ds->velocity_matrix,
         ds->basis_aux, ds->basis_aux_shrink, ds->basis_convention,
         [ds] { return build_hartree_density_k(*ds); },
-        [ds] { ds->invalidate_compute_objects(); },
+        [ds](bool keep_symmetry) { ds->invalidate_compute_objects(keep_symmetry); },
         [ds](int spins, int kpoints, int bands, int aos, int spinor)
         {
             ds->mf.set(spins, kpoints, bands, aos, spinor, 0, bands, 0, aos);
