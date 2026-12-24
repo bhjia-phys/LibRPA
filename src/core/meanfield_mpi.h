@@ -197,4 +197,22 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
     const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
     const std::vector<bool> &band_mask = {});
 
+// Real-valued Green's function (Re G(R, tau)) computed via real dgemm and real
+// MPI reductions for non-SOC calculations.
+std::map<double, std::map<Vector3_Order<int>, Matd>> get_gf_real_imagtimes_Rs_kblacs_para(
+    int ispin, int ispinor_bra, int ispinor_ket, const MeanField &mf,
+    const std::vector<Vector3_Order<double>> &kfrac_list, std::vector<double> imagtimes,
+    const std::vector<Vector3_Order<int>> &Rs,
+    const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
+    const std::vector<bool> &band_mask = {});
+
+std::map<double, std::map<Vector3_Order<int>, Matd>>
+get_symmetry_restored_gf_real_imagtimes_Rs_kblacs_para(
+    int ispin, int ispinor_bra, int ispinor_ket, const MeanField &mf,
+    const std::vector<Vector3_Order<double>> &kfrac_list, std::vector<double> imagtimes,
+    const std::vector<Vector3_Order<int>> &Rs,
+    const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
+    const SymmetryContext &symmetry_context, const PeriodicBoundaryData &pbc,
+    const AtomicBasis &atbasis_wfc, const std::vector<bool> &band_mask = {});
+
 }  // namespace librpa_int

@@ -3,13 +3,18 @@
  @brief Utlities to compute the independent response function
  */
 #pragma once
+#include <array>
 #include <complex>
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <utility>
+#include <valarray>
 #include <vector>
 
 #include "../math/vector3_order.h"
@@ -35,6 +40,130 @@ void check_chi0_collective_error(const MpiCommHandler &comm, const std::string &
 using Chi0QMap =
     std::map<double, std::map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>>;
 using ResponseObserver = std::function<void(const Chi0QMap&)>;
+
+//! Bounded collective cache for unconjugated G(R, +/-tau) tensors built by Chi0
+//! and consumed immediately by G0W0 when band spaces and symmetry settings match.
+struct GreenFunctionCache
+{
+    using Key = std::tuple<double, int, int, int>; // (tau, ispin, ispinor_bra, ispinor_ket)
+    template <typename T>
+    using TensorMap = std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<T>>>;
+
+    bool enabled = false;
+    std::size_t max_bytes = 0;
+    std::size_t cached_bytes = 0;
+    std::size_t hits = 0;
+    std::size_t misses = 0;
+    std::map<Key, std::pair<TensorMap<double>, TensorMap<double>>> real_pairs;
+    std::map<Key, std::pair<TensorMap<std::complex<double>>, TensorMap<std::complex<double>>>> cplx_pairs;
+
+    void enable(std::size_t max_bytes_in)
+    {
+        clear();
+        enabled = max_bytes_in > 0;
+        max_bytes = max_bytes_in;
+    }
+
+    void clear()
+    {
+        real_pairs.clear();
+        cplx_pairs.clear();
+        cached_bytes = 0;
+        enabled = false;
+        max_bytes = 0;
+    }
+
+    template <typename T>
+    static std::size_t map_bytes(const TensorMap<T> &m)
+    {
+        std::size_t bytes = 0;
+        for (const auto &[I, jmap] : m)
+            for (const auto &[JR, tensor] : jmap)
+                if (tensor.data) bytes += tensor.data->size() * sizeof(T);
+        return bytes;
+    }
+
+    template <typename T>
+    static TensorMap<T> deep_copy_map(const TensorMap<T> &src)
+    {
+        TensorMap<T> dst;
+        for (const auto &[I, jmap] : src)
+            for (const auto &[JR, tensor] : jmap)
+            {
+                if (tensor.data)
+                {
+                    auto copy = std::make_shared<std::valarray<T>>(*tensor.data);
+                    dst[I][JR] = RI::Tensor<T>(tensor.shape, std::move(copy));
+                }
+                else
+                    dst[I][JR] = tensor;
+            }
+        return dst;
+    }
+
+    template <typename T>
+    bool store(const MpiCommHandler &comm, double tau, int ispin, int bra, int ket,
+               const TensorMap<T> &pos, const TensorMap<T> &neg)
+    {
+        if (!enabled) return false;
+        const Key key{tau, ispin, bra, ket};
+        if constexpr (std::is_same_v<T, double>)
+        {
+            if (real_pairs.count(key)) return true;
+        }
+        else
+        {
+            if (cplx_pairs.count(key)) return true;
+        }
+        const std::size_t entry_bytes = map_bytes(pos) + map_bytes(neg);
+        int can_store = (cached_bytes + entry_bytes <= max_bytes) ? 1 : 0;
+        if (comm.nprocs > 1)
+            MPI_Allreduce(MPI_IN_PLACE, &can_store, 1, MPI_INT, MPI_MIN, comm.comm);
+        if (!can_store) return false;
+        if constexpr (std::is_same_v<T, double>)
+        {
+            // Real tensors are never mutated in place by Chi0 or G0W0.
+            real_pairs[key] = {pos, neg};
+        }
+        else
+        {
+            // Chi0 conjugates gf_ne_libri in place; retain an unconjugated copy for G0W0.
+            cplx_pairs[key] = {pos, deep_copy_map(neg)};
+        }
+        cached_bytes += entry_bytes;
+        return true;
+    }
+
+    template <typename T>
+    bool take(double tau, int ispin, int bra, int ket, TensorMap<T> &pos, TensorMap<T> &neg)
+    {
+        const Key key{tau, ispin, bra, ket};
+        if constexpr (std::is_same_v<T, double>)
+        {
+            auto it = real_pairs.find(key);
+            if (it == real_pairs.end()) { ++misses; return false; }
+            const std::size_t b = map_bytes(it->second.first) + map_bytes(it->second.second);
+            pos = std::move(it->second.first);
+            neg = std::move(it->second.second);
+            real_pairs.erase(it);
+            cached_bytes = cached_bytes >= b ? cached_bytes - b : 0;
+            ++hits;
+            return true;
+        }
+        else
+        {
+            auto it = cplx_pairs.find(key);
+            if (it == cplx_pairs.end()) { ++misses; return false; }
+            const std::size_t b = map_bytes(it->second.first) + map_bytes(it->second.second);
+            pos = std::move(it->second.first);
+            neg = std::move(it->second.second);
+            cplx_pairs.erase(it);
+            cached_bytes = cached_bytes >= b ? cached_bytes - b : 0;
+            ++hits;
+            return true;
+        }
+    }
+};
 
 //! Object to handle calculation of independent repsonse function (\f$\chi_0\f$)
 class Chi0
@@ -72,6 +201,7 @@ private:
     Chi0QMap chi0_q;
     std::map<double, ap_n_map<Matd>> real_gamma_chi0_;
     SymmetryQPointView qpoint_view_;
+    GreenFunctionCache gf_cache_;
 
     void build_gf_Rt(Vector3_Order<int> R, double tau);
 
@@ -208,6 +338,10 @@ public:
     const std::vector<Vector3_Order<double>> &active_qpoints() const { return qpoint_view_.representatives; }
     double q_weight(const Vector3_Order<double> &q) const { return qpoint_view_.weights.at(q); }
     void free_chi0_q(const double freq, const Vector3_Order<double> q);
+    void enable_gf_cache_for_g0w0(std::size_t max_bytes) { gf_cache_.enable(max_bytes); }
+    GreenFunctionCache &gf_cache() noexcept { return gf_cache_; }
+    const GreenFunctionCache &gf_cache() const noexcept { return gf_cache_; }
+    void clear_cached_gf() noexcept { gf_cache_.clear(); }
 
     void unfold_abfs_Wc(
         std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,

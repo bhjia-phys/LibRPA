@@ -1166,7 +1166,7 @@ void Chi0::build_impl(LibrpaParallelRouting routing, LibrpaMethod method, const 
     if (nbands_G > mf.get_n_bands())
         throw LIBRPA_RUNTIME_ERROR("n_bands_chi0 exceeds the number of input bands");
     band_mask.clear();
-    if (nbands_G >= 0 || n_bands_exclude > 0)
+    if ((nbands_G >= 0 && nbands_G < mf.get_n_bands()) || n_bands_exclude > 0)
     {
         band_mask.assign(mf.get_n_bands(), false);
         const auto n_bands_used = nbands_G < 0 ? mf.get_n_bands() : nbands_G;
@@ -1715,11 +1715,14 @@ static void build_gf_Rt_libri_kblacs_para(
     const bool use_symmetry_context,
     const vector<Vector3_Order<double>> &kfrac_list,
     const std::vector<Vector3_Order<int>> &Rs,
-    double tau,
-    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> &gf_libri,
+    const std::vector<double> &taus,
+    std::map<double, std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>> &tau_gf_libri,
     const std::vector<bool> &band_mask)
 {
     global::profiler.start("build_gf_Rt_libri_kblacs_para", LIBRPA_VERBOSE_DEBUG);
+
+    tau_gf_libri.clear();
+    for (const double tau : taus) tau_gf_libri[tau] = {};
 
     const auto atom_nw = atbasis_wfc.get_atom_nb_map();
     const auto wfc_layouts = atbasis_wfc.has_l_shells()
@@ -1732,51 +1735,80 @@ static void build_gf_Rt_libri_kblacs_para(
     if (global::should_output(LIBRPA_VERBOSE_DEBUG))
         global::ofs_myid << "Chi0 kBLACS GF IBZ-input restore: "
                          << (restore_symmetry_kstars ? "on" : "off") << std::endl;
-    std::map<double, std::map<Vector3_Order<int>, Matz>> gf_imagtimes_Rs_cplx;
-    if (restore_symmetry_kstars && mf.get_n_spinor() == 2)
+
+    std::map<double, std::map<Vector3_Order<int>, matrix_m<Tdata>>> gf_imagtimes_Rs;
+    if constexpr (std::is_same<Tdata, std::complex<double>>::value)
     {
-        gf_imagtimes_Rs_cplx = extract_spinor_gf_block_kblacs(
-            get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
-                ispin, mf, kfrac_list, {tau}, Rs, kblacs_ctxt, desc_wfc, desc_gf,
-                symmetry_context, pbc, atbasis_wfc),
-            ispinor_bra, ispinor_ket);
-    }
-    else if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
-    {
-        gf_imagtimes_Rs_cplx = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
-            ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, {tau}, Rs, kblacs_ctxt,
-            desc_wfc, desc_gf, symmetry_context, pbc, atbasis_wfc, band_mask);
+        if (restore_symmetry_kstars && mf.get_n_spinor() == 2)
+        {
+            gf_imagtimes_Rs = extract_spinor_gf_block_kblacs(
+                get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
+                    ispin, mf, kfrac_list, taus, Rs, kblacs_ctxt, desc_wfc, desc_gf,
+                    symmetry_context, pbc, atbasis_wfc),
+                ispinor_bra, ispinor_ket);
+        }
+        else if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
+        {
+            gf_imagtimes_Rs = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
+                ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt,
+                desc_wfc, desc_gf, symmetry_context, pbc, atbasis_wfc, band_mask);
+        }
+        else
+        {
+            gf_imagtimes_Rs = get_gf_cplx_imagtimes_Rs_kblacs_para(
+                ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt,
+                desc_wfc, desc_gf, band_mask);
+        }
     }
     else
     {
-        gf_imagtimes_Rs_cplx = get_gf_cplx_imagtimes_Rs_kblacs_para(
-            ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, {tau}, Rs, kblacs_ctxt,
-            desc_wfc, desc_gf, band_mask);
-    }
-    auto &gf_Rs_cplx = gf_imagtimes_Rs_cplx.at(tau);
-
-    for (auto &R_gf_cplx: gf_Rs_cplx)
-    {
-        const auto &R = R_gf_cplx.first;
-        auto &mat_blacs = R_gf_cplx.second;
-        auto pair_mat =
-            get_ap_map_from_blacs_dist_scheduler(mat_blacs, sched, atbasis_wfc,
-                                                 atbasis_wfc, desc_gf);
-        for (auto &[pair, mat_ap]: pair_mat)
+        if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
         {
-            const auto &I = as_int(pair.first);
-            const auto &J = as_int(pair.second);
-            const auto &n_I = atbasis_wfc.get_atom_nb(I);
-            const auto &n_J = atbasis_wfc.get_atom_nb(J);
-            mat_ap.swap_to_row_major();
-            if constexpr (std::is_same<Tdata, std::complex<double>>::value)
-                gf_libri[I][{J, {R.x, R.y, R.z}}] =
-                    RI::Tensor<Tdata>({n_I, n_J}, mat_ap.sptr());
-            else
-                gf_libri[I][{J, {R.x, R.y, R.z}}] =
-                    RI::Tensor<Tdata>({n_I, n_J}, mat_ap.get_real().sptr());
+            gf_imagtimes_Rs = get_symmetry_restored_gf_real_imagtimes_Rs_kblacs_para(
+                ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt,
+                desc_wfc, desc_gf, symmetry_context, pbc, atbasis_wfc, band_mask);
         }
-        mat_blacs.clear();
+        else
+        {
+            gf_imagtimes_Rs = get_gf_real_imagtimes_Rs_kblacs_para(
+                ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt,
+                desc_wfc, desc_gf, band_mask);
+        }
+    }
+
+    std::vector<double> mat_taus;
+    std::vector<Vector3_Order<int>> mat_Rs;
+    std::vector<const matrix_m<Tdata> *> mat_ptrs;
+    for (const double tau : taus)
+    {
+        auto &gf_Rs = gf_imagtimes_Rs.at(tau);
+        for (const auto &R_gf : gf_Rs)
+        {
+            mat_taus.push_back(tau);
+            mat_Rs.push_back(R_gf.first);
+            mat_ptrs.push_back(&R_gf.second);
+        }
+    }
+    std::vector<ap_p_map<matrix_m<Tdata>>> pair_mats;
+    fill_ap_maps_batch_from_blacs_dist_scheduler<Tdata>(
+        pair_mats, mat_ptrs, sched, atbasis_wfc, atbasis_wfc, desc_gf);
+    gf_imagtimes_Rs.clear();
+
+    for (std::size_t idx = 0; idx < mat_Rs.size(); ++idx)
+    {
+        const double tau = mat_taus[idx];
+        const auto &R = mat_Rs[idx];
+        auto &dst_map = tau_gf_libri[tau];
+        for (auto &[pair, mat_ap] : pair_mats[idx])
+        {
+            const auto I = as_int(pair.first);
+            const auto J = as_int(pair.second);
+            const auto n_I = atbasis_wfc.get_atom_nb(I);
+            const auto n_J = atbasis_wfc.get_atom_nb(J);
+            if (mat_ap.is_col_major()) mat_ap.swap_to_row_major();
+            dst_map[I][{J, {R.x, R.y, R.z}}] = RI::Tensor<Tdata>({n_I, n_J}, mat_ap.sptr());
+        }
+        pair_mats[idx].clear();
     }
 
     global::profiler.stop("build_gf_Rt_libri_kblacs_para");
@@ -2737,21 +2769,15 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             global::profiler.start("chi0_gf_pos_entry_wait", LIBRPA_VERBOSE_DEBUG);
                             comm_h.barrier();
                             global::profiler.stop("chi0_gf_pos_entry_wait");
+                            std::map<double, std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>> tau_pair;
                             build_gf_Rt_libri_kblacs_para(
                                 this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
                                 isp, bra, ket, this->pbc, this->symmetry_context,
                                 use_gf_symmetry,
-                                this->pbc.kfrac_list, Rs_gf, tau,
-                                pos, this->band_mask);
-                            global::profiler.start("chi0_gf_neg_entry_wait", LIBRPA_VERBOSE_DEBUG);
-                            comm_h.barrier();
-                            global::profiler.stop("chi0_gf_neg_entry_wait");
-                            build_gf_Rt_libri_kblacs_para(
-                                this->mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, this->atbasis_wfc,
-                                isp, bra, ket, this->pbc, this->symmetry_context,
-                                use_gf_symmetry,
-                                this->pbc.kfrac_list, Rs_gf, -tau,
-                                neg, this->band_mask);
+                                this->pbc.kfrac_list, Rs_gf, {tau, -tau},
+                                tau_pair, this->band_mask);
+                            pos = std::move(tau_pair.at(tau));
+                            neg = std::move(tau_pair.at(-tau));
                         };
                         if (is1 == 1 && fallback[is2])
                         {
@@ -2768,6 +2794,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             {
                                 decltype(gf_po_libri) pos, neg;
                                 build_pair(1, 1 - is2, pos, neg);
+                                gf_cache_.store(comm_h, tau, isp, 1, 1 - is2, pos, neg);
                                 const double sign = is2 == 0 ? 1 : -1;
                                 paired_spin[is2] = soc_tr::agree(comm_h.comm,
                                     soc_tr::compare(gf_po_libri, pos, sign),
@@ -2793,6 +2820,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             use_gf_symmetry,
                             this->pbc.kfrac_list, this->IJRs_gf_local, -tau, gf_ne_libri);
                     }
+                    // Cache unconjugated G(R, +/-tau) for G0W0 reuse before conjugating gf_ne_libri.
+                    gf_cache_.store(comm_h, tau, isp, is1, is2, gf_po_libri, gf_ne_libri);
                     // LibRI contracts both Gs in the same AO/translation ordering.
                     // The bubble needs G_{s2,s1}(J,I,-R,-tau), which is the
                     // adjoint of G_{s1,s2}(I,J,R,-tau). Supply its elementwise

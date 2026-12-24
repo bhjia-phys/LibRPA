@@ -5,7 +5,9 @@
 #include <type_traits>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <cmath>
 #include <limits>
@@ -578,6 +580,38 @@ void librpa_int::api::build_gw_sigma_for_task(
         use_shrink_abfs && !shrink_chi_from_full_abfs ? pds->basis_aux_shrink : pds->basis_aux;
     std::map<Vector3_Order<double>, ComplexMatrix> empty_sinvS;
     auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
+
+    // Cache G(R, +/-tau) built during Chi0 for exact reuse in G0W0 when band
+    // spaces and symmetry flags match (capped per rank; LIBRPA_REUSE_CHI0_GF=0 disables).
+    const char *reuse_gf_env = std::getenv("LIBRPA_REUSE_CHI0_GF");
+    const bool reuse_gf_allowed = !(reuse_gf_env && std::string_view(reuse_gf_env) == "0");
+    const int n_bands_mf = pds->mf.get_n_bands();
+    const bool full_band_chi0 =
+        (opts.n_bands_chi0 < 0 || opts.n_bands_chi0 == n_bands_mf) && opts.n_bands_exclude_chi0 == 0;
+    const bool full_band_sigc =
+        (opts.n_bands_sigc < 0 || opts.n_bands_sigc == n_bands_mf) && opts.n_bands_exclude_sigc == 0;
+    const bool reuse_chi0_gf =
+        reuse_gf_allowed && !on_response && uses_libri_layout(routing) &&
+        full_band_chi0 && full_band_sigc &&
+        opts.use_symmetry_rpa == opts.use_symmetry_gw &&
+        chi0.get_band_selection().empty();
+    if (reuse_chi0_gf)
+    {
+        std::size_t max_cache_bytes = 1ULL << 30; // 1 GiB/rank default cap
+        if (const char *cap_env = std::getenv("LIBRPA_REUSE_CHI0_GF_MAX_BYTES"))
+        {
+            char *end = nullptr;
+            const unsigned long long parsed = std::strtoull(cap_env, &end, 10);
+            if (end && *end == '\0') max_cache_bytes = static_cast<std::size_t>(parsed);
+        }
+        chi0.enable_gf_cache_for_g0w0(max_cache_bytes);
+    }
+    struct ScopedGfCacheClear
+    {
+        Chi0 &owner;
+        ~ScopedGfCacheClear() { owner.clear_cached_gf(); }
+    } scoped_gf_cache_clear{chi0};
+
     chi0.build(routing, LIBRPA_METHOD_SPACE_TIME, cs_data_chi0, pds->atpairs_local,
                basis_aux_chi0, sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON,
                !on_response);
@@ -757,7 +791,12 @@ void librpa_int::api::build_gw_sigma_for_task(
                                               : pds->desc_wfc_kb_full)
             : nullptr,
         have_real_Wc ? &Wc_gamma_freq_R : nullptr,
-        opts.use_gpu == LIBRPA_SWITCH_ON);
+        opts.use_gpu == LIBRPA_SWITCH_ON,
+        reuse_chi0_gf ? &chi0.gf_cache() : nullptr);
+    if (reuse_chi0_gf)
+        ofs_myid << "Chi0->G0W0 GF cache: hits=" << chi0.gf_cache().hits
+                 << " misses=" << chi0.gf_cache().misses << "\n";
+    chi0.clear_cached_gf();
     profiler.stop("g0w0_sigc_IJ");
     release_free_mem();
 }

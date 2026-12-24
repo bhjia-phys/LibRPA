@@ -1,3 +1,4 @@
+#include "../core/chi0.h"
 #include "../core/meanfield_mpi.h"
 
 #include <cmath>
@@ -1433,6 +1434,97 @@ static void benchmark_wfc(int argc, char **argv)
     }
 }
 
+static void test_gf_real_dgemm_and_cache_parity()
+{
+    const int nk = 8;
+    const int n_aos = 4;
+    const int n_states = 4;
+    MeanField mf_ref(1, nk, n_states, n_aos);
+    mf_ref.get_efermi() = 0.0;
+    std::vector<Vector3_Order<double>> kfrac;
+    for (int k = 0; k < nk; ++k)
+    {
+        kfrac.push_back({static_cast<double>(k) / nk, 0.0, 0.0});
+        for (int b = 0; b < n_states; ++b)
+        {
+            mf_ref.get_eigenvals()[0](k, b) = (b - 1.5) * 0.4 + 0.05 * std::cos(TWO_PI * k / nk);
+            mf_ref.get_weight()[0](k, b) = (b < 2) ? (2.0 / nk) : 0.0;
+        }
+        auto &wfc = mf_ref.get_eigenvectors()[0][0][k];
+        wfc.create(n_states, n_aos);
+        for (int b = 0; b < n_states; ++b)
+            for (int a = 0; a < n_aos; ++a)
+                wfc(b, a) = cplxdb{std::sin(0.17 * (b + 1) * (a + 2) + 0.31 * k),
+                                   std::cos(0.23 * (b + 2) * (a + 1) - 0.19 * k)};
+    }
+
+    const int n_kgroups = std::min(size_global, 4);
+    const int n_blacs = size_global / n_kgroups;
+    KPointBlacsProcessShape shape(n_kgroups, n_blacs, true);
+    KPointBlacsParallelContext context(shape, mpi_comm_global_h.comm, nk);
+    const auto desc_wfc_full = context.create_array_desc(n_aos, n_states, n_aos, n_states);
+    const auto desc_wfc = make_permanent_wfc_desc(context, n_aos, n_states);
+    const auto desc_dm = context.create_array_desc(n_aos, n_aos);
+
+    MeanField mf(1, nk, n_states, n_aos);
+    mf.get_efermi() = mf_ref.get_efermi();
+    mf.get_eigenvals() = mf_ref.get_eigenvals();
+    mf.get_weight() = mf_ref.get_weight();
+    for (const int k : context.kpoints_local())
+        if (context.kpoint_blacs_root_global_rank(k) == myid_global)
+            mf.get_eigenvectors()[0][0][k] = mf_ref.get_eigenvectors()[0][0][k];
+    redistribute_meanfield_eigvecs_kblacs(mf, context, desc_wfc_full, desc_wfc, "test real GF parity");
+
+    std::vector<Vector3_Order<int>> all_Rs;
+    for (int r = -3; r <= 4; ++r) all_Rs.emplace_back(r, 0, 0);
+    std::vector<Vector3_Order<int>> Rs_local;
+    for (std::size_t i = 0; i < all_Rs.size(); ++i)
+        if (static_cast<int>(i % context.comm_kpoint_h.nprocs) == context.comm_kpoint_h.myid)
+            Rs_local.push_back(all_Rs[i]);
+
+    const std::vector<double> taus{0.6, -0.6, 1.3, -1.3};
+    const auto gf_cplx = get_gf_cplx_imagtimes_Rs_kblacs_para(
+        0, 0, 0, mf, kfrac, taus, Rs_local, context, desc_wfc, desc_dm);
+    const auto gf_real = get_gf_real_imagtimes_Rs_kblacs_para(
+        0, 0, 0, mf, kfrac, taus, Rs_local, context, desc_wfc, desc_dm);
+    assert(gf_real.size() == gf_cplx.size());
+    for (const double tau : taus)
+    {
+        const auto &rc = gf_cplx.at(tau);
+        const auto &rr = gf_real.at(tau);
+        assert(rr.size() == rc.size());
+        for (const auto &R : Rs_local)
+        {
+            const auto &mc = rc.at(R);
+            const auto &mr = rr.at(R);
+            assert(mr.nr() == mc.nr() && mr.nc() == mc.nc());
+            for (std::size_t i = 0; i < mr.size(); ++i)
+                assert(std::abs(mr.ptr()[i] - mc.ptr()[i].real()) < 1e-13);
+        }
+    }
+
+    // Verify GreenFunctionCache collective cap, unconjugated deep copy, and consumption.
+    GreenFunctionCache cache;
+    cache.enable(1024);
+    GreenFunctionCache::TensorMap<cplxdb> pos_c, neg_c;
+    auto vp = std::make_shared<std::valarray<cplxdb>>(cplxdb{1.5, -2.5}, 4);
+    auto vn = std::make_shared<std::valarray<cplxdb>>(cplxdb{3.0, 4.0}, 4);
+    pos_c[0][{0, {0, 0, 0}}] = RI::Tensor<cplxdb>({2, 2}, vp);
+    neg_c[0][{0, {0, 0, 0}}] = RI::Tensor<cplxdb>({2, 2}, vn);
+    assert(cache.store(mpi_comm_global_h, 0.6, 0, 0, 0, pos_c, neg_c));
+    // Simulate Chi0 in-place conjugation of neg_c after storing: cached copy must remain unconjugated.
+    for (auto &v : *neg_c[0][{0, {0, 0, 0}}].data) v = std::conj(v);
+    GreenFunctionCache::TensorMap<cplxdb> got_pos, got_neg;
+    assert(cache.take<cplxdb>(0.6, 0, 0, 0, got_pos, got_neg));
+    assert((*got_neg[0][{0, {0, 0, 0}}].data)[0] == cplxdb(3.0, 4.0));
+    assert(!cache.take<cplxdb>(0.6, 0, 0, 0, got_pos, got_neg));
+    assert(cache.hits == 1 && cache.misses == 1 && cache.cached_bytes == 0);
+    // Reject entries exceeding cap collectively.
+    cache.enable(16);
+    assert(!cache.store(mpi_comm_global_h, 0.6, 0, 0, 0, pos_c, neg_c));
+    cache.clear();
+}
+
 int main (int argc, char *argv[])
 {
     int provided;
@@ -1492,6 +1584,7 @@ int main (int argc, char *argv[])
     test_gf_kblacs_reduced_kstar_spinor_matches_serial_restore();
     test_gf_kblacs_rewritten_wfc_storage();
     test_dmat_kblacs_reduced_kstar_spinor_matches_serial_restore();
+    test_gf_real_dgemm_and_cache_parity();
 
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
     world_blacs_h.exit();
