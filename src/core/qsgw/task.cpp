@@ -385,7 +385,8 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
                                      const LibrpaOptions& options,
                                      const librpa_int::qsgw::HamiltonianCutOptions* cut,
                                      bool spinor_pt,
-                                     const std::vector<double>& offdiag_zero_weights = {})
+                                     const std::vector<double>& offdiag_zero_weights = {},
+                                     const SpinKMatrixMap* live_rotation = nullptr)
 {
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
@@ -421,8 +422,13 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
             {
                 const int active = cut ? active_band_count(live, spin, kpoint, *cut)
                                        : live.get_n_bands();
-                blocks[kpoint] = build_active_correlation_potential(
-                    live, frequencies, data.at(kpoint), spin, kpoint, settings, active);
+                blocks[kpoint] =
+                    live_rotation
+                        ? build_active_correlation_potential_in_live_basis(
+                              live, frequencies, data.at(kpoint),
+                              live_rotation->at(spin).at(kpoint), spin, kpoint, settings, active)
+                        : build_active_correlation_potential(
+                              live, frequencies, data.at(kpoint), spin, kpoint, settings, active);
             }
             catch (...)
             {
@@ -682,6 +688,18 @@ void Task::set_hr_atom_pair_images(bool enabled)
     if (prepared_ || ran_)
         throw LIBRPA_RUNTIME_ERROR("Set QSGW HR image convention before preparation");
     hr_atom_pair_images_ = enabled;
+}
+void Task::set_static_basis(const std::string& basis)
+{
+    if (prepared_ || ran_)
+        throw LIBRPA_RUNTIME_ERROR("Set QSGW staticization basis before preparation");
+    if (basis == "fixed_reference")
+        live_eigenbasis_staticization_ = false;
+    else if (basis == "live_eigenbasis")
+        live_eigenbasis_staticization_ = true;
+    else
+        throw LIBRPA_INVALID_ARGUMENT(
+            "qsgw_static_basis must be fixed_reference or live_eigenbasis");
 }
 void Task::set_output(std::function<void(const TaskOutput&)> sink) { sink_ = std::move(sink); }
 void Task::set_extension(std::shared_ptr<TaskExtension> extension)
@@ -995,7 +1013,8 @@ void Task::run()
         opts.option_bvk_remap, controls_.qsgw_update_hartree ? &hartree_remap : nullptr,
         controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner,
         ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional,
-        soc_sector_projection_requested(dataset->comm_h.comm)};
+        soc_sector_projection_requested(dataset->comm_h.comm),
+        live_eigenbasis_staticization_};
     int starting_iteration = 0;
     IterationSummary starting_summary;
     starting_summary.fermi_energy_ev = reference.get_efermi() * HA2EV;
@@ -1032,8 +1051,10 @@ void Task::run()
 
     std::ostringstream qp_output;
     SpinKMatrixMap qp_rotation, qp_band_rotation;
-    if (controls_.qsgw_output_qp)
-        collective_root_stage(dataset->comm_h, "QSGW QP frame recovery",
+    const bool need_entering_rotation =
+        controls_.qsgw_output_qp || live_eigenbasis_staticization_;
+    if (need_entering_rotation)
+        collective_root_stage(dataset->comm_h, "QSGW entering frame recovery",
                               [&]
                               {
                                   qp_rotation = reference_basis_rotation(dataset->mf, reference);
@@ -1543,7 +1564,8 @@ void Task::run()
         const bool spinor_pt = has_spinor_pt(dataset->mf, dataset->symmetry_context);
         cut_options.spinor_pt = spinor_pt;
         if (dataset->comm_h.is_root())
-            lib_printf("QSGW fixed-reference block Mode B, PT doublet check=%s\n",
+            lib_printf("QSGW %s block Mode B, PT doublet check=%s\n",
+                       live_eigenbasis_staticization_ ? "live-eigenbasis" : "fixed-reference",
                        spinor_pt ? "on" : "off");
         prepare_optical_state(iteration, true);
         profiler.stop("qsgw_prepare_optical");
@@ -1643,8 +1665,9 @@ void Task::run()
                 const auto* window =
                     apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
                 const SpinKMatrixMap correlation =
-                    build_correlation_map(dataset->mf, sigma, frequencies, opts, window, spinor_pt,
-                                          offdiag_weights);
+                    build_correlation_map(
+                        dataset->mf, sigma, frequencies, opts, window, spinor_pt, offdiag_weights,
+                        live_eigenbasis_staticization_ ? &qp_rotation : nullptr);
                 if (!dump_kpair.empty())
                 {
                     dump_entering_efermi = dataset->mf.get_efermi();
@@ -1663,8 +1686,10 @@ void Task::run()
                 if (compute_band)
                 {
                     correlation_band =
-                        build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts,
-                                              window, spinor_pt, offdiag_weights);
+                        build_correlation_map(
+                            dataset->mf_band, sigma_band, frequencies, opts, window, spinor_pt,
+                            offdiag_weights,
+                            live_eigenbasis_staticization_ ? &qp_band_rotation : nullptr);
                 }
                 HermiticityResidual skew;
                 const auto report_skew = [&](const char* channel)
@@ -2011,7 +2036,7 @@ void Task::run()
         check_magnetic_state(false, true);
         // Publish only the Hamiltonian actually diagonalized at the accepted trial.
         export_hamiltonian(iteration, current_hamiltonian);
-        if (controls_.qsgw_output_qp && dataset->comm_h.is_root())
+        if (need_entering_rotation && dataset->comm_h.is_root())
         {
             qp_rotation = diagonalization.unitary;
             if (compute_band) qp_band_rotation = band_diagonalization->unitary;

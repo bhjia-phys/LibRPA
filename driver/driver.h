@@ -602,6 +602,17 @@ struct DriverParams
     //! @since Unreleased
     bool qsgw_hr_atom_pair_images;
 
+    //! Staticization basis for the QSGW correlation potential Mode B:
+    //! fixed_reference (immutable initial KS basis) or live_eigenbasis
+    //! (rotate imaginary-axis Sigma into the entering eigenstates before
+    //! Mode B and rotate the static potential back to the reference basis).
+    //! @par Default
+    //! fixed_reference
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    std::string qsgw_static_basis;
+
     //! Export the complete SCF-grid Hamiltonian before each QSGW diagonalization.
     //! Writes full complex Ry CSR as hrsS_nao_qsgw_iter_NNNN.csr, with H padded
     //! to the actual H/S/r support union. Preserves native DFT hrs1_nao.csr

@@ -74,6 +74,7 @@ public:
     // Validate controls before ordinary numerical input is installed.
     void prepare();
     void set_hr_atom_pair_images(bool enabled);
+    void set_static_basis(const std::string& basis);
     void set_input(TaskInput input);
     void set_output(std::function<void(const TaskOutput&)> sink);
     void set_extension(std::shared_ptr<TaskExtension> extension);
@@ -93,5 +94,6 @@ private:
     std::optional<SymmetryExpandedMeanField> expanded_reference_;
     bool prepared_ = false, input_set_ = false, ran_ = false;
     bool hr_atom_pair_images_ = false;
+    bool live_eigenbasis_staticization_ = false;
 };
 }  // namespace librpa_int::qsgw

@@ -82,7 +82,15 @@ skips unused targets. Mode A uses the mean of the two on-shell values.
 Grouping uses current energies and the original fixed-reference indices.
 The covariance statement applies to rotations inside a common level of
 those labels. Mixing different energies or rotating to a different live
-eigenbasis at every iteration is outside this prescription.
+eigenbasis at every iteration is outside the default `fixed_reference`
+prescription. When symmetry-distinct representations cross across outer
+iterations (for example a singlet crossing a doublet), fixed-reference
+index labels no longer align with sorted live energies. The opt-in
+`qsgw_static_basis = live_eigenbasis` route rotates $\Sigma^c(i\omega)$
+into the entering live eigenstates $U$, applies the same multiplet-block
+Mode B formula in that basis, and rotates $V^c$ back by
+$U V^{c,\mathrm{live}} U^\dagger$, restoring exact crystal-symmetry
+covariance across arbitrary band crossings and state hybridization.
 
 For a block pair, let $X_l$ denote the matrix of samples at $i\omega_l$.
 Independent rotations act by $X_l\mapsto U_a^\dagger X_l U_b$. Scalar

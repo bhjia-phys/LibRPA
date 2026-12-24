@@ -391,6 +391,11 @@ void librpa_prepare_qsgw_task(LibrpaQsgwTask *);
  * H(R) and current_hr velocities. Call collectively before preparation.
  * Disabled by default, preserving the existing cell-boundary splitting. */
 void librpa_set_qsgw_hr_atom_pair_images(LibrpaQsgwTask *, int enabled);
+/** Select the QSGW Mode B staticization basis: "fixed_reference" (default,
+ * immutable initial KS basis) or "live_eigenbasis" (rotate imaginary-axis
+ * Sigma into the entering eigenstates before Mode B and rotate Vc back).
+ * Call collectively before preparation. */
+void librpa_set_qsgw_static_basis(LibrpaQsgwTask *, const char *basis);
 void librpa_set_qsgw_output_sink(LibrpaQsgwTask *, LibrpaQsgwOutputSink, void *user_data);
 void librpa_run_qsgw_task(LibrpaQsgwTask *);
 void librpa_delete_qsgw_task(LibrpaQsgwTask *);

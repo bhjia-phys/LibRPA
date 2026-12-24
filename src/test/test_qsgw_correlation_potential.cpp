@@ -818,6 +818,182 @@ void test_symmetry_multiplet_roundoff_covariance()
     assert_close(h_split(0, 1), -0.005, 1.0e-11);
 }
 
+void test_live_eigenbasis_band_crossing_covariance()
+{
+    using namespace librpa_int;
+    using librpa_int::qsgw::build_active_correlation_potential;
+    using librpa_int::qsgw::build_active_correlation_potential_in_live_basis;
+    using librpa_int::qsgw::build_qsgw_correlation_potential_in_live_basis;
+
+    // Mimic a crystal high-symmetry line where a 1-fold A1 singlet (ref 2)
+    // crosses below a 2-fold E doublet (ref 0, 1), so sorted live order is
+    // [A1, E1, E2] while fixed-reference order remains [E1, E2, A1].
+    MeanField mf(1, 1, 3, 3, 1);
+    mf.get_efermi() = 0.0;
+    const double e_a1 = -0.35;
+    const double e_e = 0.25;
+    mf.get_eigenvals()[0](0, 0) = e_a1;
+    mf.get_eigenvals()[0](0, 1) = e_e;
+    mf.get_eigenvals()[0](0, 2) = e_e + 4.0e-11;  // roundoff inside E doublet
+
+    // Symmetry-covariant Sigma(i*omega) in the fixed reference basis [E1, E2, A1]:
+    // E doublet block (0..1) is proportional to I_2, A1 block (2) has distinct poles,
+    // no E-A1 coupling by Schur's lemma.
+    const std::vector<double> w{0.08, 0.25, 0.7, 1.5, 3.0, 6.0};
+    std::map<double, Matz> sigma_k;
+    for (double f : w)
+    {
+        Matz s(3, 3, MAJOR::ROW);
+        s.zero_out();
+        const cplxdb sig_e = 0.06 / cplxdb(-1.8, f) + 0.02 / cplxdb(2.4, f);
+        const cplxdb sig_a1 = 0.04 / cplxdb(-1.2, f) + 0.05 / cplxdb(1.9, f);
+        s(0, 0) = sig_e;
+        s(1, 1) = sig_e;
+        s(2, 2) = sig_a1;
+        sigma_k[f] = s;
+    }
+
+    // Entering live eigenframe U_k: col 0 = A1 (ref 2), cols 1..2 = rotated E (ref 0..1).
+    Matz u_k(3, 3, MAJOR::ROW);
+    u_k.zero_out();
+    u_k(2, 0) = std::polar(1.0, 0.31);
+    const double th = 0.57;
+    u_k(0, 1) = std::cos(th);
+    u_k(1, 1) = std::polar(std::sin(th), 0.73);
+    u_k(0, 2) = -std::conj(u_k(1, 1));
+    u_k(1, 2) = std::cos(th);
+
+    // Symmetry star partner k' = g k related by sewing matrix B_g (block-diagonal
+    // on E (+) A1) and an independent live-doublet gauge W_g: U_{k'} = B_g U_k W_g.
+    Matz b_g(3, 3, MAJOR::ROW);
+    b_g.zero_out();
+    const double phi = 1.12;
+    b_g(0, 0) = std::cos(phi);
+    b_g(0, 1) = std::polar(std::sin(phi), -0.45);
+    b_g(1, 0) = -std::conj(b_g(0, 1));
+    b_g(1, 1) = std::cos(phi);
+    b_g(2, 2) = std::polar(1.0, -0.82);
+
+    Matz w_g(3, 3, MAJOR::ROW);
+    w_g.zero_out();
+    w_g(0, 0) = std::polar(1.0, 0.19);
+    const double psi = 0.89;
+    w_g(1, 1) = std::cos(psi);
+    w_g(1, 2) = std::polar(std::sin(psi), 0.62);
+    w_g(2, 1) = -std::conj(w_g(1, 2));
+    w_g(2, 2) = std::cos(psi);
+
+    const Matz u_kp = b_g * u_k * w_g;
+    std::map<double, Matz> sigma_kp;
+    for (double f : w)
+    {
+        // Also add a tiny cross-representation E-E off-diagonal rotation test via B_g
+        // and store in column-major order to verify storage-layout normalization.
+        Matz rot = b_g * sigma_k[f] * transpose(b_g, true);
+        sigma_kp[f] = Matz(3, 3, rot.ptr(), MAJOR::ROW, MAJOR::COL);
+    }
+
+    CorrelationPotentialSettings settings;
+    settings.mode = CorrelationPotentialMode::ModeB;
+    settings.symmetry_degeneracy_tol_ha = 1.0e-8;
+
+    // Verify fixed-reference Mode B breaks E-doublet degeneracy under the crossing:
+    const Matz vc_fixed = build_qsgw_correlation_potential(mf, w, sigma_k, 0, 0, settings);
+    assert(std::abs(vc_fixed(0, 0) - vc_fixed(1, 1)) > 1.0e-3);
+
+    // Verify live-eigenbasis Mode B preserves exact E-doublet degeneracy,
+    // exact analytic two-pole values, and exact star covariance B_g Vc(k) B_g^dagger.
+    const Matz vc_k = build_qsgw_correlation_potential_in_live_basis(mf, w, sigma_k, u_k, 0, 0, settings);
+    const Matz vc_kp =
+        build_qsgw_correlation_potential_in_live_basis(mf, w, sigma_kp, u_kp, 0, 0, settings);
+    const Matz expected_kp = b_g * vc_k * transpose(b_g, true);
+    const double exact_e = 0.06 / (e_e - 1.8) + 0.02 / (e_e + 2.4);
+    const double exact_a1 = 0.04 / (e_a1 - 1.2) + 0.05 / (e_a1 + 1.9);
+    assert_close(vc_k(0, 0), exact_e, 1.0e-10);
+    assert_close(vc_k(1, 1), exact_e, 1.0e-10);
+    assert_close(vc_k(2, 2), exact_a1, 1.0e-10);
+    assert_close(vc_k(0, 1), 0.0, 1.0e-12);
+    assert_close(vc_k(0, 2), 0.0, 1.0e-12);
+    assert_close(vc_k(1, 2), 0.0, 1.0e-12);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) assert_close(vc_kp(i, j), expected_kp(i, j), 1.0e-11);
+
+    // Cut-aware active block with hybridization + active level rising above an inactive
+    // reference state (live index 3 in ref [0..2], live index 2 = ref 3 inactive,
+    // live index 4 = ref 4 inactive with a pathological pole right at its own energy).
+    MeanField mf_cut(1, 1, 5, 5, 1);
+    mf_cut.get_efermi() = 0.0;
+    mf_cut.get_eigenvals()[0](0, 0) = -0.4;
+    mf_cut.get_eigenvals()[0](0, 1) = -0.4 + 3.0e-11;  // active doublet
+    mf_cut.get_eigenvals()[0](0, 2) = 0.3;             // inactive ref 3
+    mf_cut.get_eigenvals()[0](0, 3) = 0.5;             // active singlet above ref 3
+    mf_cut.get_eigenvals()[0](0, 4) = 2.0;             // inactive ref 4
+
+    Matz u_cut(5, 5, MAJOR::ROW);
+    u_cut.zero_out();
+    // Dense 3x3 unitary mixing ref {0,1,2} into live {0,1,3}.
+    const double a1 = 0.43, a2 = 0.67;
+    Matz r1(3, 3, MAJOR::ROW), r2(3, 3, MAJOR::ROW);
+    r1.zero_out();
+    r2.zero_out();
+    r1(0, 0) = std::cos(a1);
+    r1(0, 1) = std::polar(std::sin(a1), 0.2);
+    r1(1, 0) = -std::conj(r1(0, 1));
+    r1(1, 1) = std::cos(a1);
+    r1(2, 2) = 1.0;
+    r2(0, 0) = 1.0;
+    r2(1, 1) = std::cos(a2);
+    r2(1, 2) = std::polar(std::sin(a2), -0.5);
+    r2(2, 1) = -std::conj(r2(1, 2));
+    r2(2, 2) = std::cos(a2);
+    const Matz u3 = r1 * r2;
+    const int live_cols[3] = {0, 1, 3};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) u_cut(i, live_cols[j]) = u3(i, j);
+    u_cut(3, 2) = 1.0;
+    u_cut(4, 4) = 1.0;
+
+    std::map<double, Matz> sigma_cut;
+    std::map<double, Matz> sigma_cut_regular;
+    for (double f : w)
+    {
+        Matz s(5, 5, MAJOR::ROW);
+        s.zero_out();
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+            {
+                const cplxdb c1(0.01 * (i + j + 1), 0.002 * (i - j));
+                const cplxdb c2(0.005 * ((i == j) ? 2.0 : 0.5), 0.001 * (j - i));
+                s(i, j) = c1 / cplxdb(-2.2, f) + c2 / cplxdb(3.1, f);
+            }
+        s(3, 3) = 0.02 / cplxdb(-1.5, f);
+        Matz s_reg = s.copy();
+        s_reg(4, 4) = 0.01 / cplxdb(-1.0, f);
+        // Put a pole right at ref 4's real energy (2.0) so evaluating inactive ref 4 would fail.
+        s(4, 4) = 0.05 / cplxdb(-2.0, f);
+        sigma_cut[f] = s;
+        sigma_cut_regular[f] = s_reg;
+    }
+
+    const Matz vc_cut =
+        build_active_correlation_potential_in_live_basis(mf_cut, w, sigma_cut, u_cut, 0, 0, settings, 3);
+    const Matz vc_full = build_qsgw_correlation_potential_in_live_basis(
+        mf_cut, w, sigma_cut_regular, u_cut, 0, 0, settings);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) assert_close(vc_cut(i, j), vc_full(i, j), 1.0e-11);
+
+    // When U = I, live_eigenbasis must match fixed_reference identically on the active block.
+    Matz eye(5, 5, MAJOR::ROW);
+    eye.zero_out();
+    for (int i = 0; i < 5; ++i) eye(i, i) = 1.0;
+    const Matz vc_eye_live = build_active_correlation_potential_in_live_basis(
+        mf_cut, w, sigma_cut_regular, eye, 0, 0, settings, 3);
+    const Matz vc_eye_fixed =
+        build_active_correlation_potential(mf_cut, w, sigma_cut_regular, 0, 0, settings, 3);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) assert_close(vc_eye_live(i, j), vc_eye_fixed(i, j), 1.0e-13);
+}
+
 int main()
 {
     test_minimax_zero_frequency_weights_recover_tau_integral();
@@ -845,6 +1021,7 @@ int main()
     }
     test_degenerate_block_covariance();
     test_symmetry_multiplet_roundoff_covariance();
+    test_live_eigenbasis_band_crossing_covariance();
     test_cut_avoids_unused_continuations();
     test_selected_methods_against_rational_matrix();
     test_ridge_selection_with_noisy_samples();

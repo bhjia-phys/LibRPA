@@ -64,5 +64,25 @@ Matz build_active_correlation_potential(
     const std::map<double, Matz>& sigma_imaginary_axis, int spin, int kpoint,
     const CorrelationPotentialSettings& settings, int active);
 
+// Rotate imaginary-axis Sigma from the fixed reference basis into the live
+// eigenstates (columns of unitary, C_live = C_ref * U), apply staticization
+// in that eigenbasis, and rotate Vc back to the fixed reference basis.
+Matz build_qsgw_correlation_potential_in_live_basis(
+    const MeanField& meanfield,
+    const std::vector<double>& source_frequencies,
+    const std::map<double, Matz>& sigma_imaginary_axis,
+    const Matz& unitary,
+    int spin,
+    int kpoint,
+    const CorrelationPotentialSettings& settings = {});
+
+// Cut-aware live-eigenbasis variant: only live multiplets with nonzero support
+// in the retained reference block [0, active) are continued, preserving exact
+// covariance across band crossings and reference-state hybridization.
+Matz build_active_correlation_potential_in_live_basis(
+    const MeanField& meanfield, const std::vector<double>& source_frequencies,
+    const std::map<double, Matz>& sigma_imaginary_axis, const Matz& unitary, int spin, int kpoint,
+    const CorrelationPotentialSettings& settings, int active);
+
 } // namespace qsgw
 } // namespace librpa_int

@@ -618,6 +618,16 @@ the derivative of this same exported H(R). A live `current_hr` restart
 must retain the same choice and centers. The default is false. The band
 and Hartree interpolation setting `option_bvk_remap` remains independent.
 
+The optional `qsgw_static_basis = live_eigenbasis` rotates the imaginary-axis
+correlation self-energy into the entering eigenstates before Mode B
+staticization and rotates the resulting static potential back to the fixed
+reference basis (`fixed_reference` remains the default). This preserves exact
+crystal-symmetry covariance when bands of different representations cross
+between outer iterations. Checkpoints tag this mode; a completed iteration-1
+`fixed_reference` checkpoint (whose entering state is the initial reference)
+may continue under `live_eigenbasis`, while iteration `> 1` mismatches are
+rejected.
+
 After mixing and the cut actually selected by the task, but **before
 diagonalization**, the driver writes
 `output_dir/hrsS_nao_qsgw_iter_NNNN.csr`, with a one-based spin index S and

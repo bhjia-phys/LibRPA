@@ -280,6 +280,33 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_BETA_CHANGE");
     context.head_mode = 0;
     context.mixing_beta = saved_beta;
+    // Live-eigenbasis flag: roundtrip must match, iteration > 1 mismatch must be rejected,
+    // and fixed_reference iteration 1 (U = I) may continue under live_eigenbasis.
+    context.live_eigenbasis = true;
+    write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+    assert(read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused)
+               .iteration == 2);
+    context.live_eigenbasis = false;
+    assert(exception_message([&]() {
+               read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+           }).find("staticization basis") != std::string::npos);
+    write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+    context.live_eigenbasis = true;
+    assert(exception_message([&]() {
+               read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+           }).find("staticization basis") != std::string::npos);
+    IterationSummary iter1 = summary;
+    iter1.iteration = 1;
+    context.live_eigenbasis = false;
+    write_qsgw_checkpoint(path.string(), context, iter1, live, nullptr, entering, empty);
+    context.live_eigenbasis = true;
+    assert(read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused)
+               .iteration == 1);
+    write_qsgw_checkpoint(path.string(), context, iter1, live, nullptr, entering, empty);
+    context.live_eigenbasis = false;
+    assert(exception_message([&]() {
+               read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+           }).find("staticization basis") != std::string::npos);
     std::filesystem::remove(path);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);

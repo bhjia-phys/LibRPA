@@ -19,6 +19,7 @@ constexpr std::uint32_t CHECKPOINT_BYTE_ORDER = 0x01020304;
 // Leave the historical version/feedback envelope intact. An older reader
 // will reject a projected checkpoint as an unsupported version.
 constexpr std::uint32_t SOC_SECTOR_PROJECTION = 1u << 16;
+constexpr std::uint32_t LIVE_EIGENBASIS = 1u << 18;
 // ASCII format tags, not content hashes. Preserve the existing checkpoint bytes.
 constexpr std::uint32_t REFERENCE_VELOCITY_TAG = 0x48575631;  // HWV1
 constexpr std::uint32_t NATIVE_VELOCITY_TAG = 0x48575632;     // HWV2
@@ -576,7 +577,8 @@ void write_qsgw_checkpoint(const std::string& filename, const CheckpointContext&
     // A +200 envelope identifies mesh-interpolated Hartree and binds its BvK convention.
     const bool hartree = hartree_checkpoint(context);
     const auto encoded_version = version + (hartree ? (context.hartree_inner ? 300u : 200u) : 0u);
-    put(output, encoded_version | (context.soc_sector_projection ? SOC_SECTOR_PROJECTION : 0u));
+    put(output, encoded_version | (context.soc_sector_projection ? SOC_SECTOR_PROJECTION : 0u) |
+                    (context.live_eigenbasis ? LIVE_EIGENBASIS : 0u));
     put(output, CHECKPOINT_BYTE_ORDER);
     write_context(output, context);
     if (hartree) write_hartree_context(output, context);
@@ -615,7 +617,9 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
     const auto flags_and_version = get<std::uint32_t>(input);
     if (bool(flags_and_version & SOC_SECTOR_PROJECTION) != context.soc_sector_projection)
         throw std::runtime_error("QSGW checkpoint SOC sector projection differs from input");
-    const auto encoded_version = flags_and_version & ~SOC_SECTOR_PROJECTION;
+    const bool saved_live_eigenbasis = bool(flags_and_version & LIVE_EIGENBASIS);
+    const auto encoded_version =
+        flags_and_version & ~(SOC_SECTOR_PROJECTION | LIVE_EIGENBASIS);
     if (encoded_version >= 100 && encoded_version < 200)
         throw std::runtime_error("QSGW checkpoint uses the previous direct-R Hartree path; start fresh");
     const bool hartree = encoded_version >= 200;
@@ -659,6 +663,14 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
     IterationSummary summary;
     summary.iteration = get<std::int32_t>(input);
     if (summary.iteration < 1) throw std::runtime_error("Invalid QSGW checkpoint iteration");
+    if (saved_live_eigenbasis != context.live_eigenbasis)
+    {
+        // Iteration 1 starts from the initial reference state (U = I), so a
+        // completed iteration-1 fixed-reference checkpoint is identical to a
+        // live-eigenbasis iteration-1 state and may continue under live_eigenbasis.
+        if (!(!saved_live_eigenbasis && context.live_eigenbasis && summary.iteration == 1))
+            throw std::runtime_error("QSGW checkpoint staticization basis differs from input");
+    }
     summary.maximum_eigenvalue_change_ev = get_real(input);
     summary.residual_l2_ha = get_real(input);
     summary.residual_max_ha = get_real(input);

@@ -354,6 +354,235 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
         }
 }
 
+void group_energy_levels(const MeanField& meanfield, int spin, int kpoint, int count,
+                         const CorrelationPotentialSettings& settings,
+                         std::vector<Level>& levels, std::vector<double>& energies,
+                         std::vector<bool>& multiple)
+{
+    const int dimension = meanfield.get_n_bands();
+    const double fermi_energy = meanfield.get_efermi();
+    levels.clear();
+    energies.assign(count, 0.0);
+    multiple.assign(count, false);
+    if (settings.spinor_pt && (count % 2 || dimension % 2 || meanfield.get_n_spinor() != 2))
+        throw std::invalid_argument("QSGW PT doublets require a complete spinor window");
+    if (settings.symmetry_degeneracy_tol_ha > 0.0)
+    {
+        std::vector<int> order(count);
+        std::iota(order.begin(), order.end(), 0);
+        const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return energy(a) < energy(b); });
+        for (int start = 0; start < count;)
+        {
+            int end = start + 1;
+            const double e_min = energy(order[start]);
+            while (end < count &&
+                   (same_level(energy(order[end]), e_min) ||
+                    energy(order[end]) - e_min <= settings.symmetry_degeneracy_tol_ha))
+                ++end;
+            const double e_max = energy(order[end - 1]);
+            const double width = e_max - e_min;
+            bool isolated = true;
+            if (end - start > 1 && !same_level(e_min, e_max))
+            {
+                if (start > 0 && e_min - energy(order[start - 1]) <= 2.0 * width)
+                    isolated = false;
+                if (end < count && energy(order[end]) - e_max <= 2.0 * width)
+                    isolated = false;
+                for (int j = count; j < dimension && isolated; ++j)
+                {
+                    const double ej = energy(j);
+                    if (ej >= e_min - 2.0 * width && ej <= e_max + 2.0 * width)
+                        isolated = false;
+                }
+            }
+            if (end - start > 1 && isolated)
+            {
+                double sum = 0.0;
+                Level level;
+                level.reserve(end - start);
+                for (int pos = start; pos < end; ++pos)
+                {
+                    const int idx = order[pos];
+                    level.push_back(idx);
+                    multiple[idx] = true;
+                    sum += energy(idx);
+                }
+                const double mean_offset = sum / static_cast<double>(level.size()) - fermi_energy;
+                for (int idx : level) energies[idx] = mean_offset;
+                levels.push_back(std::move(level));
+            }
+            else
+            {
+                for (int pos = start; pos < end; ++pos)
+                {
+                    const int idx = order[pos];
+                    const double e = energy(idx);
+                    energies[idx] = e - fermi_energy;
+                    auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
+                    {
+                        return same_level(e, energy(level.front()));
+                    });
+                    if (it == levels.end())
+                        levels.push_back({idx});
+                    else
+                    {
+                        multiple[idx] = multiple[it->front()] = true;
+                        it->push_back(idx);
+                    }
+                }
+            }
+            start = end;
+        }
+    }
+    else
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            const double e = meanfield.get_eigenvals()[spin](kpoint, i);
+            energies[i] = e - fermi_energy;
+            // Lift only the energy roundoff of isolated PT doublets in a sorted
+            // spectrum. Do not infer PT from nonmagnetism or a small gap.
+            if (settings.spinor_pt && i % 2 == 1)
+            {
+                const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
+                const double width = std::abs(e - energy(i - 1));
+                if (width <= 1.0e-10 && (i == 1 || energy(i - 1) - energy(i - 2) > 2 * width) &&
+                    (i + 1 == dimension || energy(i + 1) - e > 2 * width) &&
+                    levels.back().size() == 1 && levels.back().front() == i - 1)
+                {
+                    multiple[i] = multiple[i - 1] = true;
+                    energies[i - 1] += 0.5 * (e - energy(i - 1));
+                    energies[i] = energies[i - 1];
+                    levels.back().push_back(i);
+                    continue;
+                }
+            }
+            auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
+            {
+                return same_level(e, meanfield.get_eigenvals()[spin](kpoint, level.front()));
+            });
+            if (it == levels.end())
+                levels.push_back({i});
+            else
+            {
+                multiple[i] = multiple[it->front()] = true;
+                it->push_back(i);
+            }
+        }
+    }
+}
+
+void staticize_active_block(Matz& result, int active, const std::vector<Level>& levels,
+                            const std::vector<double>& energies, const std::vector<bool>& multiple,
+                            const std::vector<cplxdb>& source_points,
+                            const std::vector<const Matz*>& source_matrices,
+                            const CorrelationPotentialSettings& settings)
+{
+    double active_matrix_scale = 0.0;
+    for (const Matz* matrix : source_matrices)
+    {
+        double max_abs = 0.0;
+        for (int i = 0; i < active; ++i)
+            for (int j = 0; j < active; ++j)
+                max_abs = std::max(max_abs, std::abs((*matrix)(i, j)));
+        if (max_abs > 0.0)
+        {
+            double norm2 = 0.0;
+            for (int i = 0; i < active; ++i)
+                for (int j = 0; j < active; ++j)
+                    norm2 += std::norm((*matrix)(i, j) / max_abs);
+            active_matrix_scale = std::max(active_matrix_scale, max_abs * std::sqrt(norm2));
+        }
+    }
+    const double offdiag_noise_floor =
+        64.0 * std::numeric_limits<double>::epsilon() * active_matrix_scale;
+    if (levels.size() < static_cast<std::size_t>(active))
+        fill_multiplets(result, levels, energies, source_points, source_matrices, settings);
+
+    for (int row = 0; row < active; ++row)
+    {
+        if (multiple[row]) continue;
+        const double row_energy = energies[row];
+        const auto diagonal_pade = fit_element(source_points, source_matrices, row, row, settings);
+        const cplxdb diagonal = evaluate_element(*diagonal_pade, row_energy);
+        result(row, row) = 0.5 * (diagonal + std::conj(diagonal));
+
+        for (int column = row + 1; column < active; ++column)
+        {
+            if (multiple[column]) continue;
+            double pair_scale = 0.0;
+            for (const Matz* matrix : source_matrices)
+                pair_scale = std::max({pair_scale, std::abs((*matrix)(row, column)),
+                                       std::abs((*matrix)(column, row))});
+            if (pair_scale <= offdiag_noise_floor)
+            {
+                result(row, column) = {0.0, 0.0};
+                result(column, row) = {0.0, 0.0};
+                continue;
+            }
+            if (settings.mode == CorrelationPotentialMode::ModeB &&
+                !settings.offdiag_zero_weights.empty())
+            {
+                cplxdb value{0.0, 0.0};
+                for (std::size_t f = 0; f < source_matrices.size(); ++f)
+                {
+                    const cplxdb herm = 0.5 * ((*source_matrices[f])(row, column) +
+                                               std::conj((*source_matrices[f])(column, row)));
+                    value += settings.offdiag_zero_weights[f] * herm;
+                }
+                if (!finite_complex(value))
+                    throw std::runtime_error(
+                        "QSGW linear zero-frequency staticization produced non-finite data");
+                result(row, column) = value;
+                result(column, row) = std::conj(value);
+                continue;
+            }
+            const double column_energy = energies[column];
+            // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
+            // Reuse each fit only at the energies required by the static potential.
+            const auto forward_pade =
+                fit_element(source_points, source_matrices, row, column, settings);
+            const auto reverse_pade =
+                fit_element(source_points, source_matrices, column, row, settings);
+            if (settings.mode == CorrelationPotentialMode::ModeB)
+            {
+                result(row, column) = 0.5 * (evaluate_element(*forward_pade, 0.0) +
+                                             std::conj(evaluate_element(*reverse_pade, 0.0)));
+            }
+            else
+            {
+                const cplxdb at_row_energy =
+                    0.5 * (evaluate_element(*forward_pade, row_energy) +
+                           std::conj(evaluate_element(*reverse_pade, row_energy)));
+                const cplxdb at_column_energy =
+                    0.5 * (evaluate_element(*forward_pade, column_energy) +
+                           std::conj(evaluate_element(*reverse_pade, column_energy)));
+                result(row, column) = 0.5 * (at_row_energy + at_column_energy);
+            }
+            result(column, row) = std::conj(result(row, column));
+        }
+    }
+}
+
+Matz validate_live_unitary(const Matz& unitary, int dimension)
+{
+    if (unitary.nr() != dimension || unitary.nc() != dimension)
+        throw std::invalid_argument("QSGW live-eigenbasis rotation has an invalid shape");
+    Matz rotation(dimension, dimension, unitary.ptr(), unitary.major(), MAJOR::ROW);
+    for (int i = 0; i < dimension; ++i)
+        for (int j = 0; j < dimension; ++j)
+            if (!finite_complex(rotation(i, j)))
+                throw std::invalid_argument("QSGW live-eigenbasis rotation contains non-finite data");
+    const Matz gram = transpose(rotation, true) * rotation;
+    for (int i = 0; i < dimension; ++i)
+        for (int j = 0; j < dimension; ++j)
+            if (std::abs(gram(i, j) - (i == j ? 1.0 : 0.0)) > 1.0e-8)
+                throw std::invalid_argument("QSGW live-eigenbasis rotation is not unitary");
+    return rotation;
+}
+
 }  // namespace
 
 std::vector<double> compute_minimax_zero_frequency_weights(const TFGrids& tfg)
@@ -532,7 +761,6 @@ Matz build_active_correlation_potential(
     const int dimension = meanfield.get_n_bands();
     if (active < 0 || active > dimension)
         throw std::invalid_argument("QSGW active band count outside matrix");
-    const double fermi_energy = meanfield.get_efermi();
 
     std::vector<cplxdb> source_points;
     std::vector<const Matz*> source_matrices;
@@ -546,174 +774,122 @@ Matz build_active_correlation_potential(
 
     Matz result(dimension, dimension, MAJOR::ROW);
     if (active != dimension) result.zero_out();
+    if (active == 0) return result;
     std::vector<Level> levels;
-    std::vector<double> energies(active);
-    std::vector<bool> multiple(active);
-    if (settings.spinor_pt && (active % 2 || dimension % 2 || meanfield.get_n_spinor() != 2))
-        throw std::invalid_argument("QSGW PT doublets require a complete spinor window");
-    if (settings.symmetry_degeneracy_tol_ha > 0.0)
-    {
-        std::vector<int> order(active);
-        std::iota(order.begin(), order.end(), 0);
-        const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
-        std::stable_sort(order.begin(), order.end(),
-                         [&](int a, int b) { return energy(a) < energy(b); });
-        for (int start = 0; start < active;)
-        {
-            int end = start + 1;
-            const double e_min = energy(order[start]);
-            while (end < active &&
-                   (same_level(energy(order[end]), e_min) ||
-                    energy(order[end]) - e_min <= settings.symmetry_degeneracy_tol_ha))
-                ++end;
-            const double e_max = energy(order[end - 1]);
-            const double width = e_max - e_min;
-            bool isolated = true;
-            if (end - start > 1 && !same_level(e_min, e_max))
-            {
-                if (start > 0 && e_min - energy(order[start - 1]) <= 2.0 * width)
-                    isolated = false;
-                if (end < active && energy(order[end]) - e_max <= 2.0 * width)
-                    isolated = false;
-                for (int j = active; j < dimension && isolated; ++j)
-                {
-                    const double ej = energy(j);
-                    if (ej >= e_min - 2.0 * width && ej <= e_max + 2.0 * width)
-                        isolated = false;
-                }
-            }
-            if (end - start > 1 && isolated)
-            {
-                double sum = 0.0;
-                Level level;
-                level.reserve(end - start);
-                for (int pos = start; pos < end; ++pos)
-                {
-                    const int idx = order[pos];
-                    level.push_back(idx);
-                    multiple[idx] = true;
-                    sum += energy(idx);
-                }
-                const double mean_offset = sum / static_cast<double>(level.size()) - fermi_energy;
-                for (int idx : level) energies[idx] = mean_offset;
-                levels.push_back(std::move(level));
-            }
-            else
-            {
-                for (int pos = start; pos < end; ++pos)
-                {
-                    const int idx = order[pos];
-                    const double e = energy(idx);
-                    energies[idx] = e - fermi_energy;
-                    auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
-                    {
-                        return same_level(e, energy(level.front()));
-                    });
-                    if (it == levels.end())
-                        levels.push_back({idx});
-                    else
-                    {
-                        multiple[idx] = multiple[it->front()] = true;
-                        it->push_back(idx);
-                    }
-                }
-            }
-            start = end;
-        }
-    }
-    else
-    {
-        for (int i = 0; i < active; ++i)
-        {
-            const double e = meanfield.get_eigenvals()[spin](kpoint, i);
-            energies[i] = e - fermi_energy;
-            // Lift only the energy roundoff of isolated PT doublets in a sorted
-            // spectrum. Do not infer PT from nonmagnetism or a small gap.
-            if (settings.spinor_pt && i % 2 == 1)
-            {
-                const auto energy = [&](int j) { return meanfield.get_eigenvals()[spin](kpoint, j); };
-                const double width = std::abs(e - energy(i - 1));
-                if (width <= 1.0e-10 && (i == 1 || energy(i - 1) - energy(i - 2) > 2 * width) &&
-                    (i + 1 == dimension || energy(i + 1) - e > 2 * width) &&
-                    levels.back().size() == 1 && levels.back().front() == i - 1)
-                {
-                    multiple[i] = multiple[i - 1] = true;
-                    energies[i - 1] += 0.5 * (e - energy(i - 1));
-                    levels.back().push_back(i);
-                    continue;
-                }
-            }
-            auto it = std::find_if(levels.begin(), levels.end(), [&](const Level& level)
-            {
-                return same_level(e, meanfield.get_eigenvals()[spin](kpoint, level.front()));
-            });
-            if (it == levels.end())
-                levels.push_back({i});
-            else
-            {
-                multiple[i] = multiple[it->front()] = true;
-                it->push_back(i);
-            }
-        }
-    }
-    if (levels.size() < static_cast<std::size_t>(active))
-        fill_multiplets(result, levels, energies, source_points, source_matrices, settings);
-
-    for (int row = 0; row < active; ++row)
-    {
-        if (multiple[row]) continue;
-        const double row_energy = meanfield.get_eigenvals()[spin](kpoint, row) - fermi_energy;
-        const auto diagonal_pade = fit_element(source_points, source_matrices, row, row, settings);
-        const cplxdb diagonal = evaluate_element(*diagonal_pade, row_energy);
-        result(row, row) = 0.5 * (diagonal + std::conj(diagonal));
-
-        for (int column = row + 1; column < active; ++column)
-        {
-            if (multiple[column]) continue;
-            if (settings.mode == CorrelationPotentialMode::ModeB &&
-                !settings.offdiag_zero_weights.empty())
-            {
-                cplxdb value{0.0, 0.0};
-                for (std::size_t f = 0; f < source_matrices.size(); ++f)
-                {
-                    const cplxdb herm = 0.5 * ((*source_matrices[f])(row, column) +
-                                               std::conj((*source_matrices[f])(column, row)));
-                    value += settings.offdiag_zero_weights[f] * herm;
-                }
-                if (!finite_complex(value))
-                    throw std::runtime_error(
-                        "QSGW linear zero-frequency staticization produced non-finite data");
-                result(row, column) = value;
-                result(column, row) = std::conj(value);
-                continue;
-            }
-            // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
-            // Reuse each fit only at the energies required by the static potential.
-            const auto forward_pade =
-                fit_element(source_points, source_matrices, row, column, settings);
-            const auto reverse_pade =
-                fit_element(source_points, source_matrices, column, row, settings);
-            if (settings.mode == CorrelationPotentialMode::ModeB)
-            {
-                result(row, column) = 0.5 * (evaluate_element(*forward_pade, 0.0) +
-                                             std::conj(evaluate_element(*reverse_pade, 0.0)));
-            }
-            else
-            {
-                const double column_energy =
-                    meanfield.get_eigenvals()[spin](kpoint, column) - fermi_energy;
-                const cplxdb at_row_energy =
-                    0.5 * (evaluate_element(*forward_pade, row_energy) +
-                           std::conj(evaluate_element(*reverse_pade, row_energy)));
-                const cplxdb at_column_energy =
-                    0.5 * (evaluate_element(*forward_pade, column_energy) +
-                           std::conj(evaluate_element(*reverse_pade, column_energy)));
-                result(row, column) = 0.5 * (at_row_energy + at_column_energy);
-            }
-            result(column, row) = std::conj(result(row, column));
-        }
-    }
+    std::vector<double> energies;
+    std::vector<bool> multiple;
+    group_energy_levels(meanfield, spin, kpoint, active, settings, levels, energies, multiple);
+    staticize_active_block(result, active, levels, energies, multiple, source_points,
+                           source_matrices, settings);
     return result;
+}
+
+Matz build_qsgw_correlation_potential_in_live_basis(
+    const MeanField& meanfield,
+    const std::vector<double>& source_frequencies,
+    const std::map<double, Matz>& sigma_imaginary_axis,
+    const Matz& unitary,
+    const int spin,
+    const int kpoint,
+    const CorrelationPotentialSettings& settings)
+{
+    return build_active_correlation_potential_in_live_basis(
+        meanfield, source_frequencies, sigma_imaginary_axis, unitary, spin, kpoint, settings,
+        meanfield.get_n_bands());
+}
+
+Matz build_active_correlation_potential_in_live_basis(
+    const MeanField& meanfield, const std::vector<double>& source_frequencies,
+    const std::map<double, Matz>& sigma_imaginary_axis, const Matz& unitary, int spin, int kpoint,
+    const CorrelationPotentialSettings& settings, int active)
+{
+    validate_contract(meanfield, source_frequencies, sigma_imaginary_axis,
+                      spin, kpoint, settings);
+    const int dimension = meanfield.get_n_bands();
+    if (active < 0 || active > dimension)
+        throw std::invalid_argument("QSGW active band count outside matrix");
+    const Matz rotation = validate_live_unitary(unitary, dimension);
+
+    Matz result(dimension, dimension, MAJOR::ROW);
+    if (active == 0)
+    {
+        result.zero_out();
+        return result;
+    }
+
+    // Group the complete live spectrum first so multiplet isolation checks and
+    // symmetry-invariant block selection never split a degenerate live level.
+    std::vector<Level> all_levels;
+    std::vector<double> all_energies;
+    std::vector<bool> all_multiple;
+    group_energy_levels(meanfield, spin, kpoint, dimension, settings, all_levels, all_energies,
+                        all_multiple);
+
+    std::vector<int> selected_live;
+    std::vector<Level> sub_levels;
+    std::vector<double> sub_energies;
+    std::vector<bool> sub_multiple;
+    constexpr double active_support_tol = 1.0e-10;
+    for (const auto& level : all_levels)
+    {
+        bool keep = active == dimension;
+        if (!keep)
+        {
+            // Frobenius weight of the complete live multiplet on the retained
+            // reference subspace [0, active) is invariant under both reference
+            // symmetry actions and live multiplet gauge rotations.
+            double weight2 = 0.0;
+            for (int col : level)
+                for (int row = 0; row < active; ++row)
+                    weight2 += std::norm(rotation(row, col));
+            keep = std::sqrt(weight2) > active_support_tol;
+        }
+        if (!keep) continue;
+        Level mapped;
+        mapped.reserve(level.size());
+        for (int col : level)
+        {
+            const int compact = static_cast<int>(selected_live.size());
+            selected_live.push_back(col);
+            mapped.push_back(compact);
+            sub_energies.push_back(all_energies[col]);
+            sub_multiple.push_back(all_multiple[col]);
+        }
+        sub_levels.push_back(std::move(mapped));
+    }
+
+    const int sub_dim = static_cast<int>(selected_live.size());
+    if (sub_dim == 0)
+    {
+        result.zero_out();
+        return result;
+    }
+
+    Matz u_sub(dimension, sub_dim, MAJOR::ROW);
+    for (int row = 0; row < dimension; ++row)
+        for (int col = 0; col < sub_dim; ++col)
+            u_sub(row, col) = rotation(row, selected_live[col]);
+    const Matz u_sub_dag = transpose(u_sub, true);
+
+    std::vector<cplxdb> source_points;
+    std::vector<Matz> rotated_storage;
+    std::vector<const Matz*> rotated_matrices;
+    source_points.reserve(source_frequencies.size());
+    rotated_storage.reserve(source_frequencies.size());
+    rotated_matrices.reserve(source_frequencies.size());
+    for (const double frequency : source_frequencies)
+    {
+        source_points.emplace_back(0.0, frequency);
+        const auto& raw = sigma_imaginary_axis.at(frequency);
+        const Matz aligned(raw.nr(), raw.nc(), raw.ptr(), raw.major(), MAJOR::ROW);
+        rotated_storage.push_back(u_sub_dag * aligned * u_sub);
+        rotated_matrices.push_back(&rotated_storage.back());
+    }
+
+    Matz live_potential(sub_dim, sub_dim, MAJOR::ROW);
+    staticize_active_block(live_potential, sub_dim, sub_levels, sub_energies, sub_multiple,
+                           source_points, rotated_matrices, settings);
+    return u_sub * live_potential * u_sub_dag;
 }
 
 }  // namespace qsgw
