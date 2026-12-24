@@ -332,6 +332,64 @@ void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
     coulomb_cache.invalidate();
     assert(coulomb_cache.entries.empty());
     assert(coulomb_cache.generation == prev_gen + 1);
+
+    // Direct parity check for cal_strict_2d_wc: non-diagonal regular_coulomb_basis
+    // fallback must agree to machine precision with the independent dense oracle.
+    if (!filtered && !gpu && !kpara)
+    {
+        diele_func nondiag_hw = headwing_initial;
+        auto scaled_loc = get_local_mat(scaled_eigenvectors, desc);
+        nondiag_hw.wing_mu_to_lambda(scaled_loc, desc, retained, &blacs_h);
+        Matz chi_g(naux, naux, MAJOR::COL);
+        if (saved_response.count(frequencies[0]) &&
+            saved_response.at(frequencies[0]).count(pbc.klist_coul[0]))
+        {
+            const auto &pairs = saved_response.at(frequencies[0]).at(pbc.klist_coul[0]);
+            if (pairs.count(0) && pairs.at(0).count(0))
+                for (int i = 0; i != naux; ++i)
+                    for (int j = 0; j != naux; ++j) chi_g(i, j) = pairs.at(0).at(0)(i, j);
+        }
+        MPI_Allreduce(MPI_IN_PLACE, chi_g.ptr(), chi_g.size(), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM,
+                      blacs_h.comm_h().comm);
+        auto eps_g = sqrt_coulomb * chi_g * sqrt_coulomb;
+        eps_g *= -1.0;
+        for (int i = 0; i != naux; ++i) eps_g(i, i) += 1.0;
+        const auto eps_coul = rotation.get_transpose(true) * eps_g * rotation;
+        auto eps_coul_loc = get_local_mat(eps_coul, desc);
+        // Non-diagonal Hermitian positive regular basis block (3x3 orthogonal rotation of root).
+        Matz reg_rot(naux, naux, MAJOR::COL);
+        reg_rot(0, 0) = 1.0;
+        Matz nondiag_body_root(nbody, nbody, MAJOR::COL);
+        const double q3[3][3] = {{0.36, -0.8, 0.48}, {0.48, 0.6, 0.64}, {-0.8, 0.0, 0.6}};
+        Matz u3(nbody, nbody, MAJOR::COL);
+        for (int i = 0; i != nbody; ++i)
+            for (int j = 0; j != nbody; ++j) u3(i, j) = q3[i][j];
+        nondiag_body_root = u3 * regular_root * u3.get_transpose(true);
+        for (int i = 0; i != nbody; ++i)
+            for (int j = 0; j != nbody; ++j) reg_rot(i + 1, j + 1) = nondiag_body_root(i, j);
+        auto reg_rot_loc = get_local_mat(reg_rot, desc);
+        nondiag_hw.rewrite_strict_2d_wc(eps_coul_loc, 0, desc, reg_rot_loc, &blacs_h);
+
+        Matz body_g(nbody, nbody, MAJOR::COL);
+        for (int i = 0; i != nbody; ++i)
+            for (int j = 0; j != nbody; ++j) body_g(i, j) = eps_coul(i + 1, j + 1);
+        const auto body_inv_g = inverse(body_g);
+        auto wing_g = collect_matrix(reference.get_rpa_chi0v_wing(0), desc_wing);
+        wing_g *= -1.0;
+        auto head_g = reference.get_rpa_chi0v_head(0);
+        head_g *= -1.0;
+        for (int i = 0; i != 3; ++i) head_g(i, i) += 1.0;
+        const auto bw_g = body_inv_g * wing_g;
+        const auto wb_g = wing_g.get_transpose(true) * body_inv_g;
+        const auto lind_g = head_g - wing_g.get_transpose(true) * bw_g;
+        auto expected_nondiag = strict_2d_average_wc_coulomb_basis(
+            body_inv_g, bw_g, wb_g, lind_g, nondiag_body_root, qx, qy, weights, qmax, gamma_area);
+        expected_nondiag = strict_2d_transform_pw_wc_to_auxiliary_basis(
+            expected_nondiag, reference.get_strict_2d_pw_to_auxiliary_scale());
+        const double nondiag_err = check_matrix(collect_matrix(eps_coul_loc, desc), expected_nondiag);
+        assert(nondiag_err < 1e-11);
+    }
+
     if (blacs_h.myid == 0)
         std::cout << "STRICT_2D_GW_CALLER_PASS backend=" << (gpu ? "gpu" : "cpu")
                   << " projections=cpu"

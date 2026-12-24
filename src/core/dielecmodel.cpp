@@ -62,6 +62,7 @@ static bool solve_dielectric_system_impl(T* epsilon, T* rhs,
     const int n = desc.m(), nrhs = rhs_desc.n();
     const std::size_t count = desc.m_loc() == 0 ? 0 : std::size_t(desc.lld()) * desc.n_loc();
     const auto collective_info = [&](int info) {
+        if (desc.nprocs() == 1) return info;
         int local[2] = {info < 0 ? -info : 0, info > 0 ? info : 0}, status[2]{};
         MPI_Allreduce(local, status, 2, MPI_INT, MPI_MAX, desc.comm());
         return status[0] ? -status[0] : status[1];
@@ -4175,19 +4176,47 @@ ArrayDesc diele_func::get_body_inv(matrix_m<std::complex<double>> &chi0_block,
 
     using global::profiler;
 
-    comm_h.barrier();
+    const int nbody = as_int(n_nonsingular) - 1;
+    if (comm_h.nprocs > 1) comm_h.barrier();
     ArrayDesc desc_body(blacs_h);
-    desc_body.init_square_blk(n_nonsingular - 1, n_nonsingular - 1, 0, 0);
+    desc_body.init_square_blk(nbody, nbody, 0, 0);
+    bool use_device = false;
+#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
+    if (desc_nabf_nabf_opt.ddla_handle() != nullptr &&
+        ddla::ddlaGetBackend(desc_nabf_nabf_opt.ddla_handle()) == ddla::DdlaBackend::GPU &&
+        blacs_h.ddla_handle != nullptr)
+        use_device = true;
+#endif
+#ifdef LIBRPA_USE_DDLA
+    if (!use_device && desc_nabf_nabf_opt.use_ddla_linear() && blacs_h.ddla_cpu_handle != nullptr)
+    {
+        desc_body.set_linear_algorithm("ddla");
+        desc_body.set_ddla_handle(blacs_h.ddla_cpu_handle);
+    }
+#endif
     this->body_inv = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
     profiler.start("get_inverse_body_of_chi0");
-    comm_h.barrier();
+    if (comm_h.nprocs > 1) comm_h.barrier();
 
-    ScalapackConnector::pgemr2d_f(n_nonsingular - 1, n_nonsingular - 1, chi0_block.ptr(), 2, 2,
-                                  desc_nabf_nabf_opt.desc, this->body_inv.ptr(), 1, 1,
-                                  desc_body.desc, blacs_h.ictxt);
+    if (blacs_h.nprocs == 1)
+    {
+        const int ld_src = desc_nabf_nabf_opt.lld();
+        const int ld_dst = desc_body.lld();
+        const auto *src = chi0_block.ptr();
+        auto *dst = this->body_inv.ptr();
+        for (int j = 0; j < nbody; ++j)
+            std::copy_n(src + 1 + static_cast<std::size_t>(j + 1) * ld_src, nbody,
+                        dst + static_cast<std::size_t>(j) * ld_dst);
+    }
+    else
+    {
+        ScalapackConnector::pgemr2d_f(nbody, nbody, chi0_block.ptr(), 2, 2,
+                                      desc_nabf_nabf_opt.desc, this->body_inv.ptr(), 1, 1,
+                                      desc_body.desc, blacs_h.ictxt);
+    }
     // This is the Gamma strict-2D body. Keep its original matrix for an LU
     // retry, and solve against identity without changing the radial treatment.
-    invert_headwing_body_with_identity_solve(this->body_inv, desc_body, blacs_h, false);
+    invert_headwing_body_with_identity_solve(this->body_inv, desc_body, blacs_h, use_device);
 
     if (debug)
     {
@@ -4210,8 +4239,11 @@ void diele_func::construct_L(const int ifreq, ArrayDesc &desc_body, const BlacsC
     const int n_lambda = as_int(n_nonsingular) - 1;
     profiler.start("cal_L");
     this->Lind.resize(3, 3, MAJOR::COL);
+    this->Lind.zero_out();
     this->bw.resize(n_lambda, 3, MAJOR::COL);
+    this->bw.zero_out();
     this->wb.resize(3, n_lambda, MAJOR::COL);
+    this->wb.zero_out();
 
     ArrayDesc desc_wing_opt(blacs_h);
     desc_wing_opt.init(n_lambda, 3, desc_body.mb(), 1, 0, 0);
@@ -4222,45 +4254,77 @@ void diele_func::construct_L(const int ifreq, ArrayDesc &desc_body, const BlacsC
     ArrayDesc desc_3_3(blacs_h);
     desc_3_3.init_square_blk(3, 3, 0, 0);
 
+    // Keep host linear execution on host arrays (local BLAS on 1x1 grids).
+    ArrayDesc desc_body_host(blacs_h);
+    desc_body_host.init(desc_body.m(), desc_body.n(), desc_body.mb(), desc_body.nb(),
+                        desc_body.irsrc(), desc_body.icsrc());
+
     auto lam_3 = init_local_mat<complex<double>>(desc_lam_3, MAJOR::COL);
     auto _3_lam = init_local_mat<complex<double>>(desc_3_lam, MAJOR::COL);
     auto Lind_loc = init_local_mat<complex<double>>(desc_3_3, MAJOR::COL);
-    ScalapackConnector::pgemm_f('N', 'N', n_lambda, 3, n_lambda, 1.0,
-                                body_inv.ptr(), 1, 1, desc_body.desc, wing.at(ifreq).ptr(), 1, 1,
-                                desc_wing_opt.desc, 0.0, lam_3.ptr(), 1, 1, desc_lam_3.desc);
-    ScalapackConnector::pgemm_f('C', 'N', 3, 3, n_lambda, 1.0,
-                                wing.at(ifreq).ptr(), 1, 1, desc_wing_opt.desc, lam_3.ptr(), 1, 1,
-                                desc_lam_3.desc, 0.0, Lind_loc.ptr(), 1, 1, desc_3_3.desc);
-    ScalapackConnector::pgemm_f('C', 'N', 3, n_lambda, n_lambda, 1.0,
-                                wing.at(ifreq).ptr(), 1, 1, desc_wing_opt.desc,
-                                body_inv.ptr(), 1, 1, desc_body.desc, 0.0, _3_lam.ptr(), 1, 1,
-                                desc_3_lam.desc);
+    LaConnector::pgemm('N', 'N', n_lambda, 3, n_lambda, C_ONE,
+                       body_inv.ptr(), 1, 1, desc_body_host, wing.at(ifreq).ptr(), 1, 1,
+                       desc_wing_opt, C_ZERO, lam_3.ptr(), 1, 1, desc_lam_3);
+    LaConnector::pgemm('C', 'N', 3, 3, n_lambda, C_ONE,
+                       wing.at(ifreq).ptr(), 1, 1, desc_wing_opt, lam_3.ptr(), 1, 1,
+                       desc_lam_3, C_ZERO, Lind_loc.ptr(), 1, 1, desc_3_3);
+    LaConnector::pgemm('C', 'N', 3, n_lambda, n_lambda, C_ONE,
+                       wing.at(ifreq).ptr(), 1, 1, desc_wing_opt,
+                       body_inv.ptr(), 1, 1, desc_body_host, C_ZERO, _3_lam.ptr(), 1, 1,
+                       desc_3_lam);
 
-    for (int i = 0; i != 3; ++i)
+    if (comm_h.nprocs == 1)
     {
-        const int loc_i = desc_3_3.indx_g2l_r(i);
-        for (int ilambda = 0; ilambda != n_lambda; ++ilambda)
+        for (int i = 0; i != 3; ++i)
         {
-            const int loc_ilambda = desc_lam_3.indx_g2l_r(ilambda);
+            for (int ilambda = 0; ilambda != n_lambda; ++ilambda)
+            {
+                bw(ilambda, i) = lam_3(ilambda, i);
+                wb(i, ilambda) = _3_lam(i, ilambda);
+            }
+            for (int j = 0; j != 3; ++j)
+                Lind(i, j) = head.at(ifreq)(i, j) - Lind_loc(i, j);
+        }
+    }
+    else
+    {
+        // Fuse all (6*n_lambda + 9) scalar reductions into a single MPI_Allreduce.
+        const std::size_t n_bw = static_cast<std::size_t>(n_lambda) * 3;
+        const std::size_t n_wb = static_cast<std::size_t>(n_lambda) * 3;
+        std::vector<std::complex<double>> packed(n_bw + n_wb + 9, C_ZERO);
+        for (int i = 0; i != 3; ++i)
+        {
             const int loc_ibw = desc_lam_3.indx_g2l_c(i);
-            if (loc_ibw >= 0 && loc_ilambda >= 0) bw(ilambda, i) = lam_3(loc_ilambda, loc_ibw);
-
-            const int loc_3_lam = desc_3_lam.indx_g2l_c(ilambda);
             const int loc_iwb = desc_3_lam.indx_g2l_r(i);
-            if (loc_iwb >= 0 && loc_3_lam >= 0) wb(i, ilambda) = _3_lam(loc_iwb, loc_3_lam);
-
-            MPI_Allreduce(MPI_IN_PLACE, &bw(ilambda, i), 1, MPI_DOUBLE_COMPLEX, MPI_SUM,
-                          comm_h.comm);
-            MPI_Allreduce(MPI_IN_PLACE, &wb(i, ilambda), 1, MPI_DOUBLE_COMPLEX, MPI_SUM,
-                          comm_h.comm);
+            const int loc_i = desc_3_3.indx_g2l_r(i);
+            if (loc_ibw >= 0)
+                for (int ilo = 0; ilo != desc_lam_3.m_loc(); ++ilo)
+                {
+                    const int ilambda = desc_lam_3.indx_l2g_r(ilo);
+                    packed[static_cast<std::size_t>(ilambda) + static_cast<std::size_t>(i) * n_lambda] =
+                        lam_3(ilo, loc_ibw);
+                }
+            if (loc_iwb >= 0)
+                for (int jlo = 0; jlo != desc_3_lam.n_loc(); ++jlo)
+                {
+                    const int ilambda = desc_3_lam.indx_l2g_c(jlo);
+                    packed[n_bw + static_cast<std::size_t>(i) + static_cast<std::size_t>(ilambda) * 3] =
+                        _3_lam(loc_iwb, jlo);
+                }
+            if (loc_i >= 0)
+                for (int j = 0; j != 3; ++j)
+                {
+                    const int loc_j = desc_3_3.indx_g2l_c(j);
+                    if (loc_j >= 0)
+                        packed[n_bw + n_wb + static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * 3] =
+                            head.at(ifreq)(i, j) - Lind_loc(loc_i, loc_j);
+                }
         }
-
-        for (int j = 0; j != 3; ++j)
-        {
-            const int loc_j = desc_3_3.indx_g2l_c(j);
-            if (loc_j >= 0 && loc_i >= 0) Lind(i, j) = head.at(ifreq)(i, j) - Lind_loc(loc_i, loc_j);
-            MPI_Allreduce(MPI_IN_PLACE, &Lind(i, j), 1, MPI_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
-        }
+        MPI_Allreduce(MPI_IN_PLACE, packed.data(), static_cast<int>(packed.size()),
+                      MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+        std::copy_n(packed.data(), n_bw, bw.ptr());
+        std::copy_n(packed.data() + n_bw, n_wb, wb.ptr());
+        std::copy_n(packed.data() + n_bw + n_wb, 9, Lind.ptr());
     }
     profiler.stop("cal_L");
 }
@@ -4344,75 +4408,175 @@ void diele_func::cal_strict_2d_wc(const int ifreq, ArrayDesc &desc_nabf_nabf_opt
                   << pw_to_auxiliary_scale << std::endl;
     }
 
-    auto body_average = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-#pragma omp parallel for schedule(static) collapse(2)
-    for (int ilo = 0; ilo != desc_body.m_loc(); ++ilo)
+    // Detect diagonal regular_coulomb_basis (always true in the Coulomb eigenbasis)
+    // to replace two O(N^3) + two O(N^2) matrix products with exact O(N^2) scaling.
+    std::vector<std::complex<double>> regular_diag(nbody, C_ZERO);
+    int is_diagonal = 1;
+    for (int jlo = 0; jlo != desc_nabf_nabf_opt.n_loc(); ++jlo)
     {
-        for (int jlo = 0; jlo != desc_body.n_loc(); ++jlo)
+        const int gj = desc_nabf_nabf_opt.indx_l2g_c(jlo) - 1;
+        if (gj < 0 || gj >= nbody) continue;
+        for (int ilo = 0; ilo != desc_nabf_nabf_opt.m_loc(); ++ilo)
         {
-            const int i = desc_body.indx_l2g_r(ilo);
-            const int j = desc_body.indx_l2g_c(jlo);
-            const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
-            const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
-            body_average(ilo, jlo) =
-                numeric_area * (body_inv(ilo, jlo) - (i == j ? 1.0 : 0.0)) +
-                bw_i0 * (i1_xx * wb_j0 + i1_xy * wb_j1) +
-                bw_i1 * (i1_xy * wb_j0 + i1_yy * wb_j1);
+            const int gi = desc_nabf_nabf_opt.indx_l2g_r(ilo) - 1;
+            if (gi < 0 || gi >= nbody) continue;
+            const auto v = regular_coulomb_basis(ilo, jlo);
+            if (gi == gj)
+                regular_diag[gi] = v;
+            else if (v != C_ZERO)
+                is_diagonal = 0;
         }
     }
+    if (comm_h.nprocs > 1)
+    {
+        MPI_Allreduce(MPI_IN_PLACE, &is_diagonal, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        if (is_diagonal)
+            MPI_Allreduce(MPI_IN_PLACE, regular_diag.data(), nbody, MPI_CXX_DOUBLE_COMPLEX,
+                          MPI_SUM, comm_h.comm);
+    }
 
-    auto regular_body_sqrt = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-    // The input is diagonal in the fixed Coulomb eigenbasis.  The body starts
-    // at channel 1; use the same offset as get_body_inv()/assign_chi0.
-    ScalapackConnector::pgemr2d_f(nbody, nbody, regular_coulomb_basis.ptr(), 2, 2,
-                                  desc_nabf_nabf_opt.desc, regular_body_sqrt.ptr(), 1, 1,
-                                  desc_body.desc, blacs_h.ictxt);
-    auto body_tmp = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-    auto wc_body = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-    ScalapackConnector::pgemm_f('N', 'N', nbody, nbody, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
-                                desc_body.desc, body_average.ptr(), 1, 1, desc_body.desc, C_ZERO,
-                                body_tmp.ptr(), 1, 1, desc_body.desc);
-    ScalapackConnector::pgemm_f('N', 'N', nbody, nbody, nbody, C_ONE, body_tmp.ptr(), 1, 1,
-                                desc_body.desc, regular_body_sqrt.ptr(), 1, 1, desc_body.desc,
-                                C_ZERO, wc_body.ptr(), 1, 1, desc_body.desc);
-    ScalapackConnector::pgemr2d_f(nbody, nbody, wc_body.ptr(), 1, 1, desc_body.desc, chi0.ptr(), 2,
-                                  2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
-
-    ArrayDesc desc_body_head(blacs_h);
-    desc_body_head.init(nbody, 1, desc_body.mb(), 1, 0, 0);
-    ArrayDesc desc_head_body(blacs_h);
-    desc_head_body.init(1, nbody, 1, desc_body.nb(), 0, 0);
-    auto body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
-    auto head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
     const double neg_sqrt_two_pi = -std::sqrt(TWO_PI);
     const auto wing_x = neg_sqrt_two_pi * i0_x;
     const auto wing_y = neg_sqrt_two_pi * i0_y;
-    for (int i = 0; i != nbody; ++i)
-    {
-        const int ilo = desc_body_head.indx_g2l_r(i);
-        const int jlo = desc_body_head.indx_g2l_c(0);
-        if (ilo >= 0 && jlo >= 0) body_head(ilo, jlo) = wing_x * bw(i, 0) + wing_y * bw(i, 1);
-        const int irow = desc_head_body.indx_g2l_r(0);
-        const int jcol = desc_head_body.indx_g2l_c(i);
-        if (irow >= 0 && jcol >= 0) head_body(irow, jcol) = wing_x * wb(0, i) + wing_y * wb(1, i);
-    }
 
-    auto wc_body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
-    auto wc_head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
-    ScalapackConnector::pgemm_f('N', 'N', nbody, 1, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
-                                desc_body.desc, body_head.ptr(), 1, 1, desc_body_head.desc, C_ZERO,
-                                wc_body_head.ptr(), 1, 1, desc_body_head.desc);
-    ScalapackConnector::pgemm_f('N', 'N', 1, nbody, nbody, C_ONE, head_body.ptr(), 1, 1,
-                                desc_head_body.desc, regular_body_sqrt.ptr(), 1, 1, desc_body.desc,
-                                C_ZERO, wc_head_body.ptr(), 1, 1, desc_head_body.desc);
-    for (std::size_t i = 0; i != wc_body_head.size(); ++i)
-        wc_body_head.ptr()[i] *= pw_to_auxiliary_scale;
-    for (std::size_t i = 0; i != wc_head_body.size(); ++i)
-        wc_head_body.ptr()[i] *= pw_to_auxiliary_scale;
-    ScalapackConnector::pgemr2d_f(nbody, 1, wc_body_head.ptr(), 1, 1, desc_body_head.desc,
-                                  chi0.ptr(), 2, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
-    ScalapackConnector::pgemr2d_f(1, nbody, wc_head_body.ptr(), 1, 1, desc_head_body.desc,
-                                  chi0.ptr(), 1, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+    if (is_diagonal)
+    {
+        if (blacs_h.nprocs == 1)
+        {
+            // Write scaled body, wings, and head directly into chi0 without pgemr2d.
+#pragma omp parallel for schedule(static)
+            for (int j = 0; j < nbody; ++j)
+            {
+                const auto dj = regular_diag[j];
+                const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
+                chi0(0, j + 1) = pw_to_auxiliary_scale * (wing_x * wb_j0 + wing_y * wb_j1) * dj;
+                for (int i = 0; i < nbody; ++i)
+                {
+                    const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
+                    const auto avg =
+                        numeric_area * (body_inv(i, j) - (i == j ? 1.0 : 0.0)) +
+                        bw_i0 * (i1_xx * wb_j0 + i1_xy * wb_j1) +
+                        bw_i1 * (i1_xy * wb_j0 + i1_yy * wb_j1);
+                    chi0(i + 1, j + 1) = regular_diag[i] * avg * dj;
+                }
+            }
+            for (int i = 0; i < nbody; ++i)
+                chi0(i + 1, 0) = pw_to_auxiliary_scale * regular_diag[i] *
+                                 (wing_x * bw(i, 0) + wing_y * bw(i, 1));
+        }
+        else
+        {
+            auto wc_body = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+#pragma omp parallel for schedule(static) collapse(2)
+            for (int ilo = 0; ilo != desc_body.m_loc(); ++ilo)
+            {
+                for (int jlo = 0; jlo != desc_body.n_loc(); ++jlo)
+                {
+                    const int i = desc_body.indx_l2g_r(ilo);
+                    const int j = desc_body.indx_l2g_c(jlo);
+                    const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
+                    const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
+                    const auto avg =
+                        numeric_area * (body_inv(ilo, jlo) - (i == j ? 1.0 : 0.0)) +
+                        bw_i0 * (i1_xx * wb_j0 + i1_xy * wb_j1) +
+                        bw_i1 * (i1_xy * wb_j0 + i1_yy * wb_j1);
+                    wc_body(ilo, jlo) = regular_diag[i] * avg * regular_diag[j];
+                }
+            }
+            ScalapackConnector::pgemr2d_f(nbody, nbody, wc_body.ptr(), 1, 1, desc_body.desc,
+                                          chi0.ptr(), 2, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+
+            const int jlo_head = desc_nabf_nabf_opt.indx_g2l_c(0);
+            if (jlo_head >= 0)
+                for (int ilo = 0; ilo != desc_nabf_nabf_opt.m_loc(); ++ilo)
+                {
+                    const int i = desc_nabf_nabf_opt.indx_l2g_r(ilo) - 1;
+                    if (i >= 0 && i < nbody)
+                        chi0(ilo, jlo_head) = pw_to_auxiliary_scale * regular_diag[i] *
+                                              (wing_x * bw(i, 0) + wing_y * bw(i, 1));
+                }
+            const int ilo_head = desc_nabf_nabf_opt.indx_g2l_r(0);
+            if (ilo_head >= 0)
+                for (int jlo = 0; jlo != desc_nabf_nabf_opt.n_loc(); ++jlo)
+                {
+                    const int j = desc_nabf_nabf_opt.indx_l2g_c(jlo) - 1;
+                    if (j >= 0 && j < nbody)
+                        chi0(ilo_head, jlo) = pw_to_auxiliary_scale *
+                                              (wing_x * wb(0, j) + wing_y * wb(1, j)) *
+                                              regular_diag[j];
+                }
+        }
+    }
+    else
+    {
+        auto body_average = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+#pragma omp parallel for schedule(static) collapse(2)
+        for (int ilo = 0; ilo != desc_body.m_loc(); ++ilo)
+        {
+            for (int jlo = 0; jlo != desc_body.n_loc(); ++jlo)
+            {
+                const int i = desc_body.indx_l2g_r(ilo);
+                const int j = desc_body.indx_l2g_c(jlo);
+                const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
+                const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
+                body_average(ilo, jlo) =
+                    numeric_area * (body_inv(ilo, jlo) - (i == j ? 1.0 : 0.0)) +
+                    bw_i0 * (i1_xx * wb_j0 + i1_xy * wb_j1) +
+                    bw_i1 * (i1_xy * wb_j0 + i1_yy * wb_j1);
+            }
+        }
+
+        auto regular_body_sqrt = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+        ScalapackConnector::pgemr2d_f(nbody, nbody, regular_coulomb_basis.ptr(), 2, 2,
+                                      desc_nabf_nabf_opt.desc, regular_body_sqrt.ptr(), 1, 1,
+                                      desc_body.desc, blacs_h.ictxt);
+        ArrayDesc desc_body_host(blacs_h);
+        desc_body_host.init(desc_body.m(), desc_body.n(), desc_body.mb(), desc_body.nb(),
+                            desc_body.irsrc(), desc_body.icsrc());
+        auto body_tmp = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+        auto wc_body = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+        LaConnector::pgemm('N', 'N', nbody, nbody, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
+                           desc_body_host, body_average.ptr(), 1, 1, desc_body_host, C_ZERO,
+                           body_tmp.ptr(), 1, 1, desc_body_host);
+        LaConnector::pgemm('N', 'N', nbody, nbody, nbody, C_ONE, body_tmp.ptr(), 1, 1,
+                           desc_body_host, regular_body_sqrt.ptr(), 1, 1, desc_body_host,
+                           C_ZERO, wc_body.ptr(), 1, 1, desc_body_host);
+        ScalapackConnector::pgemr2d_f(nbody, nbody, wc_body.ptr(), 1, 1, desc_body.desc, chi0.ptr(),
+                                      2, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+
+        ArrayDesc desc_body_head(blacs_h);
+        desc_body_head.init(nbody, 1, desc_body.mb(), 1, 0, 0);
+        ArrayDesc desc_head_body(blacs_h);
+        desc_head_body.init(1, nbody, 1, desc_body.nb(), 0, 0);
+        auto body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
+        auto head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
+        for (int i = 0; i != nbody; ++i)
+        {
+            const int ilo = desc_body_head.indx_g2l_r(i);
+            const int jlo = desc_body_head.indx_g2l_c(0);
+            if (ilo >= 0 && jlo >= 0) body_head(ilo, jlo) = wing_x * bw(i, 0) + wing_y * bw(i, 1);
+            const int irow = desc_head_body.indx_g2l_r(0);
+            const int jcol = desc_head_body.indx_g2l_c(i);
+            if (irow >= 0 && jcol >= 0) head_body(irow, jcol) = wing_x * wb(0, i) + wing_y * wb(1, i);
+        }
+
+        auto wc_body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
+        auto wc_head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
+        LaConnector::pgemm('N', 'N', nbody, 1, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
+                           desc_body_host, body_head.ptr(), 1, 1, desc_body_head, C_ZERO,
+                           wc_body_head.ptr(), 1, 1, desc_body_head);
+        LaConnector::pgemm('N', 'N', 1, nbody, nbody, C_ONE, head_body.ptr(), 1, 1,
+                           desc_head_body, regular_body_sqrt.ptr(), 1, 1, desc_body_host,
+                           C_ZERO, wc_head_body.ptr(), 1, 1, desc_head_body);
+        for (std::size_t i = 0; i != wc_body_head.size(); ++i)
+            wc_body_head.ptr()[i] *= pw_to_auxiliary_scale;
+        for (std::size_t i = 0; i != wc_head_body.size(); ++i)
+            wc_head_body.ptr()[i] *= pw_to_auxiliary_scale;
+        ScalapackConnector::pgemr2d_f(nbody, 1, wc_body_head.ptr(), 1, 1, desc_body_head.desc,
+                                      chi0.ptr(), 2, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+        ScalapackConnector::pgemr2d_f(1, nbody, wc_head_body.ptr(), 1, 1, desc_head_body.desc,
+                                      chi0.ptr(), 1, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+    }
 
     const int ilo_head = desc_nabf_nabf_opt.indx_g2l_r(0);
     const int jlo_head = desc_nabf_nabf_opt.indx_g2l_c(0);
@@ -4434,10 +4598,18 @@ void diele_func::assign_chi0(matrix_m<std::complex<double>> &chi0_block,
 
     using global::profiler;
     profiler.start("assign_chi0");
-    comm_h.barrier();
+    if (comm_h.nprocs > 1) comm_h.barrier();
 
-    ScalapackConnector::pgemr2d_f(n_abf, n_abf, this->chi0.ptr(), 1, 1, desc_nabf_nabf_opt.desc,
-                                  chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+    if (blacs_h.nprocs == 1 && chi0_block.size() == this->chi0.size())
+    {
+        if (chi0_block.size() > 0)
+            std::copy_n(this->chi0.ptr(), chi0_block.size(), chi0_block.ptr());
+    }
+    else
+    {
+        ScalapackConnector::pgemr2d_f(n_abf, n_abf, this->chi0.ptr(), 1, 1, desc_nabf_nabf_opt.desc,
+                                      chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+    }
 
     profiler.stop("assign_chi0");
 }

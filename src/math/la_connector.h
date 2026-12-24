@@ -160,26 +160,37 @@ inline void pheev(char jobz, char uplo, int n, T* A, int ia, int ja, const Array
         ((jobz == 'N' || jobz == 'n') ||
          (is_same_single_rank_grid(ad_A, ad_Z) && submatrix_fits(ad_Z, iz, jz, n, n))))
     {
-        // LAPACK stores eigenvectors in A; the distributed interface returns Z.
+        // LAPACK divide-and-conquer stores eigenvectors in A; the distributed interface returns Z.
         auto* a = local_submatrix(A, ia, ja, ad_A);
         T work_query{};
+        int iwork_query = 0;
         if constexpr (is_complex_t<T>::value)
         {
-            std::vector<Real> rwork(std::max(1, 3 * n - 2));
-            LapackConnector::heev_f(jobz, uplo, n, a, ad_A.lld(), W,
-                                    &work_query, -1, rwork.data(), info);
+            Real rwork_query{};
+            LapackConnector::heevd_f(jobz, uplo, n, a, ad_A.lld(), W,
+                                     &work_query, -1, &rwork_query, -1, &iwork_query, -1, info);
             if (info != 0) return;
-            std::vector<T> work(std::max(1, static_cast<int>(get_real(work_query))));
-            LapackConnector::heev_f(jobz, uplo, n, a, ad_A.lld(), W,
-                                    work.data(), work.size(), rwork.data(), info);
+            const int lwork = std::max(1, static_cast<int>(get_real(work_query) + Real(0.5)));
+            const int lrwork = std::max(1, static_cast<int>(rwork_query + Real(0.5)));
+            const int liwork = std::max(1, iwork_query);
+            std::vector<T> work(lwork);
+            std::vector<Real> rwork(lrwork);
+            std::vector<int> iwork(liwork);
+            LapackConnector::heevd_f(jobz, uplo, n, a, ad_A.lld(), W,
+                                     work.data(), lwork, rwork.data(), lrwork,
+                                     iwork.data(), liwork, info);
         }
         else
         {
-            LapackConnector::syev_f(jobz, uplo, n, a, ad_A.lld(), W, &work_query, -1, info);
+            LapackConnector::syevd_f(jobz, uplo, n, a, ad_A.lld(), W,
+                                     &work_query, -1, &iwork_query, -1, info);
             if (info != 0) return;
-            std::vector<T> work(std::max(1, static_cast<int>(work_query)));
-            LapackConnector::syev_f(jobz, uplo, n, a, ad_A.lld(), W,
-                                    work.data(), work.size(), info);
+            const int lwork = std::max(1, static_cast<int>(work_query + Real(0.5)));
+            const int liwork = std::max(1, iwork_query);
+            std::vector<T> work(lwork);
+            std::vector<int> iwork(liwork);
+            LapackConnector::syevd_f(jobz, uplo, n, a, ad_A.lld(), W,
+                                     work.data(), lwork, iwork.data(), liwork, info);
         }
         if (info == 0 && (jobz == 'V' || jobz == 'v'))
         {

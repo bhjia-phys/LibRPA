@@ -1274,123 +1274,224 @@ void fill_ap_map_from_blacs_dist_scheduler(ap_p_map<matrix_m<T>> &data,
     // Resolve data type for communication
     MPI_Datatype dtype = mpi_datatype<T>::value;
 
-    const auto &row_major = major_data == MAJOR::ROW ? true : false;
+    const bool row_major = major_data == MAJOR::ROW;
     if (sched.row_major() != row_major)
     {
         throw LIBRPA_RUNTIME_ERROR("IndexScheduler storage order does not match the BLACS local matrix");
     }
 
-    // global::profiler.start("assign_self_blacs2ap");
-    // Fill in data that is already available before communication
-    // atom pairs required by this process
-    const auto IJs = std::unordered_set<atpair_t, atpair_hash>(sched.atpairs.cbegin(), sched.atpairs.cend());
-    const auto nr = m_loc.nr();
-    const auto nc = m_loc.nc();
-    // Allocate necessary blocks first
-    for (const auto &atpair: sched.atpairs)
+    // Allocate necessary blocks first and cache flat pointers by pair index.
+    const size_t n_pairs = sched.atpairs.size();
+    std::vector<T *> pair_ptrs(n_pairs, nullptr);
+    for (size_t ipair = 0; ipair < n_pairs; ++ipair)
     {
-        const auto I = atpair.first;
-        const auto J = atpair.second;
-        const auto &nI = atbasis_r.get_atom_nb(I);
-        const auto &nJ = atbasis_c.get_atom_nb(J);
-        data[atpair] = matrix_m<T>(nI, nJ, major_data);
+        const auto &atpair = sched.atpairs[ipair];
+        const auto nI = atbasis_r.get_atom_nb(atpair.first);
+        const auto nJ = atbasis_c.get_atom_nb(atpair.second);
+        auto &block = data[atpair] = matrix_m<T>(nI, nJ, major_data);
+        pair_ptrs[ipair] = block.ptr();
     }
-    if (row_major)
+
+    // Fast flat self-copy using precomputed IndexScheduler self tables.
+    const size_t n_self = sched.ids_self_blacs_locid.size();
+    const T *src_ptr = m_loc.ptr();
+    #pragma omp parallel for schedule(static) if (n_self > 4096)
+    for (size_t i = 0; i < n_self; ++i)
     {
-        #pragma omp parallel for collapse(2) schedule(static)
-        for (int ir = 0; ir < nr; ir++)
-        {
-            for (int ic = 0; ic < nc; ic++)
-            {
-                int I, J, i, j;
-                atbasis_r.get_local_index(ad.indx_l2g_r(ir), I, i);
-                atbasis_c.get_local_index(ad.indx_l2g_c(ic), J, j);
-                const atpair_t atpair{static_cast<atom_t>(I), static_cast<atom_t>(J)};
-                if (IJs.find(atpair) == IJs.cend()) continue; // not required
-                const auto &nJ = atbasis_c.get_atom_nb(J);
-                data.at(atpair).ptr()[i*nJ+j] = m_loc.ptr()[ir*nc+ic];
-            }
-        }
+        pair_ptrs[sched.ids_self_ap_ipair[i]][sched.ids_self_ap_locid[i]] =
+            src_ptr[sched.ids_self_blacs_locid[i]];
     }
-    else
-    {
-        #pragma omp parallel for collapse(2) schedule(static)
-        for (int ic = 0; ic < nc; ic++)
-        {
-            for (int ir = 0; ir < nr; ir++)
-            {
-                int I, J, i, j;
-                atbasis_c.get_local_index(ad.indx_l2g_c(ic), J, j);
-                atbasis_r.get_local_index(ad.indx_l2g_r(ir), I, i);
-                const atpair_t atpair{static_cast<atom_t>(I), static_cast<atom_t>(J)};
-                if (IJs.find(atpair) == IJs.cend()) continue; // not required
-                const auto nI = atbasis_r.get_atom_nb(I);
-                data.at(atpair).ptr()[j*nI+i] = m_loc.ptr()[ic*nr+ir];
-            }
-        }
-    }
-    // global::profiler.stop("assign_self_blacs2ap");
-    // return;
 
     // prepare send buffer (from BLACS block)
-    // global::profiler.start("prep_send_blacs2ap");
     std::vector<T> sendbuff(sched.total_count_blacs);
-    #pragma omp parallel for
+    #pragma omp parallel for schedule(static) if (sched.total_count_blacs > 4096)
     for (MPI_Count i = 0; i < sched.total_count_blacs; i++)
     {
-        const auto &id = sched.ids_blacs_locid[i];
-        sendbuff[i] = m_loc.ptr()[id];
+        sendbuff[i] = src_ptr[sched.ids_blacs_locid[i]];
     }
-    // global::profiler.stop("prep_send_blacs2ap");
 
     // prepare recv buffer (to AP mapping)
     std::vector<T> recvbuff(sched.total_count_ap);
 
     // Begin communication
-    // global::profiler.start("comm_blacs2ap");
     std::vector<MPI_Request> reqs;
     MPI_Request req;
-
     const auto nprocs = ad.nprocs();
 
-    // First non-blocking receive
     for (int pid = 0; pid < nprocs; pid++)
     {
-        const auto &count = sched.counts_ap[pid];
+        const auto count = sched.counts_ap[pid];
         if (count == 0) continue;
-        const auto &disp = sched.disp_ap[pid];
-        // ofs << "MPI_Irecv dist " << dist << " count " << count << " from pid " << pid << endl;
-        MPI_Irecv(recvbuff.data() + disp, count, dtype, pid, 0, ad.comm(), &req);
+        MPI_Irecv(recvbuff.data() + sched.disp_ap[pid], count, dtype, pid, 0, ad.comm(), &req);
         reqs.push_back(req);
     }
-    // Then non-blocking send
     for (int pid = 0; pid < nprocs; pid++)
     {
-        const auto &count = sched.counts_blacs[pid];
+        const auto count = sched.counts_blacs[pid];
         if (count == 0) continue;
-        const auto &disp = sched.disp_blacs[pid];
-        // ofs << "MPI_Isend count " << count << " to pid " << pid << endl;
-        MPI_Isend(sendbuff.data() + disp, count, dtype, pid, 0, ad.comm(), &req);
+        MPI_Isend(sendbuff.data() + sched.disp_blacs[pid], count, dtype, pid, 0, ad.comm(), &req);
         reqs.push_back(req);
     }
+    if (!reqs.empty()) MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE);
 
-    // Wait for all non-blocking communication to finish
-    if (!reqs.empty()) MPI_Waitall((int)reqs.size(), reqs.data(), MPI_STATUSES_IGNORE);
-    // global::profiler.stop("comm_blacs2ap");
-
-    // Map the received data to the correct location in the atom-pair mapping
-    // global::profiler.start("assign_blacs2ap");
-    // Allocate the required atom-pair block first
-    // global::ofs_myid << "sched.total_count_ap " << sched.total_count_ap << std::endl;
-    #pragma omp parallel for
+    // Map received data directly through flat pair pointers.
+    #pragma omp parallel for schedule(static) if (sched.total_count_ap > 4096)
     for (MPI_Count i = 0; i < sched.total_count_ap; i++)
     {
-        const auto &atpair = sched.atpairs[sched.ids_ap_ipair[i]];
-        const auto &locid = sched.ids_ap_locid[i];
-        // global::ofs_myid << "pair " << atpair.first << " " << atpair.second << " locid " << locid << " at? " << std::boolalpha << data.count(atpair) << std::endl;
-        data.at(atpair).ptr()[locid] = recvbuff[i];
+        pair_ptrs[sched.ids_ap_ipair[i]][sched.ids_ap_locid[i]] = recvbuff[i];
     }
-    // global::profiler.stop("assign_blacs2ap");
+    global::profiler.stop(__FUNCTION__);
+}
+
+// Batch redistribution of multiple identically-shaped BLACS matrices sharing
+// one IndexScheduler into atom-pair maps via a single MPI_Alltoallv per chunk.
+template <typename T>
+void fill_ap_maps_batch_from_blacs_dist_scheduler(
+    std::vector<ap_p_map<matrix_m<T>>> &outputs,
+    const std::vector<const matrix_m<T> *> &inputs,
+    const IndexScheduler &sched,
+    const AtomicBasis &atbasis_r,
+    const AtomicBasis &atbasis_c,
+    const ArrayDesc &ad,
+    const std::size_t max_comm_bytes = (64ULL << 20))
+{
+    global::profiler.start(__FUNCTION__, LIBRPA_VERBOSE_DEBUG);
+    assert(ad.initialized());
+    assert(sched.initialized());
+
+    const std::size_t n_mats = inputs.size();
+    outputs.clear();
+    outputs.resize(n_mats);
+    if (n_mats == 0)
+    {
+        global::profiler.stop(__FUNCTION__);
+        return;
+    }
+
+    const MAJOR major_data = sched.row_major() ? MAJOR::ROW : MAJOR::COL;
+    for (const auto *m : inputs)
+    {
+        if (m == nullptr || m->major() != major_data)
+            throw LIBRPA_RUNTIME_ERROR(
+                "IndexScheduler storage order does not match batched BLACS local matrix");
+    }
+
+    const int nprocs = ad.nprocs();
+    const std::size_t n_pairs = sched.atpairs.size();
+    const std::size_t n_self = sched.ids_self_blacs_locid.size();
+    const std::size_t per_mat_send = static_cast<std::size_t>(sched.total_count_blacs);
+    const std::size_t per_mat_recv = static_cast<std::size_t>(sched.total_count_ap);
+    const std::size_t local_max_per_mat = std::max(per_mat_send, per_mat_recv);
+    unsigned long long global_max_per_mat = static_cast<unsigned long long>(local_max_per_mat);
+    if (nprocs > 1)
+    {
+        MPI_Allreduce(MPI_IN_PLACE, &global_max_per_mat, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX,
+                      ad.comm());
+    }
+
+    const std::size_t int_cap = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const std::size_t byte_cap = std::max<std::size_t>(1, max_comm_bytes / sizeof(T));
+    const std::size_t max_elems = std::min(int_cap, byte_cap);
+    if (global_max_per_mat > int_cap)
+    {
+        for (std::size_t b = 0; b < n_mats; ++b)
+            fill_ap_map_from_blacs_dist_scheduler(outputs[b], *inputs[b], sched, atbasis_r,
+                                                  atbasis_c, ad);
+        global::profiler.stop(__FUNCTION__);
+        return;
+    }
+
+    const std::size_t chunk_size =
+        global_max_per_mat == 0
+            ? n_mats
+            : std::max<std::size_t>(
+                  1, std::min<std::size_t>(
+                         n_mats, max_elems / static_cast<std::size_t>(global_max_per_mat)));
+
+    const MPI_Datatype dtype = mpi_datatype<T>::value;
+    std::vector<int> send_counts(nprocs, 0), send_displs(nprocs, 0);
+    std::vector<int> recv_counts(nprocs, 0), recv_displs(nprocs, 0);
+    std::vector<T> sendbuff, recvbuff;
+
+    for (std::size_t begin = 0; begin < n_mats; begin += chunk_size)
+    {
+        const std::size_t count = std::min(chunk_size, n_mats - begin);
+        std::vector<std::vector<T *>> batch_pair_ptrs(count, std::vector<T *>(n_pairs, nullptr));
+        for (std::size_t b = 0; b < count; ++b)
+        {
+            auto &out_map = outputs[begin + b];
+            for (std::size_t ipair = 0; ipair < n_pairs; ++ipair)
+            {
+                const auto &atpair = sched.atpairs[ipair];
+                const auto nI = atbasis_r.get_atom_nb(atpair.first);
+                const auto nJ = atbasis_c.get_atom_nb(atpair.second);
+                auto &block = out_map[atpair] = matrix_m<T>(nI, nJ, major_data);
+                batch_pair_ptrs[b][ipair] = block.ptr();
+            }
+        }
+
+        // Local self-copy across the whole chunk.
+        #pragma omp parallel for schedule(static) if (count * n_self > 4096)
+        for (std::size_t b = 0; b < count; ++b)
+        {
+            const T *src_ptr = inputs[begin + b]->ptr();
+            auto &ptrs = batch_pair_ptrs[b];
+            for (std::size_t i = 0; i < n_self; ++i)
+                ptrs[sched.ids_self_ap_ipair[i]][sched.ids_self_ap_locid[i]] =
+                    src_ptr[sched.ids_self_blacs_locid[i]];
+        }
+
+        if (global_max_per_mat == 0 || nprocs <= 1) continue;
+
+        int s_off = 0, r_off = 0;
+        for (int pid = 0; pid < nprocs; ++pid)
+        {
+            send_counts[pid] = static_cast<int>(count * static_cast<std::size_t>(sched.counts_blacs[pid]));
+            send_displs[pid] = s_off;
+            s_off += send_counts[pid];
+            recv_counts[pid] = static_cast<int>(count * static_cast<std::size_t>(sched.counts_ap[pid]));
+            recv_displs[pid] = r_off;
+            r_off += recv_counts[pid];
+        }
+        sendbuff.resize(std::max<std::size_t>(1, static_cast<std::size_t>(s_off)));
+        recvbuff.resize(std::max<std::size_t>(1, static_cast<std::size_t>(r_off)));
+
+        // Pack per-rank contiguous slices for all matrices in the chunk.
+        #pragma omp parallel for schedule(static) if (s_off > 4096)
+        for (std::size_t b = 0; b < count; ++b)
+        {
+            const T *src_ptr = inputs[begin + b]->ptr();
+            for (int pid = 0; pid < nprocs; ++pid)
+            {
+                const std::size_t cnt = static_cast<std::size_t>(sched.counts_blacs[pid]);
+                if (cnt == 0) continue;
+                const std::size_t src_base = static_cast<std::size_t>(sched.disp_blacs[pid]);
+                T *dst = sendbuff.data() + static_cast<std::size_t>(send_displs[pid]) + b * cnt;
+                for (std::size_t i = 0; i < cnt; ++i)
+                    dst[i] = src_ptr[sched.ids_blacs_locid[src_base + i]];
+            }
+        }
+
+        MPI_Alltoallv(sendbuff.data(), send_counts.data(), send_displs.data(), dtype,
+                      recvbuff.data(), recv_counts.data(), recv_displs.data(), dtype,
+                      ad.comm());
+
+        // Unpack received slices into atom-pair blocks.
+        #pragma omp parallel for schedule(static) if (r_off > 4096)
+        for (std::size_t b = 0; b < count; ++b)
+        {
+            auto &ptrs = batch_pair_ptrs[b];
+            for (int pid = 0; pid < nprocs; ++pid)
+            {
+                const std::size_t cnt = static_cast<std::size_t>(sched.counts_ap[pid]);
+                if (cnt == 0) continue;
+                const std::size_t ap_base = static_cast<std::size_t>(sched.disp_ap[pid]);
+                const T *src = recvbuff.data() + static_cast<std::size_t>(recv_displs[pid]) + b * cnt;
+                for (std::size_t i = 0; i < cnt; ++i)
+                    ptrs[sched.ids_ap_ipair[ap_base + i]][sched.ids_ap_locid[ap_base + i]] = src[i];
+            }
+        }
+    }
     global::profiler.stop(__FUNCTION__);
 }
 

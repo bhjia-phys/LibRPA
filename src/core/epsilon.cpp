@@ -2181,6 +2181,595 @@ void prepare_wc_input_collectively(const MpiCommHandler &comm, const char *stage
 }
 
 #ifdef LIBRPA_USE_LIBRI
+template <typename T>
+void copy_or_redistribute_2d(int m, int n, const T *src, const ArrayDesc &src_desc,
+                             T *dst, const ArrayDesc &dst_desc, int ictxt)
+{
+    if (src_desc.nprocs() == 1 && dst_desc.nprocs() == 1 &&
+        src_desc.m() == m && src_desc.n() == n &&
+        dst_desc.m() == m && dst_desc.n() == n &&
+        src_desc.m_loc() == m && src_desc.n_loc() == n &&
+        dst_desc.m_loc() == m && dst_desc.n_loc() == n &&
+        src_desc.lld() == m && dst_desc.lld() == m)
+    {
+        if (src != dst && m > 0 && n > 0)
+            std::memcpy(dst, src, as_size(m) * as_size(n) * sizeof(T));
+        return;
+    }
+    ScalapackConnector::pgemr2d_f(m, n, src, 1, 1, src_desc.desc, dst, 1, 1,
+                                  dst_desc.desc, ictxt);
+}
+
+// Precomputed MPI_Alltoallv plan to collect chi0(omega, q) across all
+// frequencies in a q-pool wave and unpack directly into column-major Matz.
+struct WcPoolCollectPlan
+{
+    using LocalIndex = std::pair<int, int>;
+    int n_groups = 0;
+    int my_group = 0;
+    std::vector<int> rank_group;
+    // group_pair_dests[g][{I, J}] -> world ranks in group g needing upper-triangular (I, J).
+    std::vector<std::map<atpair_t, std::vector<int>>> group_pair_dests;
+    std::vector<std::vector<LocalIndex>> local_rows;
+    std::vector<std::vector<LocalIndex>> local_cols;
+    std::size_t local_recv_upper_elems = 0;
+    bool initialized = false;
+
+    void init(const AtomicBasis &basis, const ArrayDesc &local_desc, int group_id, int groups,
+              const std::set<atpair_t> &my_pairs, const MpiCommHandler &world)
+    {
+        n_groups = groups;
+        my_group = group_id;
+        rank_group.assign(world.nprocs, 0);
+        MPI_Allgather(&my_group, 1, MPI_INT, rank_group.data(), 1, MPI_INT, world.comm);
+
+        std::vector<int> my_pair_ints;
+        my_pair_ints.reserve(my_pairs.size() * 2);
+        local_recv_upper_elems = 0;
+        for (const auto &[I, J] : my_pairs)
+        {
+            my_pair_ints.push_back(as_int(I));
+            my_pair_ints.push_back(as_int(J));
+            local_recv_upper_elems += basis.get_atom_nb(I) * basis.get_atom_nb(J);
+        }
+        const int my_count = static_cast<int>(my_pair_ints.size());
+        std::vector<int> counts(world.nprocs, 0), displs(world.nprocs, 0);
+        MPI_Allgather(&my_count, 1, MPI_INT, counts.data(), 1, MPI_INT, world.comm);
+        int total_ints = 0;
+        for (int r = 0; r < world.nprocs; ++r)
+        {
+            displs[r] = total_ints;
+            total_ints += counts[r];
+        }
+        std::vector<int> all_pair_ints(as_size(total_ints));
+        MPI_Allgatherv(my_pair_ints.data(), my_count, MPI_INT, all_pair_ints.data(),
+                       counts.data(), displs.data(), MPI_INT, world.comm);
+
+        group_pair_dests.assign(as_size(n_groups), {});
+        for (int r = 0; r < world.nprocs; ++r)
+        {
+            const int g = rank_group[r];
+            if (g < 0 || g >= n_groups) continue;
+            const int begin = displs[r];
+            const int end = begin + counts[r];
+            for (int pos = begin; pos < end; pos += 2)
+            {
+                const atpair_t pair{static_cast<atom_t>(all_pair_ints[pos]),
+                                    static_cast<atom_t>(all_pair_ints[pos + 1])};
+                group_pair_dests[g][pair].push_back(r);
+            }
+        }
+
+        const std::size_t nat = basis.n_atoms;
+        local_rows.assign(nat, {});
+        local_cols.assign(nat, {});
+        for (int i_lo = 0; i_lo < local_desc.m_loc(); ++i_lo)
+        {
+            int atom = 0, local_i = 0;
+            basis.get_local_index(local_desc.indx_l2g_r(i_lo), atom, local_i);
+            local_rows[atom].emplace_back(i_lo, local_i);
+        }
+        for (int j_lo = 0; j_lo < local_desc.n_loc(); ++j_lo)
+        {
+            int atom = 0, local_j = 0;
+            basis.get_local_index(local_desc.indx_l2g_c(j_lo), atom, local_j);
+            local_cols[atom].emplace_back(j_lo, local_j);
+        }
+        initialized = true;
+    }
+
+    bool collect_wave(Chi0 &chi0, const std::vector<double> &freqs,
+                      const std::vector<Vector3_Order<double>> &qpoints,
+                      std::size_t wave, std::size_t end, std::size_t iq_local,
+                      const ArrayDesc &local_desc, const MpiCommHandler &world,
+                      std::map<double, Matz> &out_chi0) const
+    {
+        if (!initialized) return false;
+        const std::size_t nf = freqs.size();
+        const std::size_t n_wave = end - wave;
+        if (nf == 0 || n_wave == 0) return true;
+
+        const auto &basis = chi0.atbasis_abf;
+        const auto &chi0_map = chi0.get_chi0_q();
+        const bool target_active = iq_local < end;
+        const int nprocs = world.nprocs;
+        const std::size_t int_cap = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        constexpr std::size_t target_bytes = std::size_t(128) << 20;
+        const std::size_t batch_cap = std::min(int_cap, target_bytes / sizeof(std::complex<double>));
+
+        // Measure per-frequency communication volume before modifying chi0_q.
+        std::vector<unsigned long long> per_freq_max(nf, 0);
+        prepare_wc_input_collectively(world, "chi0 wave sizing", [&]
+        {
+            for (std::size_t f = 0; f < nf; ++f)
+            {
+                unsigned long long send_elems = 0;
+                const auto it_f = chi0_map.find(freqs[f]);
+                if (it_f != chi0_map.end())
+                {
+                    for (std::size_t g = 0; g < n_wave; ++g)
+                    {
+                        const auto it_q = it_f->second.find(qpoints[wave + g]);
+                        if (it_q == it_f->second.end()) continue;
+                        const auto &dest_map = group_pair_dests[g];
+                        for (const auto &[I, row] : it_q->second)
+                            for (const auto &[J, block] : row)
+                            {
+                                if (I > J) continue;
+                                const auto nI = basis.get_atom_nb(I);
+                                const auto nJ = basis.get_atom_nb(J);
+                                if (as_size(block.nr) != nI || as_size(block.nc) != nJ)
+                                    throw LIBRPA_RUNTIME_ERROR(
+                                        "chi0 block shape mismatch in q-pool collection");
+                                const auto it_d = dest_map.find({I, J});
+                                if (it_d == dest_map.end()) continue;
+                                send_elems += static_cast<unsigned long long>(it_d->second.size()) *
+                                              static_cast<unsigned long long>(nI * nJ);
+                            }
+                    }
+                }
+                const unsigned long long recv_elems = target_active ? local_recv_upper_elems : 0ULL;
+                per_freq_max[f] = std::max(send_elems, recv_elems);
+            }
+        });
+        MPI_Allreduce(MPI_IN_PLACE, per_freq_max.data(), static_cast<int>(nf),
+                      MPI_UNSIGNED_LONG_LONG, MPI_MAX, world.comm);
+        for (const auto elems : per_freq_max)
+            if (elems > int_cap) return false;
+
+        // Partition frequencies into bounded-RAM batches.
+        std::vector<std::pair<std::size_t, std::size_t>> batches;
+        for (std::size_t f_begin = 0; f_begin < nf;)
+        {
+            std::size_t f_end = f_begin + 1;
+            unsigned long long acc = per_freq_max[f_begin];
+            while (f_end < nf && acc + per_freq_max[f_end] <= batch_cap)
+            {
+                acc += per_freq_max[f_end];
+                ++f_end;
+            }
+            batches.emplace_back(f_begin, f_end);
+            f_begin = f_end;
+        }
+
+        const int m_loc = local_desc.m_loc();
+        for (const auto &batch : batches)
+        {
+            const std::size_t f_begin = batch.first;
+            const std::size_t f_end = batch.second;
+            const std::size_t n_fb = f_end - f_begin;
+            struct SendItem
+            {
+                int f_loc;
+                int I;
+                int J;
+                const ComplexMatrix *block;
+            };
+            std::vector<std::vector<SendItem>> send_items(nprocs);
+            std::vector<int> send_meta_counts(nprocs, 0), send_meta_displs(nprocs, 0);
+            std::vector<int> send_data_counts(nprocs, 0), send_data_displs(nprocs, 0);
+            for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+            {
+                const auto it_f = chi0_map.find(freqs[f_begin + f_loc]);
+                if (it_f == chi0_map.end()) continue;
+                for (std::size_t g = 0; g < n_wave; ++g)
+                {
+                    const auto it_q = it_f->second.find(qpoints[wave + g]);
+                    if (it_q == it_f->second.end()) continue;
+                    const auto &dest_map = group_pair_dests[g];
+                    for (const auto &[I, row] : it_q->second)
+                        for (const auto &[J, block] : row)
+                        {
+                            if (I > J) continue;
+                            const auto it_d = dest_map.find({I, J});
+                            if (it_d == dest_map.end()) continue;
+                            const int blk_size = static_cast<int>(block.size);
+                            for (const int dst : it_d->second)
+                            {
+                                send_items[dst].push_back(
+                                    {static_cast<int>(f_loc), as_int(I), as_int(J), &block});
+                                send_data_counts[dst] += blk_size;
+                            }
+                        }
+                }
+            }
+            int total_send_meta = 0;
+            int total_send_data = 0;
+            for (int r = 0; r < nprocs; ++r)
+            {
+                send_meta_counts[r] = static_cast<int>(send_items[r].size() * 3);
+                send_meta_displs[r] = total_send_meta;
+                total_send_meta += send_meta_counts[r];
+                send_data_displs[r] = total_send_data;
+                total_send_data += send_data_counts[r];
+            }
+
+            std::vector<int> send_meta(std::max<std::size_t>(1, as_size(total_send_meta)));
+            for (int r = 0; r < nprocs; ++r)
+            {
+                int pos = send_meta_displs[r];
+                for (const auto &item : send_items[r])
+                {
+                    send_meta[pos++] = item.f_loc;
+                    send_meta[pos++] = item.I;
+                    send_meta[pos++] = item.J;
+                }
+            }
+
+            std::vector<int> recv_meta_counts(nprocs, 0), recv_meta_displs(nprocs, 0);
+            MPI_Alltoall(send_meta_counts.data(), 1, MPI_INT, recv_meta_counts.data(), 1, MPI_INT,
+                         world.comm);
+            int total_recv_meta = 0;
+            for (int r = 0; r < nprocs; ++r)
+            {
+                recv_meta_displs[r] = total_recv_meta;
+                total_recv_meta += recv_meta_counts[r];
+            }
+            std::vector<int> recv_meta(std::max<std::size_t>(1, as_size(total_recv_meta)));
+            MPI_Alltoallv(send_meta.data(), send_meta_counts.data(), send_meta_displs.data(),
+                          MPI_INT, recv_meta.data(), recv_meta_counts.data(),
+                          recv_meta_displs.data(), MPI_INT, world.comm);
+            std::vector<int>().swap(send_meta);
+
+            std::vector<int> recv_data_counts(nprocs, 0), recv_data_displs(nprocs, 0);
+            int total_recv_data = 0;
+            struct RecvBlock
+            {
+                int I;
+                int J;
+                std::size_t offset;
+            };
+            std::vector<std::vector<RecvBlock>> recv_by_freq(n_fb);
+            for (int r = 0; r < nprocs; ++r)
+            {
+                recv_data_displs[r] = total_recv_data;
+                const int m_begin = recv_meta_displs[r];
+                const int m_end = m_begin + recv_meta_counts[r];
+                int r_elems = 0;
+                for (int pos = m_begin; pos < m_end; pos += 3)
+                {
+                    const int f_loc = recv_meta[pos];
+                    const int I = recv_meta[pos + 1];
+                    const int J = recv_meta[pos + 2];
+                    const int blk_size = static_cast<int>(basis.get_atom_nb(I) * basis.get_atom_nb(J));
+                    recv_by_freq[f_loc].push_back({I, J, as_size(total_recv_data + r_elems)});
+                    r_elems += blk_size;
+                }
+                recv_data_counts[r] = r_elems;
+                total_recv_data += r_elems;
+            }
+            std::vector<int>().swap(recv_meta);
+
+            std::vector<std::complex<double>> send_buf;
+            std::vector<std::complex<double>> recv_buf;
+            prepare_wc_input_collectively(world, "chi0 collection request", [&]
+            {
+                send_buf.resize(std::max<std::size_t>(1, as_size(total_send_data)));
+#pragma omp parallel for schedule(dynamic) if (total_send_data > 16384)
+                for (int r = 0; r < nprocs; ++r)
+                {
+                    std::size_t off = as_size(send_data_displs[r]);
+                    for (const auto &item : send_items[r])
+                    {
+                        const auto sz = as_size(item.block->size);
+                        if (sz > 0) std::memcpy(send_buf.data() + off, item.block->c, sz * sizeof(std::complex<double>));
+                        off += sz;
+                    }
+                }
+                send_items.clear();
+
+                // Free consumed chi0_q blocks before allocating recv_buf to lower peak Host RAM.
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                    for (std::size_t g = 0; g < n_wave; ++g)
+                        if (chi0.get_chi0_q().count(freqs[f_begin + f_loc]) &&
+                            chi0.get_chi0_q().at(freqs[f_begin + f_loc]).count(qpoints[wave + g]))
+                            chi0.free_chi0_q(freqs[f_begin + f_loc], qpoints[wave + g]);
+
+                recv_buf.resize(std::max<std::size_t>(1, as_size(total_recv_data)));
+            });
+
+            MPI_Alltoallv(send_buf.data(), send_data_counts.data(), send_data_displs.data(),
+                          MPI_CXX_DOUBLE_COMPLEX, recv_buf.data(), recv_data_counts.data(),
+                          recv_data_displs.data(), MPI_CXX_DOUBLE_COMPLEX, world.comm);
+            std::vector<std::complex<double>>().swap(send_buf);
+
+            prepare_wc_input_collectively(world, "chi0 materialization", [&]
+            {
+                if (!target_active) return;
+                std::vector<Matz> batch_mats(n_fb);
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                    batch_mats[f_loc] = init_local_mat<std::complex<double>>(local_desc, MAJOR::COL);
+
+#pragma omp parallel for schedule(static) if (n_fb > 1)
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                {
+                    auto *mat_ptr = batch_mats[f_loc].ptr();
+                    for (const auto &blk : recv_by_freq[f_loc])
+                    {
+                        const auto nJ = basis.get_atom_nb(blk.J);
+                        const auto *src = recv_buf.data() + blk.offset;
+                        const auto &rows_I = local_rows[blk.I];
+                        const auto &cols_J = local_cols[blk.J];
+                        for (const auto &[j_lo, j_ab] : cols_J)
+                        {
+                            auto *col_ptr = mat_ptr + as_size(j_lo) * as_size(m_loc);
+                            for (const auto &[i_lo, i_ab] : rows_I)
+                                col_ptr[i_lo] += src[as_size(i_ab) * nJ + as_size(j_ab)];
+                        }
+                        if (blk.I < blk.J)
+                        {
+                            const auto &rows_J = local_rows[blk.J];
+                            const auto &cols_I = local_cols[blk.I];
+                            for (const auto &[j_lo, j_ab] : cols_I)
+                            {
+                                auto *col_ptr = mat_ptr + as_size(j_lo) * as_size(m_loc);
+                                for (const auto &[i_lo, i_ab] : rows_J)
+                                    col_ptr[i_lo] +=
+                                        std::conj(src[as_size(j_ab) * nJ + as_size(i_ab)]);
+                            }
+                        }
+                    }
+                }
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                    out_chi0.emplace(freqs[f_begin + f_loc], std::move(batch_mats[f_loc]));
+            });
+        }
+        return true;
+    }
+};
+
+// Precomputed MPI_Alltoallv plan to redistribute Wc(omega, q) from q-pool
+// local_desc back to world descriptor ad across all q in a wave simultaneously.
+struct WcPoolRedistributePlan
+{
+    int n_groups = 0;
+    int my_group = 0;
+    std::vector<int> world_to_group;
+    std::vector<std::vector<int>> group_world_ranks;
+    std::vector<std::vector<std::size_t>> send_src_idx;
+    std::vector<std::vector<std::size_t>> recv_dst_idx;
+    std::size_t local_src_elems = 0;
+    std::size_t local_dst_elems = 0;
+    bool valid = false;
+
+    void init(const ArrayDesc &local_desc, const ArrayDesc &ad, int group_id, int groups,
+              int pool_nprows, int pool_npcols, const MpiCommHandler &world)
+    {
+        n_groups = groups;
+        my_group = group_id;
+        const int nprocs = world.nprocs;
+        const int my_info[5] = {ad.myprow(), ad.mypcol(), my_group,
+                                local_desc.myprow(), local_desc.mypcol()};
+        std::vector<int> all_info(as_size(nprocs) * 5, -1);
+        MPI_Allgather(my_info, 5, MPI_INT, all_info.data(), 5, MPI_INT, world.comm);
+
+        const int ad_nprows = ad.nprows(), ad_npcols = ad.npcols();
+        std::vector<int> ad_slot_to_world(as_size(ad_nprows) * ad_npcols, -1);
+        std::vector<std::vector<int>> group_slot_to_world(
+            as_size(n_groups), std::vector<int>(as_size(pool_nprows) * pool_npcols, -1));
+        world_to_group.assign(nprocs, -1);
+        group_world_ranks.assign(as_size(n_groups), {});
+
+        int local_ok = 1;
+        for (int r = 0; r < nprocs; ++r)
+        {
+            const int ar = all_info[5 * r + 0];
+            const int ac = all_info[5 * r + 1];
+            const int g = all_info[5 * r + 2];
+            const int pr = all_info[5 * r + 3];
+            const int pc = all_info[5 * r + 4];
+            if (ar >= 0 && ar < ad_nprows && ac >= 0 && ac < ad_npcols)
+                ad_slot_to_world[ar * ad_npcols + ac] = r;
+            else
+                local_ok = 0;
+            if (g >= 0 && g < n_groups && pr >= 0 && pr < pool_nprows && pc >= 0 && pc < pool_npcols)
+            {
+                world_to_group[r] = g;
+                group_slot_to_world[g][pr * pool_npcols + pc] = r;
+                group_world_ranks[g].push_back(r);
+            }
+            else
+                local_ok = 0;
+        }
+        for (int r : ad_slot_to_world)
+            if (r < 0) local_ok = 0;
+        for (const auto &slots : group_slot_to_world)
+            for (int r : slots)
+                if (r < 0) local_ok = 0;
+
+        int all_ok = 0;
+        MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, world.comm);
+        if (!all_ok) return;
+
+        send_src_idx.assign(nprocs, {});
+        recv_dst_idx.assign(nprocs, {});
+        const auto &ad_g2p_r = ad.g2p_r();
+        const auto &ad_g2p_c = ad.g2p_c();
+        const int src_m = local_desc.m_loc(), src_n = local_desc.n_loc();
+        local_src_elems = as_size(src_m) * as_size(src_n);
+        for (int j_loc = 0; j_loc < src_n; ++j_loc)
+        {
+            const int g_c = local_desc.indx_l2g_c(j_loc);
+            const int dst_pc = ad_g2p_c[g_c];
+            for (int i_loc = 0; i_loc < src_m; ++i_loc)
+            {
+                const int g_r = local_desc.indx_l2g_r(i_loc);
+                const int dst_pr = ad_g2p_r[g_r];
+                const int dst = ad_slot_to_world[dst_pr * ad_npcols + dst_pc];
+                send_src_idx[dst].push_back(as_size(i_loc) + as_size(j_loc) * as_size(src_m));
+            }
+        }
+
+        const auto &loc_g2p_r = local_desc.g2p_r();
+        const auto &loc_g2p_c = local_desc.g2p_c();
+        const int dst_m = ad.m_loc(), dst_n = ad.n_loc();
+        local_dst_elems = as_size(dst_m) * as_size(dst_n);
+        for (int j_loc = 0; j_loc < dst_n; ++j_loc)
+        {
+            const int g_c = ad.indx_l2g_c(j_loc);
+            const int src_pc = loc_g2p_c[g_c];
+            for (int i_loc = 0; i_loc < dst_m; ++i_loc)
+            {
+                const int g_r = ad.indx_l2g_r(i_loc);
+                const int src_pr = loc_g2p_r[g_r];
+                const std::size_t dst_idx = as_size(i_loc) + as_size(j_loc) * as_size(dst_m);
+                const int slot = src_pr * pool_npcols + src_pc;
+                for (int g = 0; g < n_groups; ++g)
+                    recv_dst_idx[group_slot_to_world[g][slot]].push_back(dst_idx);
+            }
+        }
+
+        // Cross-check exact 1-to-1 send/recv element counts across all ranks.
+        std::vector<int> my_send_cnt(nprocs, 0), expected_recv_cnt(nprocs, 0);
+        for (int r = 0; r < nprocs; ++r)
+            my_send_cnt[r] = static_cast<int>(send_src_idx[r].size());
+        MPI_Alltoall(my_send_cnt.data(), 1, MPI_INT, expected_recv_cnt.data(), 1, MPI_INT,
+                     world.comm);
+        int counts_match = 1;
+        for (int r = 0; r < nprocs; ++r)
+            if (static_cast<std::size_t>(expected_recv_cnt[r]) != recv_dst_idx[r].size())
+                counts_match = 0;
+        MPI_Allreduce(MPI_IN_PLACE, &counts_match, 1, MPI_INT, MPI_MIN, world.comm);
+        valid = counts_match == 1;
+    }
+
+    bool redistribute_wave(WcMatrices &local, WcMatrices &result,
+                           const std::vector<double> &freqs,
+                           const std::vector<Vector3_Order<double>> &qpoints,
+                           std::size_t wave, std::size_t end, std::size_t iq_local,
+                           const ArrayDesc &ad, const MpiCommHandler &world) const
+    {
+        if (!valid) return false;
+        const std::size_t nf = freqs.size();
+        const std::size_t n_wave = end - wave;
+        if (nf == 0 || n_wave == 0) return true;
+
+        const bool source_active = iq_local < end;
+        const std::size_t per_freq_elems = std::max(
+            source_active ? local_src_elems : std::size_t(0),
+            n_wave * local_dst_elems);
+        unsigned long long max_per_freq = static_cast<unsigned long long>(per_freq_elems);
+        MPI_Allreduce(MPI_IN_PLACE, &max_per_freq, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, world.comm);
+
+        const std::size_t int_cap = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        if (max_per_freq > int_cap) return false;
+        constexpr std::size_t target_bytes = std::size_t(128) << 20;
+        const std::size_t max_elems = std::min(int_cap, target_bytes / sizeof(std::complex<double>));
+        const std::size_t f_chunk =
+            max_per_freq == 0
+                ? nf
+                : std::max<std::size_t>(
+                      1, std::min<std::size_t>(
+                             nf, max_elems / static_cast<std::size_t>(max_per_freq)));
+
+        const int nprocs = world.nprocs;
+        std::vector<int> send_counts(nprocs, 0), send_displs(nprocs, 0);
+        std::vector<int> recv_counts(nprocs, 0), recv_displs(nprocs, 0);
+
+        for (std::size_t f_begin = 0; f_begin < nf; f_begin += f_chunk)
+        {
+            const std::size_t n_fb = std::min(f_chunk, nf - f_begin);
+            int s_off = 0, r_off = 0;
+            for (int r = 0; r < nprocs; ++r)
+            {
+                send_counts[r] = source_active
+                                     ? static_cast<int>(n_fb * send_src_idx[r].size())
+                                     : 0;
+                send_displs[r] = s_off;
+                s_off += send_counts[r];
+
+                const int g = world_to_group[r];
+                recv_counts[r] = (g >= 0 && static_cast<std::size_t>(g) < n_wave)
+                                     ? static_cast<int>(n_fb * recv_dst_idx[r].size())
+                                     : 0;
+                recv_displs[r] = r_off;
+                r_off += recv_counts[r];
+            }
+
+            std::vector<std::complex<double>> send_buf(
+                std::max<std::size_t>(1, as_size(s_off)));
+            if (source_active)
+            {
+                std::vector<const std::complex<double> *> src_ptrs(n_fb, nullptr);
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                    src_ptrs[f_loc] = local.at(freqs[f_begin + f_loc]).at(qpoints[iq_local]).ptr();
+#pragma omp parallel for schedule(static) if (s_off > 16384)
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                {
+                    const auto *src = src_ptrs[f_loc];
+                    for (int dst = 0; dst < nprocs; ++dst)
+                    {
+                        const auto &idxs = send_src_idx[dst];
+                        const std::size_t cnt = idxs.size();
+                        if (cnt == 0) continue;
+                        auto *out = send_buf.data() + as_size(send_displs[dst]) + f_loc * cnt;
+                        for (std::size_t i = 0; i < cnt; ++i) out[i] = src[idxs[i]];
+                    }
+                }
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                    local.at(freqs[f_begin + f_loc]).erase(qpoints[iq_local]);
+            }
+
+            std::vector<std::complex<double>> recv_buf(
+                std::max<std::size_t>(1, as_size(r_off)));
+            MPI_Alltoallv(send_buf.data(), send_counts.data(), send_displs.data(),
+                          MPI_CXX_DOUBLE_COMPLEX, recv_buf.data(), recv_counts.data(),
+                          recv_displs.data(), MPI_CXX_DOUBLE_COMPLEX, world.comm);
+            std::vector<std::complex<double>>().swap(send_buf);
+
+            std::vector<std::complex<double> *> dst_ptrs(n_wave * n_fb, nullptr);
+            for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+            {
+                auto &by_q = result[freqs[f_begin + f_loc]];
+                for (std::size_t g = 0; g < n_wave; ++g)
+                {
+                    auto [it, inserted] = by_q.emplace(
+                        qpoints[wave + g], init_local_mat<std::complex<double>>(ad, MAJOR::COL));
+                    dst_ptrs[g * n_fb + f_loc] = it->second.ptr();
+                }
+            }
+
+#pragma omp parallel for schedule(static) collapse(2) if (r_off > 16384)
+            for (std::size_t g = 0; g < n_wave; ++g)
+            {
+                for (std::size_t f_loc = 0; f_loc < n_fb; ++f_loc)
+                {
+                    auto *dst = dst_ptrs[g * n_fb + f_loc];
+                    for (const int src : group_world_ranks[g])
+                    {
+                        const auto &idxs = recv_dst_idx[src];
+                        const std::size_t cnt = idxs.size();
+                        if (cnt == 0) continue;
+                        const auto *in = recv_buf.data() + as_size(recv_displs[src]) + f_loc * cnt;
+                        for (std::size_t i = 0; i < cnt; ++i) dst[idxs[i]] = in[i];
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
 // Source ownership is on source_comm; only ranks in the selected q group
 // request blocks. No full response-map replication is needed between groups.
 Matz collect_wc_coulomb(const Chi0 &chi0, const atpair_k_cplx_mat_t &coulomb,
@@ -2507,7 +3096,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
         expected_key.generation = coulomb_cache->generation;
 
         int key_match = (coulomb_cache->key == expected_key) ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &key_match, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        if (comm_h.nprocs > 1)
+            MPI_Allreduce(MPI_IN_PLACE, &key_match, 1, MPI_INT, MPI_MIN, comm_h.comm);
         if (!key_match)
         {
             if (prepared == nullptr)
@@ -2676,13 +3266,25 @@ WcFreqQResult compute_Wc_freq_q_impl(
                                     global_iq, qpts.size(), qf.x, qf.y, qf.z);
         const bool debug_output = global::should_output(LIBRPA_VERBOSE_DEBUG);
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-        std::unique_ptr<ddla::vector<cplxdb>> device_product, device_coulomb;
+        std::unique_ptr<ddla::vector<cplxdb>> device_product, device_coulomb,
+            device_coulomb_wc, device_coul_eigen;
         if (use_gpu_replace_scalapack && !use_real_gamma)
         {
             device_product = std::make_unique<ddla::vector<cplxdb>>(blacs_h.ddla_handle, power_local_count);
             device_coulomb = std::make_unique<ddla::vector<cplxdb>>(blacs_h.ddla_handle, power_local_count);
             coul_chi0_block_ptr = device_product->data();
             coul_block_ptr = device_coulomb->data();
+            if (external_factor)
+            {
+                device_coulomb_wc = std::make_unique<ddla::vector<cplxdb>>(blacs_h.ddla_handle, power_local_count);
+                coulwc_block_ptr = device_coulomb_wc->data();
+            }
+            else if (!strict_2d_complete_wc_gamma)
+            {
+                coulwc_block_ptr = coul_block_ptr;
+            }
+            if (strict_2d_complete_wc_gamma)
+                device_coul_eigen = std::make_unique<ddla::vector<cplxdb>>(blacs_h.ddla_handle, power_local_count);
         }
 #endif
         const bool gamma_full_headwing = gamma_point && use_full_headwing;
@@ -2742,8 +3344,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
             if (collect_timer) profiler.start(collect_timer, LIBRPA_VERBOSE_DEBUG);
             collect_block_from_ALL_IJ_Tensor_sparse_zero_missing(
                 transfer, desc_nabf_nabf, chi0.atbasis_abf, qa, true, value, received, MAJOR::ROW);
-            ScalapackConnector::pgemr2d_f(n_abf, n_abf, transfer.ptr(), 1, 1, desc_nabf_nabf.desc,
-                                         block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+            copy_or_redistribute_2d(n_abf, n_abf, transfer.ptr(), desc_nabf_nabf,
+                                    block.ptr(), work_desc, blacs_h.ictxt);
             if (collect_timer) profiler.stop(collect_timer);
         };
         const auto gather_coulomb = [&](const auto &coulomb, const char *stage, auto value,
@@ -2753,8 +3355,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 if (prepared)
                 {
                     transfer = std::move(truncated ? prepared->coulomb_wc : prepared->coulomb_eps);
-                    ScalapackConnector::pgemr2d_f(n_abf, n_abf, transfer.ptr(), 1, 1,
-                        desc_nabf_nabf.desc, block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                    copy_or_redistribute_2d(n_abf, n_abf, transfer.ptr(), desc_nabf_nabf,
+                                            block.ptr(), work_desc, blacs_h.ictxt);
                     return;
                 }
             std::map<int, std::map<std::pair<int, std::array<double, 3>>, RI::Tensor<T>>> tensors;
@@ -2818,7 +3420,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 it_cache->second.has_external_wc == external_factor &&
                 it_cache->second.is_gamma == gamma_point)
                 coulomb_cache_hit = 1;
-            MPI_Allreduce(MPI_IN_PLACE, &coulomb_cache_hit, 1, MPI_INT, MPI_MIN, comm_h.comm);
+            if (comm_h.nprocs > 1)
+                MPI_Allreduce(MPI_IN_PLACE, &coulomb_cache_hit, 1, MPI_INT, MPI_MIN, comm_h.comm);
         }
 
         if (coulomb_cache_hit)
@@ -2930,7 +3533,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
             }
             int can_store =
                 (coulomb_cache->cached_bytes + entry_bytes <= coulomb_cache->max_bytes) ? 1 : 0;
-            MPI_Allreduce(MPI_IN_PLACE, &can_store, 1, MPI_INT, MPI_MIN, comm_h.comm);
+            if (comm_h.nprocs > 1)
+                MPI_Allreduce(MPI_IN_PLACE, &can_store, 1, MPI_INT, MPI_MIN, comm_h.comm);
             if (can_store)
             {
                 WcCoulombSqrtCache::Entry entry;
@@ -3175,8 +3779,23 @@ WcFreqQResult compute_Wc_freq_q_impl(
         if (debug_output) ofs_myid << get_timestamp() << " Done couleps sqrt\n";
         std::flush(ofs_myid);
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-        if (gamma_head_only && use_gpu_replace_scalapack)
+        if (use_gpu_replace_scalapack && !use_real_gamma)
+        {
+            // Upload immutable per-q Coulomb factors once for all frequencies.
+            if (coul_block.size())
+                LaConnector::copy_local(coul_block_ptr, coul_block.ptr(), coul_block.size(), work_desc);
+            if (external_factor && coulwc_block.size())
+                LaConnector::copy_local(coulwc_block_ptr, coulwc_block.ptr(), coulwc_block.size(), work_desc);
+            if (strict_2d_complete_wc_gamma && coul_eigen_block.size())
+                LaConnector::copy_local(device_coul_eigen->data(), coul_eigen_block.ptr(),
+                                        coul_eigen_block.size(), work_desc);
+            if (gamma_head_only || coul_block.size() || (external_factor && coulwc_block.size()) ||
+                strict_2d_complete_wc_gamma)
+                ddla::DDLA_CHECK(ddla::ddlaSynchronize(blacs_h.ddla_handle));
+        }
+        else if (gamma_head_only && use_gpu_replace_scalapack)
             ddla::DDLA_CHECK(ddla::ddlaSynchronize(blacs_h.ddla_handle));
+        bool coul_block_device_dirty = false;
 #endif    
         const auto update_head = [&](auto *epsilon, const auto *head, auto *scratch,
                                      const ArrayDesc &head_desc, auto target, auto *device_h) {
@@ -3232,8 +3851,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
             if (prepared)
             {
                 temp_block = std::move(prepared->chi0.at(freq));
-                ScalapackConnector::pgemr2d_f(n_abf, n_abf, temp_block.ptr(), 1, 1,
-                    desc_nabf_nabf.desc, chi0_block.ptr(), 1, 1, work_desc.desc, blacs_h.ictxt);
+                copy_or_redistribute_2d(n_abf, n_abf, temp_block.ptr(), desc_nabf_nabf,
+                                        chi0_block.ptr(), work_desc, blacs_h.ictxt);
             }
             else if (distributed_symmetry_chi0)
             {
@@ -3305,7 +3924,11 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 else
                 {
                     LaConnector::copy_local(chi0_block_ptr, chi0_block.ptr(), chi0_block.size(), work_desc);
-                    LaConnector::copy_local(coul_block_ptr, coul_block.ptr(), coul_block.size(), work_desc);
+                    if (coul_block_device_dirty && coul_block.size())
+                    {
+                        LaConnector::copy_local(coul_block_ptr, coul_block.ptr(), coul_block.size(), work_desc);
+                        coul_block_device_dirty = false;
+                    }
                 }
             }
 #endif
@@ -3338,43 +3961,40 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     throw LIBRPA_RUNTIME_ERROR("Head/wing dielectric function is not initialized");
                 if (strict_2d_complete_wc_gamma)
                 {
+                    const int n_coulomb = as_int(n_nonsingular);
+                    // The complete Gamma Wc is assembled in the Coulomb eigenbasis.
+                    // Run the two basis rotations on GPU/DDLA/local BLAS via LaConnector::pgemm.
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
                     if (use_gpu_replace_scalapack)
                     {
+                        project_to_retained_coulomb_basis(
+                            chi0_block_ptr, device_coul_eigen->data(), coul_chi0_block_ptr,
+                            n_coulomb, desc_nabf_nabf_opt);
                         if (chi0_block.size())
                             ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, chi0_block.ptr(),
                                 chi0_block_ptr, chi0_block.size() * sizeof(complex<double>)));
                         ddla::DDLA_CHECK(ddla::ddlaSynchronize(blacs_h.ddla_handle));
+                        df_headwing->rewrite_strict_2d_wc(chi0_block, ifreq, desc_nabf_nabf_opt,
+                                                          strict_2d_regular_coulomb_basis, &blacs_h);
+                        if (chi0_block.size())
+                            ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, chi0_block_ptr,
+                                chi0_block.ptr(), chi0_block.size() * sizeof(complex<double>)));
+                        project_from_retained_coulomb_basis(
+                            chi0_block_ptr, device_coul_eigen->data(), coul_chi0_block_ptr,
+                            n_coulomb, desc_nabf_nabf_opt);
                     }
+                    else
 #endif
-                    const int n_coulomb = as_int(n_nonsingular);
-                    // The complete Gamma Wc is assembled in the Coulomb eigenbasis.
-                    ScalapackConnector::pgemm_f(
-                        'N', 'N', n_abf, n_coulomb, n_abf, C_ONE, chi0_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc, coul_eigen_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc, C_ZERO, coul_chi0_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc);
-                    ScalapackConnector::pgemm_f('C', 'N', n_coulomb, n_coulomb, n_abf, C_ONE,
-                                                coul_eigen_block.ptr(), 1, 1,
-                                                desc_nabf_nabf_opt.desc, coul_chi0_block.ptr(), 1,
-                                                1, desc_nabf_nabf_opt.desc, C_ZERO,
-                                                chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
-                    df_headwing->rewrite_strict_2d_wc(chi0_block, ifreq, desc_nabf_nabf_opt,
-                                                      strict_2d_regular_coulomb_basis, &blacs_h);
-                    ScalapackConnector::pgemm_f(
-                        'N', 'N', n_abf, n_coulomb, n_coulomb, C_ONE, coul_eigen_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc, chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc,
-                        C_ZERO, coul_chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
-                    ScalapackConnector::pgemm_f('N', 'C', n_abf, n_abf, n_coulomb, C_ONE,
-                                                coul_chi0_block.ptr(), 1, 1,
-                                                desc_nabf_nabf_opt.desc, coul_eigen_block.ptr(), 1,
-                                                1, desc_nabf_nabf_opt.desc, C_ZERO,
-                                                chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
-#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-                    if (use_gpu_replace_scalapack && chi0_block.size())
-                        ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, chi0_block_ptr,
-                            chi0_block.ptr(), chi0_block.size() * sizeof(complex<double>)));
-#endif
+                    {
+                        project_to_retained_coulomb_basis(
+                            chi0_block.ptr(), coul_eigen_block.ptr(), coul_chi0_block.ptr(),
+                            n_coulomb, desc_nabf_nabf_opt);
+                        df_headwing->rewrite_strict_2d_wc(chi0_block, ifreq, desc_nabf_nabf_opt,
+                                                          strict_2d_regular_coulomb_basis, &blacs_h);
+                        project_from_retained_coulomb_basis(
+                            chi0_block.ptr(), coul_eigen_block.ptr(), coul_chi0_block.ptr(),
+                            n_coulomb, desc_nabf_nabf_opt);
+                    }
                     // This is already complete Wc: no projector subtraction
                     // and no later multiplication by sqrt(Vc).
                 }
@@ -3452,6 +4072,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         LaConnector::copy_local(y.data(), y_host.data(), storage(yd), rewrite_desc);
                         LaConnector::copy_local(scratch_ptr, wing_host.data(), storage(wd), rewrite_desc);
                         LaConnector::synchronize(rewrite_desc);
+                        if (extra_count == 0) coul_block_device_dirty = true;
                         apply_rewrite(chi0_block_ptr, factor_ptr, scratch_ptr,
                             small.data(), y.data(), z.data());
                     }
@@ -3471,6 +4092,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     {
                         if (filtered > 0)
                         {
+                            coul_block_device_dirty = true;
                             LaConnector::copy_local(coul_block_ptr, filtered_coulomb.data(),
                                 storage(desc_filtered_coulomb), rewrite_desc);
                             LaConnector::synchronize(rewrite_desc);
@@ -3596,10 +4218,12 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 // The retained projector was subtracted in ABF space; multiply
                 // the correlation-only inverse by sqrt(coulwc) on both sides.
 #if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
-                if(use_gpu_replace_scalapack)
+                if (use_gpu_replace_scalapack && shared_coulomb && coul_block_device_dirty &&
+                    coulwc_block.size())
                 {
-                    coulwc_block_ptr = coul_block_ptr;
-                    ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, coulwc_block_ptr, coulwc_block.ptr(), coulwc_block.size() * sizeof(complex<double>)));
+                    ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, coulwc_block_ptr,
+                        coulwc_block.ptr(), coulwc_block.size() * sizeof(complex<double>)));
+                    coul_block_device_dirty = false;
                 }
 #endif
                 global::profiler.start("epsilon_multiply_coulwc_1", "Multiply truncated Coulomb",
@@ -3659,9 +4283,9 @@ WcFreqQResult compute_Wc_freq_q_impl(
 #if defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)
                     if (use_gpu_replace_scalapack)
                     {
-                        coulwc_block_ptr = coul_block_ptr;
-                        ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, coulwc_block_ptr, coulwc_block.ptr(), coulwc_block.size() * sizeof(std::complex<double>)));
-                        ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, coul_chi0_block_ptr, coulwc_block_ptr, coulwc_block.size() * sizeof(std::complex<double>)));
+                        if (coulwc_block.size() > 0)
+                            ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, coul_chi0_block_ptr,
+                                coulwc_block_ptr, coulwc_block.size() * sizeof(std::complex<double>)));
                     }
                     else
 #endif
@@ -3698,8 +4322,8 @@ WcFreqQResult compute_Wc_freq_q_impl(
                     ddla::DDLA_CHECK(ddla::ddlaSynchronize(blacs_h.ddla_handle));
                 }
 #endif
-                ScalapackConnector::pgemr2d_f(n_abf, n_abf, block.ptr(), 1, 1, work_desc.desc,
-                                             output.ptr(), 1, 1, ad.desc, blacs_h.ictxt);
+                copy_or_redistribute_2d(n_abf, n_abf, block.ptr(), work_desc,
+                                        output.ptr(), ad, blacs_h.ictxt);
             };
             if (use_real_gamma)
             {
@@ -3884,6 +4508,14 @@ WcFreqQResult compute_Wc_freq_q(
     }
     global::lib_printf_root("W q parallelism: %d groups, %d MPI ranks per group, %d x %d BLACS grid\n",
         n_q_groups, world.nprocs / n_q_groups, grid.nprows, grid.npcols);
+    WcPoolCollectPlan collect_plan;
+    if (!response_plan.restore)
+        collect_plan.init(chi0.atbasis_abf, local_desc, pool.kpoint_group_id(), n_q_groups,
+                          collection_request.symmetry_pairs, world);
+    WcPoolRedistributePlan redist_plan;
+    redist_plan.init(local_desc, ad, pool.kpoint_group_id(), n_q_groups,
+                     grid.nprows, grid.npcols, world);
+    const auto freq_nodes = chi0.tfg.get_freq_nodes();
     WcMatrices result;
     for (std::size_t wave = 0; wave < qpoints.size(); wave += n_q_groups)
     {
@@ -3918,21 +4550,29 @@ WcFreqQResult compute_Wc_freq_q(
             if (target) input.coulomb_eps = std::move(veps);
         }
         const std::size_t iq_local = wave + pool.kpoint_group_id();
-        for (std::size_t first = wave; first < end; first += capacity)
+        const bool collected_batched =
+            !response_plan.restore &&
+            collect_plan.collect_wave(chi0, freq_nodes, qpoints, wave, end, iq_local,
+                                      local_desc, world, input.chi0);
+        if (!collected_batched)
         {
-            const auto last = std::min(first + capacity, end);
-            const bool target = first <= iq_local && iq_local < last;
-            const auto &request = target ? collection_request : empty_request;
-            for (double freq : chi0.tfg.get_freq_nodes())
+            for (std::size_t first = wave; first < end; first += capacity)
             {
-                auto response = collect_wc_chi0(chi0, freq, qpoints, first, last, iq_local,
-                                                response_plan, world, local_desc, request);
-                prepare_wc_input_collectively(world, "chi0 retention", [&]
+                const auto last = std::min(first + capacity, end);
+                const bool target = first <= iq_local && iq_local < last;
+                const auto &request = target ? collection_request : empty_request;
+                for (double freq : freq_nodes)
                 {
-                    if (target) input.chi0.emplace(freq, std::move(response));
-                });
+                    auto response = collect_wc_chi0(chi0, freq, qpoints, first, last, iq_local,
+                                                    response_plan, world, local_desc, request);
+                    prepare_wc_input_collectively(world, "chi0 retention", [&]
+                    {
+                        if (target) input.chi0.emplace(freq, std::move(response));
+                    });
+                }
             }
         }
+        release_free_mem();
         global::profiler.stop("epsilon_q_pool_collect");
         WcMatrices local;
         std::string error;
@@ -3958,23 +4598,31 @@ WcFreqQResult compute_Wc_freq_q(
         // rank before any rank starts the cross-context output redistribution.
         check_chi0_collective_error(world, error);
         global::profiler.start("epsilon_q_pool_redistribute");
-        for (std::size_t item = wave; item < end; ++item)
+        const bool redistributed_batched =
+            redist_plan.redistribute_wave(local, result, freq_nodes, qpoints, wave, end,
+                                          iq_local, ad, world);
+        if (!redistributed_batched)
         {
-            const bool source = pool.kpoint_group_id() == static_cast<int>(item - wave);
-            std::array<int, 9> source_desc;
-            std::copy(local_desc.desc, local_desc.desc + 9, source_desc.begin());
-            if (!source) source_desc[1] = -1;
-            std::complex<double> dummy{};
-            for (double freq : chi0.tfg.get_freq_nodes())
+            for (std::size_t item = wave; item < end; ++item)
             {
-                auto block = init_local_mat<std::complex<double>>(ad, MAJOR::COL);
-                const auto data = source ? local.at(freq).at(qpoints[item]).ptr() : &dummy;
-                ScalapackConnector::pgemr2d_f(n, n, data, 1, 1, source_desc.data(),
-                    block.ptr(), 1, 1, ad.desc, blacs_h.ictxt);
-                if (source) local.at(freq).erase(qpoints[item]);
-                result[freq].emplace(qpoints[item], std::move(block));
+                const bool source = pool.kpoint_group_id() == static_cast<int>(item - wave);
+                std::array<int, 9> source_desc;
+                std::copy(local_desc.desc, local_desc.desc + 9, source_desc.begin());
+                if (!source) source_desc[1] = -1;
+                std::complex<double> dummy{};
+                for (double freq : freq_nodes)
+                {
+                    auto block = init_local_mat<std::complex<double>>(ad, MAJOR::COL);
+                    const auto data = source ? local.at(freq).at(qpoints[item]).ptr() : &dummy;
+                    ScalapackConnector::pgemr2d_f(n, n, data, 1, 1, source_desc.data(),
+                        block.ptr(), 1, 1, ad.desc, blacs_h.ictxt);
+                    if (source) local.at(freq).erase(qpoints[item]);
+                    result[freq].emplace(qpoints[item], std::move(block));
+                }
             }
         }
+        local.clear();
+        release_free_mem();
         global::profiler.stop("epsilon_q_pool_redistribute");
     }
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
@@ -4560,8 +5208,11 @@ static void FT_Wc_freq_q_into(
     {
         throw LIBRPA_RUNTIME_ERROR("Dense Wc symmetry restore is missing symmetry inputs");
     }
-    std::size_t packing_bytes = gbytes;
     SpatialFFT fft(SpatialFFT::Kind::q_to_r, pbc.period_array, latvec, klist_full);
+    // Cap per-rank FFT packing workspace at 128 MiB to keep Host RAM bounded.
+    std::size_t packing_bytes = std::max<std::size_t>(
+        std::size_t(128) << 20,
+        fft.scratch_bytes() + as_size(n_k_points) * sizeof(cplxdb));
     if (fft.scratch_bytes() >= packing_bytes)
         throw LIBRPA_RUNTIME_ERROR("Wc Fourier grid exceeds the packing budget");
     packing_bytes -= fft.scratch_bytes();
@@ -4735,6 +5386,7 @@ static void FT_Wc_freq_q_into(
             it_freq++;
         }
     }
+    if (remove_freq_q) release_free_mem();
 
     ofs_myid << "FFT dense Wc q->R batches: " << fft_batches << '\n';
     if (comm_h.is_root())

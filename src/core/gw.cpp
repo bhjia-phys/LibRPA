@@ -1576,11 +1576,22 @@ static void prepare_dense_wc_libri(
     {
         global::profiler.start("g0w0_build_spacetime_prep_Wc_all",
                                "Prepare LibRI Wc object");
-        for (auto &[R, mat_blacs] : map_R_mat)
+        std::vector<Vector3_Order<int>> Rs;
+        std::vector<const matrix_m<Tin> *> mats;
+        Rs.reserve(map_R_mat.size());
+        mats.reserve(map_R_mat.size());
+        for (const auto &[R, mat_blacs] : map_R_mat)
         {
-            auto pair_mat = get_ap_map_from_blacs_dist_scheduler(
-                mat_blacs, sched, atbasis_abf, atbasis_abf, ad_Wc);
-            for (auto &[pair, mat_ap] : pair_mat)
+            Rs.push_back(R);
+            mats.push_back(&mat_blacs);
+        }
+        std::vector<ap_p_map<matrix_m<Tin>>> pair_mats;
+        fill_ap_maps_batch_from_blacs_dist_scheduler(
+            pair_mats, mats, sched, atbasis_abf, atbasis_abf, ad_Wc);
+        for (std::size_t ir = 0; ir < Rs.size(); ++ir)
+        {
+            const auto &R = Rs[ir];
+            for (auto &[pair, mat_ap] : pair_mats[ir])
             {
                 const auto I = as_int(pair.first);
                 const auto J = as_int(pair.second);
@@ -1590,7 +1601,7 @@ static void prepare_dense_wc_libri(
                 tau_Wc_libri[tau][I][{J, {R.x, R.y, R.z}}] =
                     make_dense_wc_libri_tensor<Tout>(mat_ap, nabf_I, nabf_J);
             }
-            mat_blacs.clear();
+            pair_mats[ir].clear();
         }
         map_R_mat.clear();
         release_free_mem();

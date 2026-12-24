@@ -95,11 +95,13 @@ IndexScheduler::init_impl_(const ap_p_map<int> &map_IJ_proc,
     const auto &n_loc = ad.n_loc();
     global::profiler.stop("index_scheduler_ids_rc");
 
-    global::profiler.start("index_scheduler_compute_map", LIBRPA_VERBOSE_DEBUG); // most intensive part, not paralleized
-    // const auto n_avg = m * n / ad.nprocs();
-    // proc_ap_locid.reserve(n_avg);
-    // proc_ap_ipair.reserve(n_avg);
-    // proc_blacs_locid.reserve(n_avg);
+    global::profiler.start("index_scheduler_compute_map", LIBRPA_VERBOSE_DEBUG);
+    std::unordered_map<atpair_t, size_t, atpair_hash> pair_to_idx;
+    pair_to_idx.reserve(atpairs.size() * 2 + 1);
+    for (size_t idx = 0; idx < atpairs.size(); ++idx) pair_to_idx.emplace(atpairs[idx], idx);
+    ids_self_blacs_locid.clear();
+    ids_self_ap_ipair.clear();
+    ids_self_ap_locid.clear();
 
     size_t I, loi, J, loj;
     if (row_major)
@@ -118,7 +120,16 @@ IndexScheduler::init_impl_(const ap_p_map<int> &map_IJ_proc,
                 int pcol = col_procs_blacs[j];
                 const auto proc_blacs = ad.get_pnum(prow, pcol); // process that requires in BLACS context
                 if (myid != proc_ap && myid != proc_blacs) continue; // not related with me
-                if (myid == proc_ap && myid == proc_blacs) continue; // already on me, no need to communicate
+                if (myid == proc_ap && myid == proc_blacs)
+                {
+                    const auto ir = ir_blacs[i];
+                    const auto ic = ic_blacs[j];
+                    const auto nJ = atbasis_c.get_atom_nb(J);
+                    ids_self_blacs_locid.push_back(ir * n_loc + ic);
+                    ids_self_ap_ipair.push_back(pair_to_idx.at(IJ));
+                    ids_self_ap_locid.push_back(loi * nJ + loj);
+                    continue;
+                }
                 if (proc_blacs == myid) // need in BLACS context, to obtain from elsewhere
                 {
                     const auto &ir = ir_blacs[i];
@@ -127,8 +138,7 @@ IndexScheduler::init_impl_(const ap_p_map<int> &map_IJ_proc,
                 }
                 if (proc_ap == myid) // need in AP context, to obtain from elsewhere
                 {
-                    const size_t ipair = std::distance(atpairs.cbegin(), std::find(atpairs.cbegin(), atpairs.cend(), IJ));
-                    proc_ap_ipair[proc_blacs].push_back(ipair);
+                    proc_ap_ipair[proc_blacs].push_back(pair_to_idx.at(IJ));
                     const auto nJ = atbasis_c.get_atom_nb(J);
                     proc_ap_locid[proc_blacs].push_back(loi * nJ + loj);
                 }
@@ -151,7 +161,16 @@ IndexScheduler::init_impl_(const ap_p_map<int> &map_IJ_proc,
                 int prow = row_procs_blacs[i];
                 auto proc_blacs = ad.get_pnum(prow, pcol); // process that requires in BLACS context
                 if (myid != proc_ap && myid != proc_blacs) continue; // not related with me
-                if (myid == proc_ap && myid == proc_blacs) continue; // already on me, no need to communicate
+                if (myid == proc_ap && myid == proc_blacs)
+                {
+                    const auto ir = ir_blacs[i];
+                    const auto ic = ic_blacs[j];
+                    const auto nI = atbasis_r.get_atom_nb(I);
+                    ids_self_blacs_locid.push_back(ic * m_loc + ir);
+                    ids_self_ap_ipair.push_back(pair_to_idx.at(IJ));
+                    ids_self_ap_locid.push_back(loj * nI + loi);
+                    continue;
+                }
                 if (proc_blacs == myid) // contained here in BLACS context, required by elsewhere in AP context
                 {
                     const auto &ir = ir_blacs[i];
@@ -160,9 +179,8 @@ IndexScheduler::init_impl_(const ap_p_map<int> &map_IJ_proc,
                 }
                 if (proc_ap == myid) // contained here in AP context, required by elsewhere in BLACS context
                 {
-                    size_t ipair = std::distance(atpairs.cbegin(), std::find(atpairs.cbegin(), atpairs.cend(), IJ));
-                    proc_ap_ipair[proc_blacs].push_back(ipair);
-                    const auto nI = atbasis_c.get_atom_nb(I);
+                    proc_ap_ipair[proc_blacs].push_back(pair_to_idx.at(IJ));
+                    const auto nI = atbasis_r.get_atom_nb(I);
                     proc_ap_locid[proc_blacs].push_back(loj * nI + loi);
                 }
             }
@@ -302,6 +320,9 @@ IndexScheduler::reset()
     ids_ap_ipair.clear();
     ids_ap_locid.clear();
     ids_blacs_locid.clear();
+    ids_self_blacs_locid.clear();
+    ids_self_ap_ipair.clear();
+    ids_self_ap_locid.clear();
     disp_ap.clear();
     counts_ap.clear();
     disp_blacs.clear();

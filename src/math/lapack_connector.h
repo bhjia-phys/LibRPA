@@ -868,6 +868,22 @@ public:
         dsyev_(&jobz, &uplo, &n, a, &lda, w, work, &lwork, &info);
     }
 
+    static inline
+    void syevd_f(const char jobz, const char uplo, const int n, float *a,
+                 const int lda, float *w, float *work, const int lwork,
+                 int *iwork, const int liwork, int &info)
+    {
+        ssyevd_(&jobz, &uplo, &n, a, &lda, w, work, &lwork, iwork, &liwork, &info);
+    }
+
+    static inline
+    void syevd_f(const char jobz, const char uplo, const int n, double *a,
+                 const int lda, double *w, double *work, const int lwork,
+                 int *iwork, const int liwork, int &info)
+    {
+        dsyevd_(&jobz, &uplo, &n, a, &lda, w, work, &lwork, iwork, &liwork, &info);
+    }
+
     // eigenvector of hermitian matrix, row-major
     static inline
     void heev(const char &jobz, const char &uplo, const int &n,
@@ -912,6 +928,24 @@ public:
                 std::complex<double> *work, const int &lwork, double *rwork, int &info)
     {
         zheev_(&jobz, &uplo, &n, a, &lda, w, work, &lwork, rwork, &info);
+    }
+
+    static inline
+    void heevd_f(const char &jobz, const char &uplo, const int &n,
+                 std::complex<float> *a, const int &lda, float *w,
+                 std::complex<float> *work, const int &lwork, float *rwork,
+                 const int &lrwork, int *iwork, const int &liwork, int &info)
+    {
+        cheevd_(&jobz, &uplo, &n, a, &lda, w, work, &lwork, rwork, &lrwork, iwork, &liwork, &info);
+    }
+
+    static inline
+    void heevd_f(const char &jobz, const char &uplo, const int &n,
+                 std::complex<double> *a, const int &lda, double *w,
+                 std::complex<double> *work, const int &lwork, double *rwork,
+                 const int &lrwork, int *iwork, const int &liwork, int &info)
+    {
+        zheevd_(&jobz, &uplo, &n, a, &lda, w, work, &lwork, rwork, &lrwork, iwork, &liwork, &info);
     }
 
         // Peize Lin add 2018-06-12

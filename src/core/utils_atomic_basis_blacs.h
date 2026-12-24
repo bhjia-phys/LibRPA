@@ -35,6 +35,10 @@ public:
     std::vector<size_t> ids_ap_locid;
     // Local 1D indices in BLACS context to send when converting from BLACS to AP
     std::vector<size_t> ids_blacs_locid;
+    // Precomputed local self-copy mapping (myid == proc_ap == proc_blacs)
+    std::vector<size_t> ids_self_blacs_locid;
+    std::vector<size_t> ids_self_ap_ipair;
+    std::vector<size_t> ids_self_ap_locid;
 
     // Displacements and counts to send for AP->BLACS
     MPI_Count total_count_ap;
@@ -53,6 +57,9 @@ public:
           ids_ap_ipair(),
           ids_ap_locid(),
           ids_blacs_locid(),
+          ids_self_blacs_locid(),
+          ids_self_ap_ipair(),
+          ids_self_ap_locid(),
           total_count_ap(0),
           disp_ap(),
           counts_ap(),
