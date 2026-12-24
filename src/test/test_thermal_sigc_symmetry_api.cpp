@@ -156,7 +156,8 @@ std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = fal
     return result;
 }
 
-std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input)
+std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
+                             const char* static_basis = "fixed_reference")
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -289,6 +290,7 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input)
     input.vxc = vxc_views.data();
 
     auto task = h.create_qsgw_task(opts, controls);
+    librpa_set_qsgw_static_basis(task.get(), static_basis);
     librpa_prepare_qsgw_task(task.get());
     librpa_set_qsgw_input(task.get(), rank ? nullptr : &input);
     librpa_run_qsgw_task(task.get());
@@ -374,21 +376,27 @@ int main(int argc, char **argv)
                     std::cout << "THERMAL_SIGC_IBZ_VALUE i=" << i << " full=" << full[i]
                               << " ibz=" << ibz[i] << '\n';
         }
-        const auto qsgw_full = run_qsgw(device, 0, false);
-        const auto qsgw_ibz = run_qsgw(device, 7, true);
-        if (rank == 0)
+        for (const char* static_basis : {"fixed_reference", "live_eigenbasis"})
         {
-            double qsgw_error = 0.0;
-            if (qsgw_full.size() != qsgw_ibz.size() || qsgw_full.size() != 13) status = 1;
-            if (!status)
-                for (std::size_t i = 0; i < qsgw_full.size(); ++i)
-                {
-                    if (!std::isfinite(qsgw_ibz[i])) status = 1;
-                    qsgw_error = std::max(qsgw_error, std::abs(qsgw_full[i] - qsgw_ibz[i]));
-                }
-            if (qsgw_error > 1e-10) status = 1;
-            std::cout << "THERMAL_QSGW_IBZ_API device=" << device
-                      << " max_state_error=" << qsgw_error << " mu=" << qsgw_ibz[0] << '\n';
+            const auto qsgw_full = run_qsgw(device, 0, false, static_basis);
+            const auto qsgw_ibz = run_qsgw(device, 7, true, static_basis);
+            if (rank == 0)
+            {
+                double qsgw_error = 0.0;
+                if (qsgw_full.size() != qsgw_ibz.size() || qsgw_full.size() != 13) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < qsgw_full.size(); ++i)
+                    {
+                        if (!std::isfinite(qsgw_ibz[i])) status = 1;
+                        qsgw_error = std::max(qsgw_error, std::abs(qsgw_full[i] - qsgw_ibz[i]));
+                    }
+                if (qsgw_error > 1e-10) status = 1;
+                std::cout << (std::string(static_basis) == "live_eigenbasis"
+                                  ? "THERMAL_QSGW_IBZ_LIVE_API device="
+                                  : "THERMAL_QSGW_IBZ_API device=")
+                          << device << " max_state_error=" << qsgw_error << " mu=" << qsgw_ibz[0]
+                          << '\n';
+            }
         }
     }
     catch (const std::exception &error)

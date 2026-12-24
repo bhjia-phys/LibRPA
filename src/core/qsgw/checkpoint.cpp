@@ -18,6 +18,7 @@ constexpr std::uint32_t CHECKPOINT_BYTE_ORDER = 0x01020304;
 // will reject a projected checkpoint as an unsupported version.
 constexpr std::uint32_t SOC_SECTOR_PROJECTION = 1u << 16;
 constexpr std::uint32_t FERMI_DIRAC = 1u << 17;
+constexpr std::uint32_t LIVE_EIGENBASIS = 1u << 18;
 // ASCII format tags, not content hashes. Preserve the existing checkpoint bytes.
 constexpr std::uint32_t REFERENCE_VELOCITY_TAG = 0x48575631;  // HWV1
 constexpr std::uint32_t NATIVE_VELOCITY_TAG = 0x48575632;     // HWV2
@@ -603,7 +604,8 @@ void write_qsgw_checkpoint(const std::string& filename, const CheckpointContext&
     const auto encoded_version = version + (hartree ? (context.hartree_inner ? 300u : 200u) : 0u);
     const auto& fd = context.reference.get_fermi_dirac_reference();
     put(output, encoded_version | (context.soc_sector_projection ? SOC_SECTOR_PROJECTION : 0u) |
-                    (fd.enabled ? FERMI_DIRAC : 0u));
+                    (fd.enabled ? FERMI_DIRAC : 0u) |
+                    (context.live_eigenbasis ? LIVE_EIGENBASIS : 0u));
     put(output, CHECKPOINT_BYTE_ORDER);
     if (fd.enabled)
         visit_thermal_context(context, [&](auto value) { put(output, value); });
@@ -647,7 +649,9 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
     const auto& fd = context.reference.get_fermi_dirac_reference();
     if (bool(flags_and_version & FERMI_DIRAC) != fd.enabled)
         throw std::runtime_error("QSGW checkpoint occupation model differs from input");
-    const auto encoded_version = flags_and_version & ~(SOC_SECTOR_PROJECTION | FERMI_DIRAC);
+    const bool saved_live_eigenbasis = bool(flags_and_version & LIVE_EIGENBASIS);
+    const auto encoded_version =
+        flags_and_version & ~(SOC_SECTOR_PROJECTION | FERMI_DIRAC | LIVE_EIGENBASIS);
     if (encoded_version >= 100 && encoded_version < 200)
         throw std::runtime_error("QSGW checkpoint uses the previous direct-R Hartree path; start fresh");
     const bool hartree = encoded_version >= 200;
@@ -698,6 +702,14 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
     IterationSummary summary;
     summary.iteration = get<std::int32_t>(input);
     if (summary.iteration < 1) throw std::runtime_error("Invalid QSGW checkpoint iteration");
+    if (saved_live_eigenbasis != context.live_eigenbasis)
+    {
+        // Iteration 1 starts from the initial reference state (U = I), so a
+        // completed iteration-1 fixed-reference checkpoint is identical to a
+        // live-eigenbasis iteration-1 state and may continue under live_eigenbasis.
+        if (!(!saved_live_eigenbasis && context.live_eigenbasis && summary.iteration == 1))
+            throw std::runtime_error("QSGW checkpoint staticization basis differs from input");
+    }
     summary.maximum_eigenvalue_change_ev = get_real(input);
     summary.residual_l2_ha = get_real(input);
     summary.residual_max_ha = get_real(input);

@@ -41,6 +41,7 @@ struct CheckpointContext
     bool soc_sector_projection = false;
     const ThermalGWTransform* thermal_transform = nullptr;
     const TFGrids* thermal_response = nullptr;
+    bool live_eigenbasis = false;
 };
 
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,
