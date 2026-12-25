@@ -628,12 +628,14 @@ between outer iterations. Checkpoints tag this mode; a completed iteration-1
 `fixed_reference` checkpoint (whose entering state is the initial reference)
 may continue under `live_eigenbasis`, while iteration `> 1` mismatches are
 rejected. To remove the Mode B discontinuity when two distinct bands undergo
-an accidental near-degeneracy far from the Fermi level, `qsgw_smooth_degeneracy_ev`
+an accidental near-degeneracy in the valence/conduction spectrum, `qsgw_smooth_degeneracy_ev`
 (default `0.3` eV) smoothly blends the off-diagonal static potential with
-Gaussian weight $w = \exp(-((e_i - e_j)/\sigma)^2)$ between the mean-energy
-Hermitian continuation $H_{ij}((e_i + e_j)/2)$ and the Mode B zero-energy
-value ($w = 0$ for $|\Delta e| \ge 6\sigma$, leaving separated bands identical
-to pure Mode B; set `qsgw_smooth_degeneracy_ev = 0` for exact unsmoothed Mode B).
+weight $w = \exp(-((e_i - e_j)/\sigma)^2 - (\bar{e}/E_{\mathrm{win}})^8)$
+($\bar{e} = (e_i + e_j)/2$, $E_{\mathrm{win}} = 22\text{ eV}$) between the
+mean-energy Hermitian continuation $H_{ij}(\bar{e})$ and the Mode B zero-energy
+value ($w = 0$ for $|\Delta e| \ge 6\sigma$ or $|\bar{e}| \ge 34.1\text{ eV}$,
+leaving separated pairs and deep semi-core shells identical to pure Mode B;
+set `qsgw_smooth_degeneracy_ev = 0` for exact unsmoothed Mode B).
 
 After mixing and the cut actually selected by the task, but **before
 diagonalization**, the driver writes

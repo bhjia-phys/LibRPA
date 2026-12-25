@@ -168,6 +168,12 @@ void validate_contract(
         throw std::invalid_argument(
             "QSGW smooth degeneracy width must be finite and non-negative");
     }
+    if (!std::isfinite(settings.smooth_degeneracy_window_ha) ||
+        settings.smooth_degeneracy_window_ha < 0.0)
+    {
+        throw std::invalid_argument(
+            "QSGW smooth degeneracy window must be finite and non-negative");
+    }
 }
 
 double smooth_mode_b_weight(const double row_energy, const double column_energy,
@@ -178,7 +184,19 @@ double smooth_mode_b_weight(const double row_energy, const double column_energy,
         return 0.0;
     const double ratio = (row_energy - column_energy) / settings.smooth_degeneracy_width_ha;
     if (std::abs(ratio) >= 6.0) return 0.0;
-    const double weight = std::exp(-ratio * ratio);
+    double env_arg = 0.0;
+    if (settings.smooth_degeneracy_window_ha > 0.0)
+    {
+        const double mean_ratio =
+            std::abs(0.5 * (row_energy + column_energy)) / settings.smooth_degeneracy_window_ha;
+        if (mean_ratio >= 1.55) return 0.0;
+        const double r2 = mean_ratio * mean_ratio;
+        const double r4 = r2 * r2;
+        env_arg = r4 * r4;
+    }
+    const double total_arg = ratio * ratio + env_arg;
+    if (total_arg >= 36.0) return 0.0;
+    const double weight = std::exp(-total_arg);
     return weight <= 1.0e-14 ? 0.0 : weight;
 }
 

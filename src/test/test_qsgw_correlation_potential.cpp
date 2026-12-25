@@ -1044,8 +1044,14 @@ void test_smooth_mode_b_accidental_crossing_and_far_band_identity()
 
     // Unsmoothed Mode B jumps discontinuously by > 100 meV (> 0.004 Ha) across the 0.8 meV split.
     assert(std::abs(vc_unsmooth(0, 1) - vc_exact(0, 1)) > 0.004);
-    // Smooth Mode B stays continuous with exact degeneracy (< 1e-5 Ha) and Hermitian.
-    assert(std::abs(vc_smooth(0, 1) - vc_exact(0, 1)) < 1.0e-5);
+    // Smooth Mode B stays continuous with exact degeneracy (< 5e-5 Ha), matches the
+    // windowed blend formula, and stays Hermitian.
+    const double w_expected =
+        std::exp(-std::pow(split_ha / sigma_ha, 2) -
+                 std::pow(std::abs(e0) / smooth_cfg.smooth_degeneracy_window_ha, 8));
+    assert(std::abs(vc_smooth(0, 1) - vc_exact(0, 1)) < 5.0e-5);
+    assert_close(vc_smooth(0, 1),
+                 w_expected * vc_exact(0, 1) + (1.0 - w_expected) * vc_unsmooth(0, 1), 1.0e-6);
     assert(std::abs(vc_smooth(0, 0) - vc_exact(0, 0)) < 1.0e-3);
     assert(std::abs(vc_smooth(0, 1) - std::conj(vc_smooth(1, 0))) < 1.0e-14);
 
@@ -1124,13 +1130,17 @@ void test_smooth_mode_b_accidental_crossing_and_far_band_identity()
             else
             {
                 const double ratio = (em[i] - em[j]) / sigma_ha;
-                const double wt = std::abs(ratio) >= 6.0 ? 0.0 : std::exp(-ratio * ratio);
-                const auto target = wt * exact_ij(0.5 * (em[i] + em[j])) + (1.0 - wt) * exact_ij(0.0);
+                const double mean_e = 0.5 * (em[i] + em[j]);
+                const double mratio = std::abs(mean_e) / smooth_cfg.smooth_degeneracy_window_ha;
+                const double env = mratio >= 1.55 ? 36.0 : std::pow(mratio, 8);
+                const double arg = ratio * ratio + env;
+                const double wt = (std::abs(ratio) >= 6.0 || arg >= 36.0) ? 0.0 : std::exp(-arg);
+                const auto target = wt * exact_ij(mean_e) + (1.0 - wt) * exact_ij(0.0);
                 assert_close(vc_m(i, j), target, 1.0e-11);
             }
         }
 
-    // 4. Reject negative / NaN smooth_degeneracy_width_ha.
+    // 4. Reject negative / NaN smooth_degeneracy_width_ha and smooth_degeneracy_window_ha.
     for (double bad : {-1.0e-4, std::numeric_limits<double>::quiet_NaN()})
     {
         CorrelationPotentialSettings bad_cfg = smooth_cfg;
@@ -1139,7 +1149,25 @@ void test_smooth_mode_b_accidental_crossing_and_far_band_identity()
         try { (void)build_qsgw_correlation_potential(mf_exact, w, sigma_rot, 0, 0, bad_cfg); }
         catch (const std::invalid_argument&) { threw = true; }
         assert(threw);
+
+        CorrelationPotentialSettings bad_win = smooth_cfg;
+        bad_win.smooth_degeneracy_window_ha = bad;
+        threw = false;
+        try { (void)build_qsgw_correlation_potential(mf_exact, w, sigma_rot, 0, 0, bad_win); }
+        catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
     }
+
+    // 5. Deep semi-core near-degenerate pair (-38.55 eV, 5 meV split, mimics Mo 4p) stays
+    // bit-for-bit identical to pure E = 0 Mode B so off-diagonal Pade avoids Auger branch cuts.
+    MeanField mf_core(1, 1, 2, 2, 1);
+    mf_core.get_efermi() = 0.0;
+    mf_core.get_eigenvals()[0](0, 0) = -38.553 / ha2ev;
+    mf_core.get_eigenvals()[0](0, 1) = -38.548 / ha2ev;
+    const Matz vc_core_unsmooth = build_qsgw_correlation_potential(mf_core, w, sigma_rot, 0, 0, unsmooth_cfg);
+    const Matz vc_core_smooth = build_qsgw_correlation_potential(mf_core, w, sigma_rot, 0, 0, smooth_cfg);
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) assert(vc_core_smooth(i, j) == vc_core_unsmooth(i, j));
 }
 
 int main()

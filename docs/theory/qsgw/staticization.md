@@ -92,16 +92,20 @@ covariance across arbitrary band crossings and state hybridization. To make
 Mode B continuous across accidental near-degeneracies far from $E_F$ without
 introducing global Mode A continuation noise on separated bands,
 `qsgw_smooth_degeneracy_ev` ($\sigma$, default `0.3` eV) blends distinct-level
-off-diagonals using $w(\Delta e) = \exp(-((e_a - e_b)/\sigma)^2)$:
+off-diagonals using an energy-windowed Gaussian weight
+$w(\Delta e, \bar{e}) = \exp(-((e_a - e_b)/\sigma)^2 - (\bar{e}/E_{\mathrm{win}})^8)$
+($\bar{e} = (e_a + e_b)/2$, $E_{\mathrm{win}} = 22\text{ eV}$):
 
 $$
-V^{c,B,\mathrm{smooth}}_{ab} = w(\Delta e)\,H_{ab}\!\left(\frac{e_a+e_b}{2}\right)
-+ \bigl(1 - w(\Delta e)\bigr)\,V^{c,B}_{ab}(0),
+V^{c,B,\mathrm{smooth}}_{ab} = w(\Delta e, \bar{e})\,H_{ab}(\bar{e})
++ \bigl(1 - w(\Delta e, \bar{e})\bigr)\,V^{c,B}_{ab}(0),
 $$
 
-with $w$ clamped to zero for $|e_a - e_b| \ge 6\sigma$ (or $\sigma = 0$),
-leaving well-separated pairs bit-for-bit identical to pure Mode B while
-eliminating discontinuous jumps as $\Delta e \to 0$.
+with $w$ clamped to zero for $|e_a - e_b| \ge 6\sigma$, $|\bar{e}| \ge 1.55\,E_{\mathrm{win}}$
+($34.1\text{ eV}$), or $\sigma = 0$. This leaves well-separated pairs and deep
+semi-core shells (where real-axis Padé continuation enters the Auger branch cut)
+bit-for-bit identical to pure $E = 0$ Mode B while eliminating discontinuous jumps
+across valence and conduction accidental near-degeneracies.
 
 For a block pair, let $X_l$ denote the matrix of samples at $i\omega_l$.
 Independent rotations act by $X_l\mapsto U_a^\dagger X_l U_b$. Scalar
