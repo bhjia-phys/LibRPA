@@ -45,7 +45,7 @@ struct TaskContext
     // The API owner handles dense or k-BLACS wavefunctions and MPI ownership.
     std::function<std::vector<Matz>()> build_hartree_density;
 
-    std::function<void()> invalidate_compute_objects;
+    std::function<void(bool)> invalidate_compute_objects;
     std::function<void(int, int, int, int, int)> initialize_scf_dimension;
     std::function<void(const LibrpaOptions&)> initialize_tfgrids;
     std::function<void(const LibrpaOptions&, bool)> initialize_headwing;

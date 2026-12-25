@@ -38,6 +38,10 @@ class SigmaKBatch
     std::vector<int> diag_count_, diag_offset_;
     std::vector<Cell> cells_;
     Matz phases_;
+    const void *cached_bra_ptr_ = nullptr;
+    const void *cached_ket_ptr_ = nullptr;
+    std::vector<ComplexMatrix> bra_conj_;
+    std::vector<ComplexMatrix> ket_trans_;
 
     int start(int r) const { return (nk_ / ranks_) * r + std::min(nk_ % ranks_, r); }
     int count(int r) const { return start(r + 1) - start(r); }
@@ -227,22 +231,41 @@ class SigmaKBatch
                       gathered.data(), ao_.recv.data(), ao_.recv_at.data(), MPI_CXX_DOUBLE_COMPLEX,
                       comm_.comm);
         collective_all_stage(comm_, "Sigma projection at complete k points", [&] {
-            ComplexMatrix sigma(na_, na_);
-            for (int p = 0; p < mine; ++p)
+            if (cached_bra_ptr_ != &bra || static_cast<int>(bra_conj_.size()) != mine)
             {
-                const int k = start(rank_) + p;
-                for (int src = 0; src < ranks_; ++src)
-                    for (int i = 0; i < ao_.size[src]; ++i)
-                        sigma.c[ao_.index[ao_.offset[src] + i]] =
-                            gathered[ao_.recv_at[src] + p * ao_.size[src] + i];
-                // C is stored as (band,AO). Different spin components
-                // require conjugating only the bra, including for 01/10.
-                const auto result = conj(bra.at(k)) * sigma * transpose(ket.at(k), false);
-                for (int dst = 0; dst < ranks_; ++dst)
-                    for (int i = 0; i < ks_.size[dst]; ++i)
-                        projected[ks_.recv_at[dst] + p * ks_.size[dst] + i] =
-                            result.c[ks_.index[ks_.offset[dst] + i]];
-                for (int i = 0; i < nb_; ++i) diagonal[p * nb_ + i] = result(i, i);
+                bra_conj_.resize(mine);
+#pragma omp parallel for schedule(static) if (mine > 1)
+                for (int p = 0; p < mine; ++p)
+                    bra_conj_[p] = conj(bra.at(start(rank_) + p));
+                cached_bra_ptr_ = &bra;
+            }
+            if (cached_ket_ptr_ != &ket || static_cast<int>(ket_trans_.size()) != mine)
+            {
+                ket_trans_.resize(mine);
+#pragma omp parallel for schedule(static) if (mine > 1)
+                for (int p = 0; p < mine; ++p)
+                    ket_trans_[p] = transpose(ket.at(start(rank_) + p), false);
+                cached_ket_ptr_ = &ket;
+            }
+#pragma omp parallel if (mine > 1)
+            {
+                ComplexMatrix sigma(na_, na_);
+#pragma omp for schedule(static)
+                for (int p = 0; p < mine; ++p)
+                {
+                    for (int src = 0; src < ranks_; ++src)
+                        for (int i = 0; i < ao_.size[src]; ++i)
+                            sigma.c[ao_.index[ao_.offset[src] + i]] =
+                                gathered[ao_.recv_at[src] + p * ao_.size[src] + i];
+                    // C is stored as (band,AO). Different spin components
+                    // require conjugating only the bra, including for 01/10.
+                    const auto result = bra_conj_[p] * sigma * ket_trans_[p];
+                    for (int dst = 0; dst < ranks_; ++dst)
+                        for (int i = 0; i < ks_.size[dst]; ++i)
+                            projected[ks_.recv_at[dst] + p * ks_.size[dst] + i] =
+                                result.c[ks_.index[ks_.offset[dst] + i]];
+                    for (int i = 0; i < nb_; ++i) diagonal[p * nb_ + i] = result(i, i);
+                }
             }
         });
         MPI_Alltoallv(projected.data(), ks_.recv.data(), ks_.recv_at.data(), MPI_CXX_DOUBLE_COMPLEX,

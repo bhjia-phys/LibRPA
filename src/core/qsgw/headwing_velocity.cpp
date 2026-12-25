@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <exception>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -208,11 +211,53 @@ LocalizedVelocityResult solve_localized_velocity(const LocalizedMatrix& hamilton
                                                coefficients);
 }
 
+QsgwHamiltonianCache::~QsgwHamiltonianCache() = default;
+
+void QsgwHamiltonianCache::clear()
+{
+    reference_ptr = nullptr;
+    operators_ptr = nullptr;
+    n_spins = 0;
+    n_bands = 0;
+    nk = 0;
+    kpoints.clear();
+    centers_fractional.clear();
+    preserve_native = false;
+    has_centers = false;
+    reference_metric_residual = 0.0;
+    native_dft_reference_residual_ha = 0.0;
+    native_dft_hermiticity_residual_ha = 0.0;
+    overlap.clear();
+    dual.clear();
+    native_mesh.clear();
+    residues.clear();
+    center_row_groups.clear();
+    bvk_images.clear();
+    fft.reset();
+}
+
+static bool same_matrix3(const Matrix3& a, const Matrix3& b)
+{
+    return a.e11 == b.e11 && a.e12 == b.e12 && a.e13 == b.e13 &&
+           a.e21 == b.e21 && a.e22 == b.e22 && a.e23 == b.e23 &&
+           a.e31 == b.e31 && a.e32 == b.e32 && a.e33 == b.e33;
+}
+
+static bool same_vec3_list(const std::vector<Vector3_Order<double>>& a,
+                           const std::vector<Vector3_Order<double>>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].z != b[i].z) return false;
+    return true;
+}
+
 HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
     const MeanField& reference, const SpinKMatrixMap& current_hamiltonian,
     const HeadwingAoOperators& operators, const std::vector<Vector3_Order<double>>& kpoints,
     const Vector3_Order<int>& period, const Matrix3& lattice,
-    const std::vector<Vector3_Order<double>>& centers_fractional)
+    const std::vector<Vector3_Order<double>>& centers_fractional,
+    QsgwHamiltonianCache* cache)
 {
     const int n = reference.get_n_bands();
     const int nk = reference.get_n_kpoints();
@@ -225,66 +270,218 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
             "QSGW Hamiltonian reconstruction has inconsistent AO/reference dimensions");
     if (!centers_fractional.empty() && static_cast<int>(centers_fractional.size()) != n)
         throw std::invalid_argument("QSGW Hamiltonian reconstruction needs one center per AO row");
-    // All orbitals and spin components on one center must share image weights.
-    // Grouping avoids a geometric search for every individual matrix element.
-    // Vector3_Order<double> uses a tolerance comparator, unsuitable for exact
-    // grouping (and not a strict weak ordering for chains of near centers).
-    std::map<std::array<double, 3>, std::vector<int>> center_rows;
-    for (int row = 0; row < static_cast<int>(centers_fractional.size()); ++row)
-    {
-        const auto& center = centers_fractional[row];
-        if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
-            throw std::invalid_argument("QSGW AO centers must be finite");
-        center_rows[{center.x, center.y, center.z}].push_back(row);
-    }
     const bool preserve_native = !operators.native_dft_hamiltonian.empty();
     if (preserve_native &&
         static_cast<int>(operators.native_dft_hamiltonian.size()) != reference.get_n_spins())
         throw std::invalid_argument("QSGW native DFT Hamiltonian spin-channel count differs");
-    std::set<std::array<int, 3>> points;
-    for (const auto& k : kpoints)
+
+    const bool cache_hit =
+        cache != nullptr &&
+        cache->reference_ptr == &reference &&
+        cache->operators_ptr == &operators &&
+        cache->n_spins == reference.get_n_spins() &&
+        cache->n_bands == n &&
+        cache->nk == nk &&
+        cache->period == period &&
+        same_matrix3(cache->lattice, lattice) &&
+        same_vec3_list(cache->kpoints, kpoints) &&
+        same_vec3_list(cache->centers_fractional, centers_fractional) &&
+        cache->preserve_native == preserve_native &&
+        cache->has_centers == !centers_fractional.empty() &&
+        cache->fft != nullptr &&
+        static_cast<int>(cache->dual.size()) == reference.get_n_spins();
+
+    QsgwHamiltonianCache local_cache;
+    QsgwHamiltonianCache& state = cache ? *cache : local_cache;
+
+    if (!cache_hit)
     {
-        std::array<int, 3> index{};
-        const std::array<double, 3> fractional{k.x, k.y, k.z};
-        const std::array<int, 3> sizes{period.x, period.y, period.z};
-        for (int a = 0; a < 3; ++a)
+        state.clear();
+        // All orbitals and spin components on one center must share image weights.
+        // Grouping avoids a geometric search for every individual matrix element.
+        std::map<std::array<double, 3>, std::vector<int>> center_rows;
+        for (int row = 0; row < static_cast<int>(centers_fractional.size()); ++row)
         {
-            const double x = fractional[a] * sizes[a];
-            if (std::abs(x - std::round(x)) > 1e-6)
-                throw std::invalid_argument(
-                    "QSGW Hamiltonian reconstruction mesh is shifted or nonuniform");
-            index[a] = (static_cast<int>(std::llround(x)) % sizes[a] + sizes[a]) % sizes[a];
+            const auto& center = centers_fractional[row];
+            if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
+                throw std::invalid_argument("QSGW AO centers must be finite");
+            center_rows[{center.x, center.y, center.z}].push_back(row);
         }
-        if (!points.insert(index).second)
-            throw std::invalid_argument(
-                "QSGW Hamiltonian reconstruction mesh contains duplicate points");
+        std::set<std::array<int, 3>> points;
+        for (const auto& k : kpoints)
+        {
+            std::array<int, 3> index{};
+            const std::array<double, 3> fractional{k.x, k.y, k.z};
+            const std::array<int, 3> sizes{period.x, period.y, period.z};
+            for (int a = 0; a < 3; ++a)
+            {
+                const double x = fractional[a] * sizes[a];
+                if (std::abs(x - std::round(x)) > 1e-6)
+                    throw std::invalid_argument(
+                        "QSGW Hamiltonian reconstruction mesh is shifted or nonuniform");
+                index[a] = (static_cast<int>(std::llround(x)) % sizes[a] + sizes[a]) % sizes[a];
+            }
+            if (!points.insert(index).second)
+                throw std::invalid_argument(
+                    "QSGW Hamiltonian reconstruction mesh contains duplicate points");
+        }
+
+        const localized_operator::FourierSum metric_sum(operators.overlap, n);
+        state.overlap = forward_mesh(operators.overlap, kpoints, n);
+        if (state.overlap.empty())
+        {
+            state.overlap.resize(nk);
+#pragma omp parallel for schedule(static) if (nk > 1)
+            for (int ik = 0; ik < nk; ++ik)
+                state.overlap[ik] = metric_sum.evaluate(kpoints[ik], lattice);
+        }
+        for (auto& matrix : state.overlap) matrix = complete_hermitian_upper(matrix);
+
+        state.dual.resize(reference.get_n_spins());
+        if (preserve_native) state.native_mesh.resize(reference.get_n_spins());
+
+        for (int spin = 0; spin < reference.get_n_spins(); ++spin)
+        {
+            std::optional<localized_operator::FourierSum> native_sum;
+            std::vector<Matz> native_k;
+            if (preserve_native)
+            {
+                const auto& native = operators.native_dft_hamiltonian[spin];
+                native_sum.emplace(native, n);
+                if (native.empty())
+                    throw std::invalid_argument("QSGW native DFT Hamiltonian has an empty spin model");
+                state.native_dft_hermiticity_residual_ha = std::max(
+                    state.native_dft_hermiticity_residual_ha, localized_hermiticity_error(native, n));
+                if (state.native_dft_hermiticity_residual_ha > 1e-9)
+                    throw std::runtime_error("QSGW native DFT Hamiltonian violates H(R)=H(-R)^dagger");
+                native_k = forward_mesh(native, kpoints, n);
+                if (native_k.empty())
+                {
+                    native_k.resize(nk);
+#pragma omp parallel for schedule(static) if (nk > 1)
+                    for (int ik = 0; ik < nk; ++ik)
+                        native_k[ik] = native_sum->evaluate(kpoints[ik], lattice);
+                }
+            }
+            state.dual[spin].resize(nk);
+            std::vector<double> metric_errs(nk, 0.0);
+            std::vector<double> native_errs(nk, 0.0);
+            std::exception_ptr first_err;
+            int failed = 0;
+#pragma omp parallel for schedule(static) if (nk > 1)
+            for (int ik = 0; ik < nk; ++ik)
+            {
+                int stop = 0;
+#pragma omp atomic read
+                stop = failed;
+                if (stop) continue;
+                try
+                {
+                    const Matz u = ket_coefficients(reference, spin, ik);
+                    const double merr = metric_error(u, state.overlap[ik]);
+                    metric_errs[ik] = merr;
+                    if (merr > 1e-6)
+                        throw std::runtime_error(
+                            "QSGW Hamiltonian reconstruction reference metric exceeds tolerance");
+                    const Matz su = state.overlap[ik] * u;
+                    const Matz metric = transpose(u, true) * su;
+                    Matz metric_inverse = metric.copy();
+                    metric_inverse.swap_to_row_major();
+                    std::vector<int> pivots(n);
+                    std::vector<cplxdb> work(n);
+                    int info = 0;
+                    LapackConnector::getrf(n, n, metric_inverse.ptr(), n, pivots.data(), info);
+                    if (info != 0) throw std::runtime_error("QSGW reference metric factorization failed");
+                    LapackConnector::getri(n, metric_inverse.ptr(), n, pivots.data(), work.data(), n, info);
+                    if (info != 0) throw std::runtime_error("QSGW reference metric inversion failed");
+                    state.dual[spin][ik] = su * metric_inverse;
+                    if (preserve_native)
+                    {
+                        Matz frame_error = transpose(u, true) * native_k[ik] * u;
+                        for (int band = 0; band < n; ++band)
+                            frame_error(band, band) -= reference.get_eigenvals().at(spin)(ik, band);
+                        native_errs[ik] = maximum_entry(frame_error);
+                    }
+                }
+                catch (...)
+                {
+#pragma omp critical(qsgw_hr_cache_err)
+                    {
+                        if (!first_err) first_err = std::current_exception();
+                    }
+#pragma omp atomic write
+                    failed = 1;
+                }
+            }
+            if (first_err) std::rethrow_exception(first_err);
+            for (int ik = 0; ik < nk; ++ik)
+            {
+                state.reference_metric_residual = std::max(state.reference_metric_residual, metric_errs[ik]);
+                state.native_dft_reference_residual_ha =
+                    std::max(state.native_dft_reference_residual_ha, native_errs[ik]);
+            }
+            if (preserve_native) state.native_mesh[spin] = std::move(native_k);
+        }
+        if (state.native_dft_reference_residual_ha > 1e-4 / HA2EV)
+            throw std::runtime_error(
+                "QSGW native DFT Hamiltonian does not match the immutable reference on the mesh");
+
+        state.residues.reserve(nk);
+        for (int ix = 0; ix < period.x; ++ix)
+            for (int iy = 0; iy < period.y; ++iy)
+                for (int iz = 0; iz < period.z; ++iz)
+                    state.residues.emplace_back(ix, iy, iz);
+        state.fft = std::make_shared<SpatialFFT>(
+            SpatialFFT::Kind::q_to_r, period.to_array(), Matrix3::IDENTITY, kpoints);
+
+        if (!center_rows.empty())
+        {
+            std::vector<Vector3_Order<double>> centers_unique;
+            centers_unique.reserve(center_rows.size());
+            state.center_row_groups.reserve(center_rows.size());
+            for (auto& [coord, rows] : center_rows)
+            {
+                centers_unique.emplace_back(coord[0], coord[1], coord[2]);
+                state.center_row_groups.push_back(std::move(rows));
+            }
+            const std::size_t ng = centers_unique.size();
+            state.bvk_images.resize(nk);
+#pragma omp parallel for schedule(static) if (nk > 1)
+            for (int i = 0; i < nk; ++i)
+            {
+                auto& table = state.bvk_images[i];
+                table.resize(ng * ng);
+                for (std::size_t fi = 0; fi < ng; ++fi)
+                    for (std::size_t ti = 0; ti < ng; ++ti)
+                        table[fi * ng + ti] = find_nearest_bvk_cells(
+                            centers_unique[fi], centers_unique[ti], state.residues[i], period, lattice);
+            }
+        }
+
+        state.reference_ptr = &reference;
+        state.operators_ptr = &operators;
+        state.n_spins = reference.get_n_spins();
+        state.n_bands = n;
+        state.nk = nk;
+        state.period = period;
+        state.lattice = lattice;
+        state.kpoints = kpoints;
+        state.centers_fractional = centers_fractional;
+        state.preserve_native = preserve_native;
+        state.has_centers = !centers_fractional.empty();
     }
 
-    const localized_operator::FourierSum metric_sum(operators.overlap, n);
-    auto overlap = forward_mesh(operators.overlap, kpoints, n);
-    if (overlap.empty())
-        for (const auto& k : kpoints) overlap.push_back(metric_sum.evaluate(k, lattice));
-    for (auto& matrix : overlap) matrix = complete_hermitian_upper(matrix);
     HamiltonianReconstructionResult result;
+    result.reference_metric_residual = state.reference_metric_residual;
+    result.native_dft_reference_residual_ha = state.native_dft_reference_residual_ha;
+    result.native_dft_hermiticity_residual_ha = state.native_dft_hermiticity_residual_ha;
     result.hamiltonian.resize(reference.get_n_spins());
     for (int spin = 0; spin < reference.get_n_spins(); ++spin)
     {
-        std::vector<Matz> h;
-        std::vector<Matz> correction;
         auto& hr = result.hamiltonian[spin];
-        std::optional<localized_operator::FourierSum> native_sum;
-        std::vector<Matz> native_mesh;
         if (preserve_native)
         {
             const auto& native = operators.native_dft_hamiltonian[spin];
-            native_sum.emplace(native, n);
-            if (native.empty())
-                throw std::invalid_argument("QSGW native DFT Hamiltonian has an empty spin model");
-            result.native_dft_hermiticity_residual_ha = std::max(
-                result.native_dft_hermiticity_residual_ha, localized_hermiticity_error(native, n));
-            if (result.native_dft_hermiticity_residual_ha > 1e-9)
-                throw std::runtime_error("QSGW native DFT Hamiltonian violates H(R)=H(-R)^dagger");
-            native_mesh = forward_mesh(native, kpoints, n);
             // Matz has shared ordinary-copy storage: own every output block.
             for (const auto& [r, block] : native)
             {
@@ -293,84 +490,50 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
                 hr.emplace(r, std::move(owned));
             }
         }
+        std::vector<Matz> h(nk);
+        std::vector<Matz> correction(nk);
+        const auto& spin_h_map = current_hamiltonian.at(spin);
+#pragma omp parallel for schedule(static) if (nk > 1)
         for (int ik = 0; ik < nk; ++ik)
         {
-            const Matz u = ket_coefficients(reference, spin, ik);
-            result.reference_metric_residual =
-                std::max(result.reference_metric_residual, metric_error(u, overlap[ik]));
-            if (result.reference_metric_residual > 1e-6)
-                throw std::runtime_error(
-                    "QSGW Hamiltonian reconstruction reference metric exceeds tolerance");
-            const Matz su = overlap[ik] * u;
-            // The exported C need only satisfy the metric gate, not C^dagger S C = I
-            // exactly. S C h C^dagger S would project back as M h M, amplifying
-            // small export errors by high eigenvalues. Use the dual frame so
-            // C^dagger H_AO C = h even at finite input precision. Invert the
-            // near-identity metric instead of the potentially ill-conditioned C.
-            const Matz metric = transpose(u, true) * su;
-            Matz metric_inverse = metric.copy();
-            metric_inverse.swap_to_row_major();
-            std::vector<int> pivots(n);
-            std::vector<cplxdb> work(n);
-            int info = 0;
-            LapackConnector::getrf(n, n, metric_inverse.ptr(), n, pivots.data(), info);
-            if (info != 0) throw std::runtime_error("QSGW reference metric factorization failed");
-            LapackConnector::getri(n, metric_inverse.ptr(), n, pivots.data(), work.data(), n, info);
-            if (info != 0) throw std::runtime_error("QSGW reference metric inversion failed");
-            const Matz dual = su * metric_inverse;
-            h.push_back(dual * current_hamiltonian.at(spin).at(ik) * transpose(dual, true));
+            const auto& dual = state.dual[spin][ik];
+            h[ik] = dual * spin_h_map.at(ik) * transpose(dual, true);
             if (preserve_native)
-            {
-                const Matz native = native_mesh.empty()
-                    ? native_sum->evaluate(kpoints[ik], lattice) : native_mesh[ik];
-                Matz frame_error = transpose(u, true) * native * u;
-                for (int band = 0; band < n; ++band)
-                    frame_error(band, band) -= reference.get_eigenvals().at(spin)(ik, band);
-                result.native_dft_reference_residual_ha =
-                    std::max(result.native_dft_reference_residual_ha, maximum_entry(frame_error));
-                correction.push_back(h.back() - native);
-            }
+                correction[ik] = h[ik] - state.native_mesh[spin][ik];
         }
-        if (result.native_dft_reference_residual_ha > 1e-4 / HA2EV)
-            throw std::runtime_error(
-                "QSGW native DFT Hamiltonian does not match the immutable reference on the mesh");
-        native_mesh.clear();
+
         // Keep h(k) for the independent forward check. The native correction
         // is disposable, so its blocks can be transformed in place.
-        std::vector<Vector3_Order<int>> residues;
         std::vector<SpatialFFT::QSource> src;
         std::vector<cplxdb*> dst;
-        for (int ix = 0; ix < period.x; ++ix)
-            for (int iy = 0; iy < period.y; ++iy)
-                for (int iz = 0; iz < period.z; ++iz)
-                    residues.emplace_back(ix, iy, iz);
+        src.reserve(nk);
+        dst.reserve(nk);
         for (int ik = 0; ik < nk; ++ik)
         {
             Matz &input = preserve_native ? correction[ik] : h[ik];
             input.swap_to_row_major();
             src.push_back({input.ptr(), false});
-            if (!preserve_native) correction.push_back(zero_matrix(n));
+            if (!preserve_native) correction[ik] = zero_matrix(n);
             dst.push_back(correction[ik].ptr());
         }
-        SpatialFFT fft(SpatialFFT::Kind::q_to_r, period.to_array(), Matrix3::IDENTITY, kpoints);
-        fft.q_to_r(residues, src, dst, h.front().size());
+        state.fft->q_to_r(state.residues, src, dst, h.front().size());
+        const std::size_t ng = state.center_row_groups.size();
         for (int i = 0; i < nk; ++i)
         {
-            const Vector3_Order<int> &r0 = residues[i];
-            const std::vector<int> xs = images(r0.x, period.x);
-            const std::vector<int> ys = images(r0.y, period.y);
-            const std::vector<int> zs = images(r0.z, period.z);
+            const Vector3_Order<int> &r0 = state.residues[i];
             Matz &block = correction[i];
-            if (!center_rows.empty())
+            if (ng > 0)
             {
-                for (const auto& [from, rows] : center_rows)
-                    for (const auto& [to, cols] : center_rows)
+                const auto& table = state.bvk_images[i];
+                for (std::size_t fi = 0; fi < ng; ++fi)
+                {
+                    const auto& rows = state.center_row_groups[fi];
+                    for (std::size_t ti = 0; ti < ng; ++ti)
                     {
-                        const auto images = find_nearest_bvk_cells(
-                            {from[0], from[1], from[2]}, {to[0], to[1], to[2]},
-                            r0, period, lattice);
-                        const double weight = 1.0 / images.size();
-                        for (const auto& r : images)
+                        const auto& cols = state.center_row_groups[ti];
+                        const auto& imgs = table[fi * ng + ti];
+                        const double weight = 1.0 / imgs.size();
+                        for (const auto& r : imgs)
                         {
                             auto found = hr.find(r);
                             if (found == hr.end()) found = hr.emplace(r, zero_matrix(n)).first;
@@ -379,8 +542,12 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
                                     found->second(row, col) += weight * block(row, col);
                         }
                     }
+                }
                 continue;
             }
+            const std::vector<int> xs = images(r0.x, period.x);
+            const std::vector<int> ys = images(r0.y, period.y);
+            const std::vector<int> zs = images(r0.z, period.z);
             block *= 1. / (xs.size() * ys.size() * zs.size());
             for (const int x : xs)
                 for (const int y : ys)
@@ -398,13 +565,17 @@ HamiltonianReconstructionResult reconstruct_qsgw_hamiltonian(
         correction.clear();
         const localized_operator::FourierSum roundtrip(hr, n);
         const auto recovered = forward_mesh(hr, kpoints, n);
+        std::vector<double> rt_errs(nk, 0.0);
+#pragma omp parallel for schedule(static) if (nk > 1)
         for (int ik = 0; ik < nk; ++ik)
         {
             const Matz reconstructed = recovered.empty()
                 ? roundtrip.evaluate(kpoints[ik], lattice) : recovered[ik];
-            result.fourier_roundtrip_residual_ha = std::max(result.fourier_roundtrip_residual_ha,
-                                                            maximum_entry(reconstructed - h[ik]));
+            rt_errs[ik] = maximum_entry(reconstructed - h[ik]);
         }
+        for (int ik = 0; ik < nk; ++ik)
+            result.fourier_roundtrip_residual_ha =
+                std::max(result.fourier_roundtrip_residual_ha, rt_errs[ik]);
     }
     if (result.reference_metric_residual > 1e-6 || result.fourier_roundtrip_residual_ha > 1e-9)
     {
@@ -422,16 +593,90 @@ void share_live_velocity(LiveVelocityResult& result, const MpiCommHandler& comm)
 {
     // A single owner supplies all components in the same live eigenframe.
     if (comm.nprocs == 1) return;
+    const int nprocs = comm.nprocs;
+    const int myid = comm.myid;
+    constexpr std::size_t kMaxAllgatherBytes = 128ULL << 20;
     for (auto& spin : result.velocity)
-        for (std::size_t k = 0; k < spin.size(); ++k)
-            for (auto& matrix : spin[k])
-                comm.bcast_large(matrix.c, matrix.size, static_cast<int>(k % comm.nprocs));
-    for (double* value : {&result.reference_metric_residual, &result.live_metric_residual,
-                          &result.hamiltonian_frame_residual_ha, &result.fourier_roundtrip_residual_ha,
-                          &result.native_dft_reference_residual_ha,
-                          &result.native_dft_hermiticity_residual_ha,
-                          &result.velocity_upper_diagonal_imaginary_ha_bohr})
-        comm.allreduce(MPI_IN_PLACE, value, 1, MPI_MAX);
+    {
+        const int nk = static_cast<int>(spin.size());
+        if (nk == 0 || spin[0].empty()) continue;
+        const std::size_t mat_elems = static_cast<std::size_t>(spin[0][0].size);
+        const std::size_t k_elems = 3 * mat_elems;
+        if (k_elems == 0) continue;
+        const std::size_t max_k_by_int =
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) / k_elems;
+        const std::size_t max_k_by_mem =
+            std::max<std::size_t>(1, kMaxAllgatherBytes / (k_elems * sizeof(cplxdb)));
+        const int k_chunk = static_cast<int>(
+            std::max<std::size_t>(1, std::min<std::size_t>({static_cast<std::size_t>(nk), max_k_by_int, max_k_by_mem})));
+
+        if (k_elems > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        {
+            for (int k = 0; k < nk; ++k)
+                for (auto& matrix : spin[k])
+                    comm.bcast_large(matrix.c, matrix.size, k % nprocs);
+            continue;
+        }
+
+        for (int kb = 0; kb < nk; kb += k_chunk)
+        {
+            const int ke = std::min(nk, kb + k_chunk);
+            std::vector<int> recvcounts(nprocs, 0);
+            std::vector<int> displs(nprocs, 0);
+            std::vector<std::vector<int>> ks_by_rank(nprocs);
+            for (int k = kb; k < ke; ++k) ks_by_rank[k % nprocs].push_back(k);
+            int total_recv = 0;
+            for (int r = 0; r < nprocs; ++r)
+            {
+                displs[r] = total_recv;
+                recvcounts[r] = static_cast<int>(ks_by_rank[r].size() * k_elems);
+                total_recv += recvcounts[r];
+            }
+            const auto& my_ks = ks_by_rank[myid];
+            std::vector<cplxdb> sendbuf(std::max<std::size_t>(1, my_ks.size() * k_elems));
+            for (std::size_t idx = 0; idx < my_ks.size(); ++idx)
+            {
+                const int k = my_ks[idx];
+                cplxdb* dst = sendbuf.data() + idx * k_elems;
+                for (int a = 0; a < 3; ++a)
+                    std::memcpy(dst + a * mat_elems, spin[k][a].c, mat_elems * sizeof(cplxdb));
+            }
+            std::vector<cplxdb> recvbuf(std::max<int>(1, total_recv));
+            MPI_Allgatherv(sendbuf.data(), recvcounts[myid], MPI_CXX_DOUBLE_COMPLEX,
+                           recvbuf.data(), recvcounts.data(), displs.data(),
+                           MPI_CXX_DOUBLE_COMPLEX, comm.comm);
+            for (int r = 0; r < nprocs; ++r)
+            {
+                if (r == myid) continue;
+                const auto& r_ks = ks_by_rank[r];
+                const cplxdb* base = recvbuf.data() + displs[r];
+                for (std::size_t idx = 0; idx < r_ks.size(); ++idx)
+                {
+                    const int k = r_ks[idx];
+                    const cplxdb* src = base + idx * k_elems;
+                    for (int a = 0; a < 3; ++a)
+                        std::memcpy(spin[k][a].c, src + a * mat_elems, mat_elems * sizeof(cplxdb));
+                }
+            }
+        }
+    }
+    double residuals[7] = {
+        result.reference_metric_residual,
+        result.live_metric_residual,
+        result.hamiltonian_frame_residual_ha,
+        result.fourier_roundtrip_residual_ha,
+        result.native_dft_reference_residual_ha,
+        result.native_dft_hermiticity_residual_ha,
+        result.velocity_upper_diagonal_imaginary_ha_bohr,
+    };
+    comm.allreduce(MPI_IN_PLACE, residuals, 7, MPI_MAX);
+    result.reference_metric_residual = residuals[0];
+    result.live_metric_residual = residuals[1];
+    result.hamiltonian_frame_residual_ha = residuals[2];
+    result.fourier_roundtrip_residual_ha = residuals[3];
+    result.native_dft_reference_residual_ha = residuals[4];
+    result.native_dft_hermiticity_residual_ha = residuals[5];
+    result.velocity_upper_diagonal_imaginary_ha_bohr = residuals[6];
 }
 
 LiveVelocityResult compute_live_headwing_velocity(
@@ -439,7 +684,7 @@ LiveVelocityResult compute_live_headwing_velocity(
     const SpinKMatrixMap& current_hamiltonian, const HeadwingAoOperators& operators,
     const std::vector<Vector3_Order<double>>& kpoints, const Vector3_Order<int>& period,
     const Matrix3& lattice, HamiltonianReconstructionResult* prepared,
-    const MpiCommHandler* owners)
+    const MpiCommHandler* owners, VelocityOperatorCache* operator_cache)
 {
     const int n = reference.get_n_bands();
     const int nk = reference.get_n_kpoints();
@@ -459,6 +704,24 @@ LiveVelocityResult compute_live_headwing_velocity(
     result.native_dft_reference_residual_ha = reconstruction.native_dft_reference_residual_ha;
     result.native_dft_hermiticity_residual_ha = reconstruction.native_dft_hermiticity_residual_ha;
     result.velocity.resize(reference.get_n_spins());
+
+    std::vector<int> owned_ks;
+    owned_ks.reserve(nk);
+    for (int ik = 0; ik < nk; ++ik)
+        if (!owners || ik % owners->nprocs == owners->myid) owned_ks.push_back(ik);
+
+    if (operator_cache &&
+        (operator_cache->operators_ptr != &operators || operator_cache->dimension != n ||
+         !same_matrix3(operator_cache->lattice, lattice) ||
+         !same_vec3_list(operator_cache->kpoints, kpoints)))
+    {
+        operator_cache->clear();
+        operator_cache->operators_ptr = &operators;
+        operator_cache->dimension = n;
+        operator_cache->lattice = lattice;
+        operator_cache->kpoints = kpoints;
+    }
+
     for (int spin = 0; spin < reference.get_n_spins(); ++spin)
     {
         const auto& hr = result.hamiltonian[spin];
@@ -466,29 +729,97 @@ LiveVelocityResult compute_live_headwing_velocity(
         result.velocity[spin].resize(nk);
         for (int ik = 0; ik < nk; ++ik)
         {
-            if (owners && ik % owners->nprocs != owners->myid)
+            result.velocity[spin][ik].reserve(3);
+            for (int a = 0; a < 3; ++a) result.velocity[spin][ik].emplace_back(n, n);
+        }
+
+        // Populate missing invariant S(k)/dS(k)/r(k) entries in parallel once per owned k.
+        if (operator_cache)
+        {
+            std::vector<int> missing_ks;
+            for (int ik : owned_ks)
+                if (!operator_cache->by_k.count(ik)) missing_ks.push_back(ik);
+            if (!missing_ks.empty())
             {
-                for (int a = 0; a < 3; ++a) result.velocity[spin][ik].emplace_back(n, n);
-                continue;
+                std::vector<CachedKOperators> built(missing_ks.size());
+                std::exception_ptr err;
+                int failed = 0;
+#pragma omp parallel for schedule(static) if (missing_ks.size() > 1)
+                for (int idx = 0; idx < static_cast<int>(missing_ks.size()); ++idx)
+                {
+                    int stop = 0;
+#pragma omp atomic read
+                    stop = failed;
+                    if (stop) continue;
+                    try
+                    {
+                        built[idx] = plan.evaluate_invariant_operators(kpoints[missing_ks[idx]]);
+                    }
+                    catch (...)
+                    {
+#pragma omp critical(qsgw_vel_cache_err)
+                        {
+                            if (!err) err = std::current_exception();
+                        }
+#pragma omp atomic write
+                        failed = 1;
+                    }
+                }
+                if (err) std::rethrow_exception(err);
+                for (std::size_t idx = 0; idx < missing_ks.size(); ++idx)
+                    operator_cache->by_k.emplace(missing_ks[idx], std::move(built[idx]));
             }
-            const Matz u = ket_coefficients(live, spin, ik);
-            std::vector<double> eigenvalues(n);
-            for (int i = 0; i < n; ++i) eigenvalues[i] = live.get_eigenvals().at(spin)(ik, i);
-            const auto projected = plan.project(kpoints[ik], eigenvalues, u);
-            result.live_metric_residual =
-                std::max(result.live_metric_residual, projected.metric_residual);
-            result.hamiltonian_frame_residual_ha = std::max(
-                result.hamiltonian_frame_residual_ha, projected.hamiltonian_frame_residual_ha);
+        }
+
+        std::vector<double> live_m_err(owned_ks.size(), 0.0);
+        std::vector<double> h_frame_err(owned_ks.size(), 0.0);
+        std::vector<double> v_imag_err(owned_ks.size(), 0.0);
+        std::exception_ptr proj_err;
+        int proj_failed = 0;
+#pragma omp parallel for schedule(static) if (owned_ks.size() > 1)
+        for (int idx = 0; idx < static_cast<int>(owned_ks.size()); ++idx)
+        {
+            int stop = 0;
+#pragma omp atomic read
+            stop = proj_failed;
+            if (stop) continue;
+            try
+            {
+                const int ik = owned_ks[idx];
+                const Matz u = ket_coefficients(live, spin, ik);
+                std::vector<double> eigenvalues(n);
+                for (int i = 0; i < n; ++i) eigenvalues[i] = live.get_eigenvals().at(spin)(ik, i);
+                const CachedKOperators* cached =
+                    operator_cache ? &operator_cache->by_k.at(ik) : nullptr;
+                const auto projected = plan.project(kpoints[ik], eigenvalues, u, cached);
+                live_m_err[idx] = projected.metric_residual;
+                h_frame_err[idx] = projected.hamiltonian_frame_residual_ha;
+                v_imag_err[idx] = projected.velocity_upper_diagonal_imaginary_ha_bohr;
+                for (int a = 0; a < 3; ++a)
+                {
+                    auto& v = result.velocity[spin][ik][a];
+                    for (int i = 0; i < n; ++i)
+                        for (int j = 0; j < n; ++j) v(i, j) = projected.velocity_ha_bohr[a](i, j);
+                }
+            }
+            catch (...)
+            {
+#pragma omp critical(qsgw_vel_proj_err)
+                {
+                    if (!proj_err) proj_err = std::current_exception();
+                }
+#pragma omp atomic write
+                proj_failed = 1;
+            }
+        }
+        if (proj_err) std::rethrow_exception(proj_err);
+        for (std::size_t idx = 0; idx < owned_ks.size(); ++idx)
+        {
+            result.live_metric_residual = std::max(result.live_metric_residual, live_m_err[idx]);
+            result.hamiltonian_frame_residual_ha =
+                std::max(result.hamiltonian_frame_residual_ha, h_frame_err[idx]);
             result.velocity_upper_diagonal_imaginary_ha_bohr =
-                std::max(result.velocity_upper_diagonal_imaginary_ha_bohr,
-                         projected.velocity_upper_diagonal_imaginary_ha_bohr);
-            for (int a = 0; a < 3; ++a)
-            {
-                ComplexMatrix v(n, n);
-                for (int i = 0; i < n; ++i)
-                    for (int j = 0; j < n; ++j) v(i, j) = projected.velocity_ha_bohr[a](i, j);
-                result.velocity[spin][ik].push_back(std::move(v));
-            }
+                std::max(result.velocity_upper_diagonal_imaginary_ha_bohr, v_imag_err[idx]);
         }
     }
     if (result.reference_metric_residual > 1e-6 || result.live_metric_residual > 1e-6 ||

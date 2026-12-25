@@ -312,6 +312,125 @@ int check(const BlacsCtxtHandler &grid, int nq, int groups, bool gpu, bool ddla_
                   << " oversized=" << oversized << " rejected=" << rejected << '\n';
     return allocation_stage;
 }
+
+void test_qparallel_coulomb_cache(const BlacsCtxtHandler &grid, int nq, int groups,
+                                  bool gpu, bool ddla_cpu, bool shared_coulomb)
+{
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({4., 0., 0., 0., 5., 0., 0., 0., 6.});
+    std::vector<double> points;
+    for (int q = 0; q != nq; ++q)
+        points.insert(points.end(), {TWO_PI * q / (4. * nq), 0., 0.});
+    pbc.set_kgrids_kvec(nq, 1, 1, points);
+    std::vector<int> mapping(nq);
+    for (int q = 0; q != nq; ++q) mapping[q] = q;
+    pbc.set_kq_mapping(mapping);
+    constexpr int naux = 3;
+    AtomicBasis wfc({2}), aux({static_cast<std::size_t>(naux)});
+    MeanField mf(1, nq, 2, 2);
+    TFGrids times(6);
+    times.generate_minimax(1., 8.);
+    SymmetryContext symmetry;
+    KPointBlacsParallelContext kctx(
+        KPointBlacsProcessShape(groups, grid.nprocs / groups, true), grid.comm(), nq);
+    ArrayDesc wd(kctx.blacs_h), ad(grid);
+    wd.init(2, 2, 1, 1, 0, 0);
+    ad.init(naux, naux, 1, 1, 0, 0);
+
+    atpair_k_cplx_mat_t veps, vwc;
+    for (int iq = 0; iq != nq; ++iq)
+    {
+        const auto q = pbc.klist_coul.at(iq);
+        if (grid.myid == 0)
+        {
+            auto a = std::make_shared<ComplexMatrix>(naux, naux);
+            auto b = std::make_shared<ComplexMatrix>(naux, naux);
+            for (int i = 0; i != naux; ++i)
+            {
+                (*a)(i, i) = 2. + i + iq;
+                (*b)(i, i) = 1. + i + iq;
+            }
+            veps[0][0][q] = a;
+            vwc[0][0][q] = b;
+        }
+    }
+    const auto &vwc_ref = shared_coulomb ? veps : vwc;
+    const auto make_chi = [&](double scale)
+    {
+        Chi0 chi(mf, wfc, aux, pbc, symmetry, times, kctx, wd, true, false);
+        Chi0QMap response;
+        for (int iq = 0; iq != nq; ++iq)
+        {
+            const auto q = pbc.klist_coul.at(iq);
+            for (int f = 0; f != static_cast<int>(times.get_freq_nodes().size()); ++f)
+                if (grid.myid == iq % grid.nprocs)
+                {
+                    auto &block = response[times.get_freq_nodes()[f]][q][0][0];
+                    block.create(naux, naux);
+                    const auto dense = dense_response(iq, f, naux);
+                    for (int j = 0; j != naux; ++j)
+                        for (int i = 0; i != naux; ++i) block(i, j) = scale * dense(i, j);
+                }
+        }
+        chi.swap_chi0_q(response);
+        return chi;
+    };
+
+    WcCoulombSqrtCache cache;
+    auto chi1 = make_chi(1.0);
+    const auto wc1 = compute_Wc_freq_q(
+        chi1, veps, vwc_ref, 0., false, 0, {}, nullptr, grid, ad, false, ".",
+        gpu, "scalapack", gpu || ddla_cpu ? "ddla" : "scalapack", &cache).complex_q;
+    std::size_t total_misses1 = 0, total_hits1 = 0;
+    grid.comm_h().allreduce(&cache.misses, &total_misses1, 1, MPI_SUM);
+    grid.comm_h().allreduce(&cache.hits, &total_hits1, 1, MPI_SUM);
+    assert(total_misses1 > 0 && total_hits1 == 0);
+
+    auto chi2_cached = make_chi(0.7);
+    const auto wc2_cached = compute_Wc_freq_q(
+        chi2_cached, veps, vwc_ref, 0., false, 0, {}, nullptr, grid, ad, false, ".",
+        gpu, "scalapack", gpu || ddla_cpu ? "ddla" : "scalapack", &cache).complex_q;
+    std::size_t total_misses2 = 0, total_hits2 = 0;
+    grid.comm_h().allreduce(&cache.misses, &total_misses2, 1, MPI_SUM);
+    grid.comm_h().allreduce(&cache.hits, &total_hits2, 1, MPI_SUM);
+    assert(total_hits2 > 0 && total_misses2 == total_misses1);
+
+    auto chi2_uncached = make_chi(0.7);
+    const auto wc2_uncached = compute_Wc_freq_q(
+        chi2_uncached, veps, vwc_ref, 0., false, 0, {}, nullptr, grid, ad, false, ".",
+        gpu, "scalapack", gpu || ddla_cpu ? "ddla" : "scalapack", nullptr).complex_q;
+    for (const auto &f : times.get_freq_nodes())
+        for (int iq = 0; iq != nq; ++iq)
+        {
+            const auto &a = wc2_cached.at(f).at(pbc.klist_coul[iq]);
+            const auto &b = wc2_uncached.at(f).at(pbc.klist_coul[iq]);
+            for (int j = 0; j != ad.n_loc(); ++j)
+                for (int i = 0; i != ad.m_loc(); ++i)
+                    assert(std::abs(a(i, j) - b(i, j)) < 1.e-13);
+        }
+
+    // Changing threshold must invalidate and rebuild cleanly without stale entries.
+    auto chi3 = make_chi(0.7);
+    const auto wc3 = compute_Wc_freq_q(
+        chi3, veps, vwc_ref, 1.e-6, false, 0, {}, nullptr, grid, ad, false, ".",
+        gpu, "scalapack", gpu || ddla_cpu ? "ddla" : "scalapack", &cache).complex_q;
+    std::size_t total_misses3 = 0;
+    grid.comm_h().allreduce(&cache.misses, &total_misses3, 1, MPI_SUM);
+    assert(total_misses3 > total_misses2);
+    for (const auto &f : times.get_freq_nodes())
+        for (int iq = 0; iq != nq; ++iq)
+        {
+            const auto &a = wc3.at(f).at(pbc.klist_coul[iq]);
+            const auto &b = wc2_uncached.at(f).at(pbc.klist_coul[iq]);
+            for (int j = 0; j != ad.n_loc(); ++j)
+                for (int i = 0; i != ad.m_loc(); ++i)
+                    assert(std::abs(a(i, j) - b(i, j)) < 1.e-13);
+        }
+    (void)wc1;
+    if (grid.myid == 0)
+        std::cout << "WC_QPARALLEL_CACHE_PASS nq=" << nq << " groups=" << groups
+                  << " shared=" << shared_coulomb << '\n';
+}
 }
 
 int main(int argc, char **argv)
@@ -384,6 +503,13 @@ int main(int argc, char **argv)
                 check(grid, 3, 2, gpu, cpu, true, false, false, interleaved, false, 0, true);
             }
             global::dev_opts.use_wc_q_batch = false;
+        }
+        if (!preparation_only)
+        {
+            for (bool shared : {false, true})
+                test_qparallel_coulomb_cache(grid, 5, grid.nprocs >= 2 ? 2 : 1, gpu, cpu, shared);
+            if (grid.nprocs == 4)
+                test_qparallel_coulomb_cache(grid, 5, 4, gpu, cpu, true);
         }
         if (grid.nprocs == 4 && !gpu && !cpu)
             for (bool interleaved : {false, true})

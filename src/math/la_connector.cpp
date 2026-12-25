@@ -2,6 +2,8 @@
 
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <type_traits>
 
 #include "../utils/profiler.h"
@@ -66,7 +68,8 @@ matrix_m<HostScalar> power_hemat_la_impl(
     {
         global::profiler.start(label, LIBRPA_VERBOSE_DEBUG);
         W[0] = ad_A.is_src() ? librpa_int::get_real(A_local(0, 0)) : T(0);
-        MPI_Allreduce(MPI_IN_PLACE, W, 1, mpi_datatype<T>::value, MPI_SUM, ad_A.comm());
+        if (ad_A.nprocs() > 1)
+            MPI_Allreduce(MPI_IN_PLACE, W, 1, mpi_datatype<T>::value, MPI_SUM, ad_A.comm());
         n_filtered = W[0] < threshold ? 1 : 0;
         const T powered = weight(W[0], 0);
         auto scaled = Z_local.copy();
@@ -89,6 +92,12 @@ matrix_m<HostScalar> power_hemat_la_impl(
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
     const auto handle = ad_A.ddla_handle();
     gpu = method == "ddla" ? ddla::ddlaGetBackend(handle) == ddla::DdlaBackend::GPU : use_gpu;
+    if (gpu && method == "scalapack")
+    {
+        const char* gpu_eig_env = std::getenv("LIBRPA_GPU_POWER_EIGENSOLVER");
+        if (!(gpu_eig_env && std::string_view(gpu_eig_env) == "0"))
+            method = "ddla";
+    }
     gpu_solver = gpu && method != "scalapack";
     if (gpu && (ddla::ddlaGetBackend(handle) != ddla::DdlaBackend::GPU ||
                 ad_Z.ddla_handle() != handle))

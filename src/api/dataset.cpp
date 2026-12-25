@@ -225,6 +225,7 @@ Dataset::Dataset(MPI_Comm comm, const bool input_blacs_matloc_row_major)
 
 void Dataset::free()
 {
+    wc_coulomb_cache.invalidate();
     finalize_comm_blacs_coul();
     desc_wfc_kb.reset_handler();
     desc_wfc_kb_full.reset_handler();
@@ -234,9 +235,19 @@ void Dataset::free()
     scfk_blacs_ctxt.finalize();
 }
 
-void Dataset::invalidate_compute_objects()
+void Dataset::invalidate_compute_objects(bool keep_symmetry)
 {
-    symmetry_context.clear();
+    if (!keep_symmetry)
+    {
+        symmetry_context.clear();
+        symmetry_shell_rotations_built = false;
+        symmetry_lmax_built = -1;
+        symmetry_kpoints_built = 0;
+        symmetry_nspins_built = 0;
+        symmetry_nspinor_built = 0;
+        symmetry_spin_ops_explicit_built = false;
+        symmetry_n_symops_built = 0;
+    }
     // p_headwing.reset();
     // The native head/wing full-BZ frame was differentiated from the same inputs
     // these compute objects depend on, and `make_analytic_headwing` selects it on
@@ -532,6 +543,7 @@ void Dataset::redistribute_coulomb_blacs2ap()
     sched.init(this->atpairs_unique_all, this->basis_aux, this->basis_aux, desc_abf, false);
     std::vector<std::pair<std::map<Vector3_Order<double>, Matz> &, atpair_k_cplx_mat_t &>>
         vq_src_dst_pair{{vq_redist, vq}, {vq_cut_redist, vq_cut}};
+    wc_coulomb_cache.invalidate();
     // both bare and cut coulomb
     for (auto &[vq_src, vq_dst]: vq_src_dst_pair)
     {

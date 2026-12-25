@@ -118,6 +118,21 @@ extern "C" {
                 std::complex<double> *a, const int *lda, double *w,
                 std::complex<double> *work, const int *lwork, double *rwork, int *info);
 
+    void ssyevd_(const char *jobz, const char *uplo, const int *n, float *a,
+                 const int *lda, float *w, float *work, const int *lwork,
+                 int *iwork, const int *liwork, int *info);
+    void dsyevd_(const char *jobz, const char *uplo, const int *n, double *a,
+                 const int *lda, double *w, double *work, const int *lwork,
+                 int *iwork, const int *liwork, int *info);
+    void cheevd_(const char *jobz, const char *uplo, const int *n,
+                 std::complex<float> *a, const int *lda, float *w,
+                 std::complex<float> *work, const int *lwork, float *rwork,
+                 const int *lrwork, int *iwork, const int *liwork, int *info);
+    void zheevd_(const char *jobz, const char *uplo, const int *n,
+                 std::complex<double> *a, const int *lda, double *w,
+                 std::complex<double> *work, const int *lwork, double *rwork,
+                 const int *lrwork, int *iwork, const int *liwork, int *info);
+
 // computes the solution to a complex system of linear equations A * X = B
     void sgesv_(const int *n, const int *nrhs, float *A, const int *lda,
                 const int *ipiv, float *B, const int* ldb, int* info);

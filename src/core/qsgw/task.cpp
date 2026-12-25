@@ -23,6 +23,7 @@
 #include "../../utils/constants.h"
 #include "../../utils/ordered_text.h"
 #include "../../utils/profiler.h"
+#include "../../utils/utils_mem.h"
 #include "../gw_qp.h"
 #include "../soc_sector_projection.h"
 #include "band_remap.h"
@@ -689,7 +690,7 @@ void Task::prepare()
                 ibz_reference = dataset->mf;
             });
         const auto& full = expanded_reference->meanfield;
-        dataset->invalidate_compute_objects();
+        dataset->invalidate_compute_objects(false);
         dataset->mf = MeanField{};
         dataset->initialize_scf_dimension(full.get_n_spins(), full.get_n_kpoints(),
                                     full.get_n_bands(), full.get_n_aos(), full.get_n_spinor());
@@ -730,9 +731,6 @@ void Task::prepare()
             dataset->comm_h, "QSGW Hartree geometry and Fourier convention",
             [&]
             {
-                if (enabled(opts.use_2d_dielectric))
-                    throw LIBRPA_INVALID_ARGUMENT(
-                        "QSGW Hartree requires a bare three-dimensional Coulomb metric");
                 if (dataset->basis_convention.bloch_ratom != 0)
                     throw LIBRPA_INVALID_ARGUMENT(
                         "QSGW Hartree requires the native RI translation convention and "
@@ -828,8 +826,13 @@ void Task::run()
     // of a multi-k mesh must not enter the single-k supercell branch.
     const bool single_kpoint =
         reference.get_n_kpoints() == 1 && dataset->pbc.get_n_cells_bvk() == 1;
-    const std::string effective_mixer = single_kpoint ? controls_.qsgw_mixer : "none";
-    const double mixing_beta = effective_mixer == "linear" ? controls_.qsgw_mixing_beta : 1.0;
+    const std::string effective_mixer =
+        controls_.qsgw_mixer == "pulay"
+            ? "pulay"
+            : (single_kpoint ? controls_.qsgw_mixer : "none");
+    const double mixing_beta =
+        (effective_mixer == "linear" || effective_mixer == "pulay") ? controls_.qsgw_mixing_beta
+                                                                    : 1.0;
     if (dataset->comm_h.is_root())
         lib_printf(
             "QSGW mixing from SCF input: loaded_kpoints=%d mesh=%dx%dx%d requested=%s effective=%s "
@@ -1035,11 +1038,21 @@ void Task::run()
     HartreeGrid delta_hartree_ao, delta_hartree_path;
     double density_delta_frobenius = 0.0;
     const bool inner = controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner;
+    if (controls_.qsgw_update_hartree)
+    {
+        collective_all_stage(dataset->comm_h, "QSGW Hartree reference validation",
+                             [&]
+                             {
+                                 validate_vxc_reference_meanfield(reference);
+                                 if (compute_band && dataset->comm_h.is_root())
+                                     validate_vxc_reference_meanfield(*band_reference);
+                             });
+    }
     int owner_density = 0;
     if (inner && dataset->comm_h.nprocs > 1)
     {
         const char* option = std::getenv("LIBRPA_HARTREE_K_OWNER");
-        const int request = option && option[0] == '1' && !option[1];
+        const int request = !(option && option[0] == '0' && !option[1]);
         dataset->comm_h.allreduce(&request, &owner_density, 1, MPI_MIN);
         if (owner_density && dataset->comm_h.is_root())
             lib_printf("QSGW Hartree: k-owner density, synchronize accepted eigenpairs only\n");
@@ -1072,11 +1085,11 @@ void Task::run()
     const auto install_hartree = [&](HartreeGrid mesh)
     {
         delta_hartree_ao = std::move(mesh);
-        delta_hartree = project_hartree(delta_hartree_ao, reference);
+        delta_hartree = project_hartree(delta_hartree_ao, reference, false);
         if (compute_band)
         {
             delta_hartree_path = band_field(delta_hartree_ao);
-            delta_hartree_band = project_hartree(delta_hartree_path, *band_reference);
+            delta_hartree_band = project_hartree(delta_hartree_path, *band_reference, false);
         }
     };
     const auto report_hartree = [&](int state, const char* phase)
@@ -1137,33 +1150,45 @@ void Task::run()
                             row(out, "summary", 0, 0, 0.0);
                             if (offset == 0)
                             {
-                                const auto write = [&](const char* kind, const auto& block)
+                                if (controls_.qsgw_write_iteration_matrices)
                                 {
-                                    utils::ordered_text_rows(block.nr(), block.nc(),
-                                        [&](std::ostream& line, int i)
-                                        {
-                                            line << std::scientific << std::setprecision(17);
-                                            for (int j = 0; j != block.nc(); ++j)
-                                                row(line, kind, i + 1, j + 1, block(i, j));
-                                        },
-                                        [&](const std::string& text) { out << text; });
-                                };
-                                write("ao", ao);
-                                write("ks", matrix);
+                                    const auto write = [&](const char* kind, const auto& block)
+                                    {
+                                        utils::ordered_text_rows(block.nr(), block.nc(),
+                                            [&](std::ostream& line, int i)
+                                            {
+                                                line << std::scientific << std::setprecision(17);
+                                                for (int j = 0; j != block.nc(); ++j)
+                                                    row(line, kind, i + 1, j + 1, block(i, j));
+                                            },
+                                            [&](const std::string& text) { out << text; });
+                                    };
+                                    write("ao", ao);
+                                    write("ks", matrix);
+                                }
                             }
                             else
                                 for (int i = 0; i != matrix.nr(); ++i)
                                     row(out, "ks_diagonal", i + 1, i + 1, matrix(i, i));
-                            // Append complete k blocks in their original order. Keep the callback
-                            // payload bounded independently of the number of k points.
-                            output_text(OutputKind::Hartree, out.str(), state, 0, true);
-                            out.str("");
-                            out.clear();
+                            // Flush periodically so the callback payload stays bounded without
+                            // opening/closing the file per k-point in summary-only mode.
+                            if (controls_.qsgw_write_iteration_matrices || out.tellp() >= (4 << 20))
+                            {
+                                output_text(OutputKind::Hartree, out.str(), state, 0, true);
+                                out.str("");
+                                out.clear();
+                            }
                         }
                 };
                 write_channel("grid", 0, delta_hartree);
                 if (compute_band)
                     write_channel("band", reference.get_n_kpoints(), delta_hartree_band);
+                if (out.tellp() > 0)
+                {
+                    output_text(OutputKind::Hartree, out.str(), state, 0, true);
+                    out.str("");
+                    out.clear();
+                }
                 if (controls_.qsgw_write_iteration_matrices)
                 {
                     const std::string component = std::string("delta_vh_") + phase;
@@ -1267,6 +1292,8 @@ void Task::run()
     // Consume it once, before any live update. Never recycle a previous state.
     std::optional<HamiltonianReconstructionResult> exported_hr;
     int exported_state = -1;
+    QsgwHamiltonianCache hr_cache;
+    VelocityOperatorCache vel_cache;
     const auto export_hamiltonian = [&](const int iteration, const SpinKMatrixMap& hamiltonian)
     {
         if (!controls_.qsgw_export_hamiltonian_for_pyatb) return;
@@ -1277,7 +1304,7 @@ void Task::run()
             {
                 auto exported = reconstruct_qsgw_hamiltonian(
                     reference, hamiltonian, *ao_operators, dataset->pbc.kfrac_list,
-                    dataset->pbc.period, dataset->pbc.latvec, ao_centers_fractional);
+                    dataset->pbc.period, dataset->pbc.latvec, ao_centers_fractional, &hr_cache);
                 for (int spin = 0; spin < reference.get_n_spins(); ++spin)
                 {
                     output_hamiltonian(OutputKind::Hamiltonian, exported.hamiltonian.at(spin),
@@ -1374,7 +1401,8 @@ void Task::run()
                     else
                         hr = reconstruct_qsgw_hamiltonian(reference, entering, *ao_operators,
                                                          dataset->pbc.kfrac_list, dataset->pbc.period,
-                                                         dataset->pbc.latvec, ao_centers_fractional);
+                                                         dataset->pbc.latvec, ao_centers_fractional,
+                                                         &hr_cache);
                     exported_hr.reset();
                 });
                 for (auto& blocks : hr.hamiltonian)
@@ -1383,7 +1411,7 @@ void Task::run()
                 {
                     live_velocity.emplace(compute_live_headwing_velocity(
                         reference, dataset->mf, entering, *ao_operators, dataset->pbc.kfrac_list,
-                        dataset->pbc.period, dataset->pbc.latvec, &hr, &comm));
+                        dataset->pbc.period, dataset->pbc.latvec, &hr, &comm, &vel_cache));
                 });
                 auto& velocity = *live_velocity;
                 share_live_velocity(velocity, comm);
@@ -1466,18 +1494,38 @@ void Task::run()
                 });
         }
     };
+    HartreeKernel hartree_kernel;
+    if (inner && opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+    {
+        const auto& aux =
+            enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
+        hartree_kernel = prepare_qsgw_hartree(
+            dataset->basis_wfc, aux, *input_.hartree_cs_raw, *input_.hartree_coulomb_q0,
+            dataset->pbc, dataset->comm_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+    }
     if (controls_.qsgw_update_hartree)
     {
-        auto mesh = evaluate_hartree({}, dataset->build_hartree_density());
+        // Once the packed Hartree plan is prepared (or on non-root ranks that never
+        // serialize checkpoints or run the root-only LibRI fallback), release raw Cs.
+        if (!dataset->comm_h.is_root() ||
+            (hartree_kernel && controls_.qsgw_checkpoint_file == "none"))
+        {
+            input_.hartree_cs_raw.reset();
+            release_free_mem();
+        }
+        auto mesh = evaluate_hartree(hartree_kernel, dataset->build_hartree_density());
         collective_root_stage(dataset->comm_h, "QSGW entering Hartree projection",
                               [&] { install_hartree(std::move(mesh)); });
     }
+    FixedBasisPulayMixer pulay_mixer(mixing_beta);
     for (int iteration = starting_iteration + 1; iteration <= controls_.qsgw_max_iter; ++iteration)
     {
         completed_iterations = iteration;
         const EigenvalueSnapshot previous = eigenvalue_snapshot(dataset->mf);
-        report_hartree(iteration - 1, "entering");
-        dataset->invalidate_compute_objects();
+        if (controls_.qsgw_write_iteration_matrices || iteration == starting_iteration + 1)
+            report_hartree(iteration - 1, "entering");
+        // Geometry, k-mesh, and basis shells are invariant across outer QSGW iterations.
+        dataset->invalidate_compute_objects(true);
         profiler.start("qsgw_prepare_optical");
         // Invalidation clears the context. The previous update already checked
         // the entering electronic state, except on initial entry or restart.
@@ -1627,10 +1675,68 @@ void Task::run()
                 const auto residual = measure_spin_k_hamiltonian_residual(raw, current_hamiltonian);
                 residual_l2 = residual.l2;
                 residual_max = residual.maximum;
-                mixed_hamiltonian = mix_spin_k_hamiltonian(current_hamiltonian, raw, mixing_beta);
-                if (compute_band)
-                    mixed_band_hamiltonian =
-                        mix_spin_k_hamiltonian(current_band_hamiltonian, raw_band, mixing_beta);
+                if (effective_mixer == "pulay")
+                {
+                    if (controls_.qsgw_update_hartree && inner)
+                    {
+                        const auto subtract_map = [](const SpinKMatrixMap& a, const SpinKMatrixMap& b)
+                        {
+                            SpinKMatrixMap out;
+                            for (const auto& [s, by_k] : a)
+                                for (const auto& [k, m] : by_k)
+                                {
+                                    const auto& bm = b.at(s).at(k);
+                                    Matz diff(m.nr(), m.nc(), m.major());
+                                    for (int r = 0; r < m.nr(); ++r)
+                                        for (int c = 0; c < m.nc(); ++c)
+                                            diff(r, c) = m(r, c) - bm(r, c);
+                                    out[s][k] = std::move(diff);
+                                }
+                            return out;
+                        };
+                        const auto add_map = [](SpinKMatrixMap& a, const SpinKMatrixMap& b)
+                        {
+                            for (auto& [s, by_k] : a)
+                                for (auto& [k, m] : by_k)
+                                {
+                                    const auto& bm = b.at(s).at(k);
+                                    for (int r = 0; r < m.nr(); ++r)
+                                        for (int c = 0; c < m.nc(); ++c) m(r, c) += bm(r, c);
+                                }
+                        };
+                        const auto in_xc = subtract_map(current_hamiltonian, delta_hartree);
+                        const auto raw_xc = subtract_map(raw, delta_hartree);
+                        SpinKMatrixMap in_band_xc, raw_band_xc;
+                        if (compute_band)
+                        {
+                            in_band_xc = subtract_map(current_band_hamiltonian, delta_hartree_band);
+                            raw_band_xc = subtract_map(raw_band, delta_hartree_band);
+                        }
+                        mixed_hamiltonian = pulay_mixer.advance(
+                            in_xc, raw_xc,
+                            compute_band ? &in_band_xc : nullptr,
+                            compute_band ? &raw_band_xc : nullptr,
+                            compute_band ? &mixed_band_hamiltonian : nullptr);
+                        add_map(mixed_hamiltonian, delta_hartree);
+                        if (compute_band) add_map(mixed_band_hamiltonian, delta_hartree_band);
+                    }
+                    else
+                    {
+                        mixed_hamiltonian = pulay_mixer.advance(
+                            current_hamiltonian, raw,
+                            compute_band ? &current_band_hamiltonian : nullptr,
+                            compute_band ? &raw_band : nullptr,
+                            compute_band ? &mixed_band_hamiltonian : nullptr);
+                    }
+                }
+                else
+                {
+                    mixed_hamiltonian =
+                        mix_spin_k_hamiltonian(current_hamiltonian, raw, mixing_beta);
+                    if (compute_band)
+                        mixed_band_hamiltonian =
+                            mix_spin_k_hamiltonian(current_band_hamiltonian, raw_band, mixing_beta);
+                }
                 if (apply_cut)
                 {
                     mixed_hamiltonian = apply_hamiltonian_cut(
@@ -1672,15 +1778,6 @@ void Task::run()
         if (inner && apply_cut)
             collective_root_stage(dataset->comm_h, "QSGW frozen cut",
                                   [&] { frozen.emplace(dataset->mf); });
-        HartreeKernel kernel;
-        if (inner && opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
-        {
-            const auto& aux =
-                enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
-            kernel = prepare_qsgw_hartree(dataset->basis_wfc, aux, *input_.hartree_cs_raw,
-                                          *input_.hartree_coulomb_q0, dataset->pbc, dataset->comm_h,
-                                          opts.use_gpu == LIBRPA_SWITCH_ON);
-        }
         HartreeMixer mixer;
         HartreeGrid trial = delta_hartree_ao;
         auto trial_ks = delta_hartree;
@@ -1710,7 +1807,7 @@ void Task::run()
             if (!controls_.qsgw_update_hartree) break;
             const double build_start = MPI_Wtime();
             if (!owner_density) density = dataset->build_hartree_density();
-            auto mesh = evaluate_hartree(kernel, std::move(density));
+            auto mesh = evaluate_hartree(hartree_kernel, std::move(density));
             const double build_end = MPI_Wtime();
             int accepted = 0;
             double error_ev = 0;
@@ -1728,7 +1825,7 @@ void Task::run()
                     {
                         // Test the uncut fixed-basis residual, including the path.
                         // Only a trial close on the mesh needs a path transform.
-                        const auto candidate = project_hartree(mesh, reference);
+                        const auto candidate = project_hartree(mesh, reference, false);
                         error_ev = std::max(
                             error_ev,
                             HA2EV *
@@ -1739,8 +1836,8 @@ void Task::run()
                         {
                             path = band_field(mesh);
                             const auto path_trial = band_field(trial);
-                            candidate_band = project_hartree(path, *band_reference);
-                            trial_band = project_hartree(path_trial, *band_reference);
+                            candidate_band = project_hartree(path, *band_reference, false);
+                            trial_band = project_hartree(path_trial, *band_reference, false);
                             error_ev = std::max({error_ev, HA2EV * hartree_error(path_trial, path),
                                                  HA2EV * measure_spin_k_hamiltonian_residual(
                                                              candidate_band, trial_band)
@@ -1766,14 +1863,14 @@ void Task::run()
             dataset->comm_h.bcast(&accepted, 1, 0);
             const bool advance = !accepted && step < controls_.qsgw_hartree_max_iter;
             if (advance && owner_density)
-                trial_ks = project_hartree_root(trial, reference, dataset->comm_h);
+                trial_ks = project_hartree_root(trial, reference, dataset->comm_h, false);
             collective_root_stage(
                 dataset->comm_h, "QSGW Hartree trial replacement",
                 [&]
                 {
                     if (advance)
                     {
-                        if (!owner_density) trial_ks = project_hartree(trial, reference);
+                        if (!owner_density) trial_ks = project_hartree(trial, reference, false);
                         mixed_hamiltonian =
                             replace_hartree(fixed, delta_hartree, trial_ks, reference_hamiltonian,
                                             frozen ? *frozen : reference, cut_options);

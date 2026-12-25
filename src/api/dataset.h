@@ -8,6 +8,7 @@
 #include "../core/atomic_basis.h"
 #include "../core/chi0.h"
 #include "../core/dielecmodel.h"
+#include "../core/epsilon.h"
 #include "../core/exx.h"
 #include "../core/geometry.h"
 #include "../core/gw.h"
@@ -61,6 +62,13 @@ private:
     bool eigvecs_kpara_temporary_ = false;
     bool band_eigvecs_kpara_2d_redistributed_;
 public:
+    bool symmetry_shell_rotations_built = false;
+    int symmetry_lmax_built = -1;
+    std::size_t symmetry_kpoints_built = 0;
+    int symmetry_nspins_built = 0;
+    int symmetry_nspinor_built = 0;
+    bool symmetry_spin_ops_explicit_built = false;
+    std::size_t symmetry_n_symops_built = 0;
     /* Member variables */
     // Environment control
     // Global MPI communicators and BLACS context handlers
@@ -176,6 +184,8 @@ public:
     int vq_lbcol = -1, vq_ubcol = -1;
     std::map<Vector3_Order<double>, Matz> vq_block_loc;
     std::map<Vector3_Order<double>, Matz> vq_cut_block_loc;
+    //! Reusable per-q bare/truncated Coulomb sqrt factorization cache across QSGW updates
+    WcCoulombSqrtCache wc_coulomb_cache;
     // Macroscopic dielectric functions at imaginary frequencies
     // Only used for head correction of GW calculation
     std::vector<double> epsmacs_imagfreq;
@@ -246,7 +256,7 @@ public:
     //! such a frame starts on a handler that may carry one.
     void invalidate_native_headwing_frame();
 
-    void invalidate_compute_objects();
+    void invalidate_compute_objects(bool keep_symmetry = false);
 
     /* Disable copy */
     Dataset(const Dataset &) = delete;

@@ -9,7 +9,7 @@ DevOptions::DevOptions() :
     use_chi0_q_batch(false),
     use_wc_q_batch(false),
     use_gpu_q_batch(std::nullopt),
-    use_real_dense_gw_wc(false),
+    use_real_dense_gw_wc(true),
     use_mixed_type_ddla(false)
 {}
 

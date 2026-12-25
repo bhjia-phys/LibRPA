@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <map>
@@ -13,9 +14,11 @@
 #include <numeric>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <valarray>
 
+#include "../interface/blas_lapack/blas_lapack.h"
 #include "../math/fitting.h"
 #include "../math/interpolate.h"
 #include "../math/lebedev_laikov.h"
@@ -127,6 +130,7 @@ static bool solve_dielectric_system_impl(T* epsilon, T* rhs,
     const int n = desc.m(), nrhs = rhs_desc.n();
     const std::size_t count = desc.m_loc() == 0 ? 0 : std::size_t(desc.lld()) * desc.n_loc();
     const auto collective_info = [&](int info) {
+        if (desc.nprocs() == 1) return info;
         int local[2] = {info < 0 ? -info : 0, info > 0 ? info : 0}, status[2]{};
         MPI_Allreduce(local, status, 2, MPI_INT, MPI_MAX, desc.comm());
         return status[0] ? -status[0] : status[1];
@@ -3145,6 +3149,463 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
     const auto &fd_reference = meanfield_df.get_fermi_dirac_reference();
     const double full_bz_kpoint_weight = 1.0 / static_cast<double>(nk);
 
+    const char *fast_env = std::getenv("LIBRPA_HEADWING_FAST_FULL_BZ");
+    const bool allow_fast_full_bz =
+        !debug && !fd_reference.enabled && !(fast_env && std::string_view(fast_env) == "0") &&
+        n_abf > 0 && n_basis > 0 && n_states > 0 && nk > 0 && !this->omega.empty() &&
+        (!use_kblacs ||
+         (wing_blacs_h.nprocs == 1 && desc_wfc_kblacs_->m_loc() == n_basis &&
+          desc_wfc_kblacs_->n_loc() == n_states && desc_wfc_kblacs_->lld() == n_basis));
+
+    if (allow_fast_full_bz)
+    {
+        const int n_soc = meanfield_df.get_n_spinor();
+        const bool use_soc_wing = n_soc > 1;
+        const std::size_t n_ch = this->omega.size() * 3;
+        const std::size_t n_ao2 = as_size(n_basis) * as_size(n_basis);
+
+        // Build this rank's k-point subset and validate required wavefunctions collectively.
+        std::vector<int> my_kpoints;
+        if (use_kblacs)
+        {
+            my_kpoints = kpoints_local;
+        }
+        else
+        {
+            for (int ik = comm_h.myid; ik < nk; ik += comm_h.nprocs) my_kpoints.push_back(ik);
+        }
+
+        int bad_wfc_local = 0;
+        if (!use_kblacs)
+        {
+            for (int ik = 0; ik < nk && !bad_wfc_local; ++ik)
+                for (int isp = 0; isp < n_spin && !bad_wfc_local; ++isp)
+                    for (int is = 0; is < n_soc && !bad_wfc_local; ++is)
+                    {
+                        const auto *w = meanfield_df.find_wfc(isp, is, ik);
+                        if (w == nullptr || w->nr != n_states || w->nc != n_basis || w->c == nullptr)
+                            bad_wfc_local = 1;
+                    }
+        }
+        else
+        {
+            const std::size_t expected_size = as_size(n_basis) * as_size(n_states);
+            for (const int ik : my_kpoints)
+                for (int isp = 0; isp < n_spin && !bad_wfc_local; ++isp)
+                    for (int is = 0; is < n_soc && !bad_wfc_local; ++is)
+                    {
+                        const auto *w = meanfield_df.find_wfc(isp, is, ik);
+                        if (w == nullptr || as_size(w->size) != expected_size || w->c == nullptr)
+                            bad_wfc_local = 1;
+                    }
+        }
+        int bad_wfc = 0;
+        MPI_Allreduce(&bad_wfc_local, &bad_wfc, 1, MPI_INT, MPI_MAX, comm_h.comm);
+        if (bad_wfc)
+            throw LIBRPA_RUNTIME_ERROR(
+                (use_kblacs
+                     ? "transform_Cs2mnk_kblacs: missing or inconsistent source eigenvector"
+                     : "world-BLACS head/wing rotation requires every rank to own every "
+                       "wave function"));
+
+        // Gather the union of R-vectors present in Cs_data.data_libri across comm_h
+        // so all ranks build M_R over the exact same R table while keeping zero Cs
+        // tensor communication (preserving LibRI's additive ownership contract).
+        std::set<Vector3_Order<int>> local_R_set;
+        for (const auto &[I, JR_map] : Cs_data.data_libri)
+            for (const auto &[JR, tensor] : JR_map)
+                if (!tensor.empty())
+                    local_R_set.insert(Vector3_Order<int>{JR.second[0], JR.second[1], JR.second[2]});
+        std::vector<int> local_R_ints;
+        local_R_ints.reserve(local_R_set.size() * 3);
+        for (const auto &Rv : local_R_set)
+        {
+            local_R_ints.push_back(Rv.x);
+            local_R_ints.push_back(Rv.y);
+            local_R_ints.push_back(Rv.z);
+        }
+        const int local_r_ints = static_cast<int>(local_R_ints.size());
+        std::vector<int> recv_counts(comm_h.nprocs, 0);
+        MPI_Allgather(&local_r_ints, 1, MPI_INT, recv_counts.data(), 1, MPI_INT, comm_h.comm);
+        std::vector<int> displs(comm_h.nprocs, 0);
+        int total_r_ints = 0;
+        for (int r = 0; r < comm_h.nprocs; ++r)
+        {
+            displs[r] = total_r_ints;
+            total_r_ints += recv_counts[r];
+        }
+        std::vector<int> all_r_ints(as_size(total_r_ints));
+        MPI_Allgatherv(local_R_ints.data(), local_r_ints, MPI_INT, all_r_ints.data(),
+                       recv_counts.data(), displs.data(), MPI_INT, comm_h.comm);
+
+        std::set<Vector3_Order<int>> R_set;
+        for (int pos = 0; pos < total_r_ints; pos += 3)
+            R_set.insert(Vector3_Order<int>{all_r_ints[pos], all_r_ints[pos + 1],
+                                            all_r_ints[pos + 2]});
+        std::vector<Vector3_Order<int>> all_R(R_set.begin(), R_set.end());
+        std::map<Vector3_Order<int>, std::size_t> R_to_idx;
+        for (std::size_t i = 0; i < all_R.size(); ++i) R_to_idx[all_R[i]] = i;
+
+        // Collect all local Cs blocks owned by this rank.
+        struct OwnedCsBlock
+        {
+            int Mu;
+            int J;
+            std::size_t iR;
+            const RI::Tensor<double> *tensor;
+        };
+        std::vector<OwnedCsBlock> owned_blocks;
+        for (const auto &[Mu, JR_map] : Cs_data.data_libri)
+        {
+            for (const auto &[JR, tensor] : JR_map)
+            {
+                if (tensor.empty()) continue;
+                const Vector3_Order<int> Rv{JR.second[0], JR.second[1], JR.second[2]};
+                owned_blocks.push_back({Mu, JR.first, R_to_idx.at(Rv), &tensor});
+            }
+        }
+
+        if (!all_R.empty())
+        {
+            struct ActiveWingPair
+            {
+                int m;
+                int n;
+                double egap2;
+                double f1;
+                double f2;
+                std::array<std::complex<double>, 3> v;
+            };
+            const auto &eigenvalues = this->meanfield_df.get_eigenvals();
+            std::vector<std::vector<std::vector<ActiveWingPair>>> active_pairs(
+                my_kpoints.size(), std::vector<std::vector<ActiveWingPair>>(as_size(n_spin)));
+            for (std::size_t ik_loc = 0; ik_loc < my_kpoints.size(); ++ik_loc)
+            {
+                const int ik = my_kpoints[ik_loc];
+                for (int isp = 0; isp < n_spin; ++isp)
+                {
+                    const auto &wg = this->meanfield_df.get_weight()[isp];
+                    const auto &velocity = this->velocity_[isp][ik];
+                    auto &pairs = active_pairs[ik_loc][isp];
+                    for (int iocc = 0; iocc != n_states; ++iocc)
+                    {
+                        for (int iunocc = iocc + 1; iunocc != n_states; ++iunocc)
+                        {
+                            const double retained =
+                                retained_band_pair_weight(isp, ik, iocc, iunocc);
+                            if (retained == 0.0) continue;
+                            double factor1 = 0.0;
+                            double factor2 = 0.0;
+                            if (use_soc_wing)
+                            {
+                                factor1 = wg(ik, iocc) * (1.0 - wg(ik, iunocc) * nk);
+                                factor2 = wg(ik, iunocc) * (1.0 - wg(ik, iocc) * nk);
+                            }
+                            else
+                            {
+                                factor1 = wg(ik, iocc) / 2 * n_spin *
+                                          (1.0 - wg(ik, iunocc) / 2 * n_spin * nk);
+                                factor2 = wg(ik, iunocc) / 2 * n_spin *
+                                          (1.0 - wg(ik, iocc) / 2 * n_spin * nk);
+                            }
+                            if (factor1 <= 1.e-8 && factor2 <= 1.e-8) continue;
+                            const double egap =
+                                eigenvalues[isp](ik, iunocc) - eigenvalues[isp](ik, iocc);
+                            pairs.push_back(
+                                {iocc,
+                                 iunocc,
+                                 egap * egap,
+                                 factor1 > 1.e-8 ? 2.0 * factor1 * retained : 0.0,
+                                 factor2 > 1.e-8 ? 2.0 * factor2 * retained : 0.0,
+                                 {velocity[0](iunocc, iocc), velocity[1](iunocc, iocc),
+                                  velocity[2](iunocc, iocc)}});
+                        }
+                    }
+                }
+            }
+
+            // Cap per-tile M_R buffer at ~128 MiB so MPI_Allreduce counts fit safely in int
+            // and large supercells never exceed memory budgets.
+            constexpr std::size_t max_mr_elems = (128ULL << 20) / sizeof(std::complex<double>);
+            const std::size_t n_R = all_R.size();
+            std::size_t ch_block = 1;
+            std::size_t r_block = n_R;
+            if (n_R * n_ao2 <= max_mr_elems)
+            {
+                ch_block = std::min(n_ch, std::max<std::size_t>(1, max_mr_elems / (n_R * n_ao2)));
+            }
+            else
+            {
+                ch_block = 1;
+                r_block = std::min(n_R, std::max<std::size_t>(1, max_mr_elems / n_ao2));
+            }
+
+            const auto &wfc_part = atomic_basis_wfc_.get_part_range();
+            const auto &abf_part = atomic_basis_abf_.get_part_range();
+            const char transN = 'N';
+            const char transT = 'T';
+            const char transC = 'C';
+            const std::complex<double> z_one(1.0, 0.0);
+            const std::complex<double> z_zero(0.0, 0.0);
+            const double d_one = 1.0;
+
+            for (std::size_t r_begin = 0; r_begin < n_R; r_begin += r_block)
+            {
+                const std::size_t r_len = std::min(r_block, n_R - r_begin);
+                const std::size_t nk_loc = my_kpoints.size();
+                // Precompute exp(+/-i 2pi k * R) in col-major (nk_loc x r_len) for BLAS zgemm.
+                std::vector<std::complex<double>> phases_col(nk_loc * r_len);
+                std::vector<std::complex<double>> phases_conj_col(nk_loc * r_len);
+                for (std::size_t ro = 0; ro < r_len; ++ro)
+                {
+                    const auto &Rv = all_R[r_begin + ro];
+                    auto *ph_dst = phases_col.data() + ro * nk_loc;
+                    auto *phc_dst = phases_conj_col.data() + ro * nk_loc;
+                    for (std::size_t ik_loc = 0; ik_loc < nk_loc; ++ik_loc)
+                    {
+                        const auto &kfrac = kfrac_band[my_kpoints[ik_loc]];
+                        const double ang =
+                            (kfrac.x * Rv.x + kfrac.y * Rv.y + kfrac.z * Rv.z) * TWO_PI;
+                        const std::complex<double> ph{std::cos(ang), std::sin(ang)};
+                        ph_dst[ik_loc] = ph;
+                        phc_dst[ik_loc] = std::conj(ph);
+                    }
+                }
+
+                // Tiled k-batch size per OpenMP thread (~8 MiB cap for M_tile + M_tile_T).
+                const std::size_t k_tile_cap = std::max<std::size_t>(
+                    1, std::min<std::size_t>(
+                           std::max<std::size_t>(1, nk_loc),
+                           (8ULL << 20) / std::max<std::size_t>(1, 2 * n_ao2 * sizeof(std::complex<double>))));
+
+                // Collect active owned blocks in this R tile once.
+                std::vector<const OwnedCsBlock *> active_r_blocks;
+                for (const auto &blk : owned_blocks)
+                    if (blk.iR >= r_begin && blk.iR < r_begin + r_len)
+                        active_r_blocks.push_back(&blk);
+
+                for (std::size_t ch_begin = 0; ch_begin < n_ch; ch_begin += ch_block)
+                {
+                    const std::size_t ch_len = std::min(ch_block, n_ch - ch_begin);
+                    // Layout: M_R[(c * r_len + ro) * n_ao2 + glob_ij], contiguous (n_ao2 x r_len) per channel.
+                    std::vector<std::complex<double>> M_R(ch_len * r_len * n_ao2, {0.0, 0.0});
+
+                    const int ch_len_int = static_cast<int>(ch_len);
+                    const int m_ao2 = static_cast<int>(n_ao2);
+                    const int n_rlen = static_cast<int>(r_len);
+#pragma omp parallel
+                    {
+                        std::vector<std::complex<double>> P_col(as_size(n_states) *
+                                                                as_size(n_states));
+                        std::vector<std::complex<double>> U_buf(as_size(n_basis) *
+                                                                as_size(n_states));
+                        std::vector<std::complex<double>> M_tile(k_tile_cap * n_ao2);
+                        std::vector<std::complex<double>> M_tile_T(k_tile_cap * n_ao2);
+                        std::vector<std::complex<double>> ph_tile(k_tile_cap * r_len);
+                        std::vector<std::complex<double>> phc_tile(k_tile_cap * r_len);
+#pragma omp for schedule(static)
+                        for (int c = 0; c < ch_len_int; ++c)
+                        {
+                            const std::size_t ch = ch_begin + as_size(c);
+                            const std::size_t iomega = ch / 3;
+                            const int alpha = static_cast<int>(ch % 3);
+                            const double omega2 = this->omega[iomega] * this->omega[iomega];
+                            auto *M_R_c = M_R.data() + as_size(c) * r_len * n_ao2;
+
+                            std::size_t n_act = 0;
+                            std::vector<std::size_t> act_k;
+                            act_k.reserve(k_tile_cap);
+                            auto flush_k_tile = [&]() {
+                                if (n_act == 0) return;
+                                const int k_act = static_cast<int>(n_act);
+                                for (std::size_t ro = 0; ro < r_len; ++ro)
+                                {
+                                    const auto *ph_src = phases_col.data() + ro * nk_loc;
+                                    const auto *phc_src = phases_conj_col.data() + ro * nk_loc;
+                                    auto *ph_dst = ph_tile.data() + ro * n_act;
+                                    auto *phc_dst = phc_tile.data() + ro * n_act;
+                                    for (std::size_t a = 0; a < n_act; ++a)
+                                    {
+                                        ph_dst[a] = ph_src[act_k[a]];
+                                        phc_dst[a] = phc_src[act_k[a]];
+                                    }
+                                }
+                                zgemm_(&transN, &transN, &m_ao2, &n_rlen, &k_act,
+                                       &z_one, M_tile.data(), &m_ao2, ph_tile.data(), &k_act,
+                                       &z_one, M_R_c, &m_ao2);
+                                zgemm_(&transN, &transN, &m_ao2, &n_rlen, &k_act,
+                                       &z_one, M_tile_T.data(), &m_ao2, phc_tile.data(), &k_act,
+                                       &z_one, M_R_c, &m_ao2);
+                                n_act = 0;
+                                act_k.clear();
+                            };
+
+                            for (std::size_t ik_loc = 0; ik_loc < nk_loc; ++ik_loc)
+                            {
+                                const int ik = my_kpoints[ik_loc];
+                                auto *m_dst = M_tile.data() + n_act * n_ao2;
+                                std::fill_n(m_dst, n_ao2, std::complex<double>{0.0, 0.0});
+                                bool any_spin = false;
+                                for (int isp = 0; isp < n_spin; ++isp)
+                                {
+                                    const auto &pairs = active_pairs[ik_loc][isp];
+                                    if (pairs.empty()) continue;
+                                    any_spin = true;
+                                    std::fill(P_col.begin(), P_col.end(),
+                                              std::complex<double>{0.0, 0.0});
+                                    for (const auto &p : pairs)
+                                    {
+                                        const double inv_denom = 1.0 / (omega2 + p.egap2);
+                                        if (p.f2 > 0.0)
+                                            P_col[as_size(p.m) + as_size(p.n) * as_size(n_states)] +=
+                                                (p.f2 * inv_denom) * p.v[alpha];
+                                        if (p.f1 > 0.0)
+                                            P_col[as_size(p.n) + as_size(p.m) * as_size(n_states)] +=
+                                                (p.f1 * inv_denom) * std::conj(p.v[alpha]);
+                                    }
+                                    for (int is = 0; is < n_soc; ++is)
+                                    {
+                                        const auto *w = meanfield_df.find_wfc(isp, is, ik);
+                                        zgemm_(&transN, &transT, &n_basis, &n_states, &n_states,
+                                               &z_one, w->c, &n_basis, P_col.data(), &n_states,
+                                               &z_zero, U_buf.data(), &n_basis);
+                                        zgemm_(&transN, &transC, &n_basis, &n_basis, &n_states,
+                                               &z_one, U_buf.data(), &n_basis, w->c, &n_basis,
+                                               &z_one, m_dst, &n_basis);
+                                    }
+                                }
+                                if (!any_spin) continue;
+                                auto *mt_dst = M_tile_T.data() + n_act * n_ao2;
+                                for (int i = 0; i < n_basis; ++i)
+                                    for (int j = 0; j < n_basis; ++j)
+                                        mt_dst[as_size(i) * as_size(n_basis) + as_size(j)] =
+                                            m_dst[as_size(j) * as_size(n_basis) + as_size(i)];
+                                act_k.push_back(ik_loc);
+                                ++n_act;
+                                if (n_act == k_tile_cap) flush_k_tile();
+                            }
+                            flush_k_tile();
+                        }
+                    }
+
+                    MPI_Allreduce(MPI_IN_PLACE, M_R.data(), static_cast<int>(M_R.size()),
+                                  MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+
+                    // Contract each rank's uniquely owned local Cs blocks in parallel via dgemm_.
+                    const std::size_t n_act_blk = active_r_blocks.size();
+                    const bool use_priv_wing =
+                        n_act_blk > 1 &&
+                        as_size(n_abf) * ch_len * sizeof(std::complex<double>) <= (16ULL << 20);
+                    if (use_priv_wing)
+                    {
+#pragma omp parallel
+                        {
+                            std::vector<std::complex<double>> B_blk;
+                            std::vector<std::complex<double>> wing_priv(as_size(n_abf) * ch_len,
+                                                                        {0.0, 0.0});
+                            const int m_d = static_cast<int>(2 * ch_len);
+                            const int ldc_priv = m_d;
+#pragma omp for schedule(dynamic)
+                            for (std::size_t ib = 0; ib < n_act_blk; ++ib)
+                            {
+                                const auto &blk = *active_r_blocks[ib];
+                                const std::size_t ro = blk.iR - r_begin;
+                                const int n_abf_Mu = static_cast<int>(atomic_basis_abf_.get_atom_nb(blk.Mu));
+                                const int n_ao_Mu = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.Mu));
+                                const int n_ao_J = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.J));
+                                const int n_ij = n_ao_Mu * n_ao_J;
+                                if (n_abf_Mu == 0 || n_ij == 0) continue;
+                                const auto &tensor = *blk.tensor;
+                                const int r0 = static_cast<int>(wfc_part[blk.Mu]);
+                                const int c0 = static_cast<int>(wfc_part[blk.J]);
+                                const std::size_t abf0 = abf_part[blk.Mu];
+
+                                B_blk.resize(as_size(n_ij) * ch_len);
+                                for (int ia = 0; ia < n_ao_Mu; ++ia)
+                                {
+                                    for (int ja = 0; ja < n_ao_J; ++ja)
+                                    {
+                                        const std::size_t ij = as_size(ia * n_ao_J + ja);
+                                        const std::size_t glob_ij =
+                                            as_size(r0 + ia) * as_size(n_basis) + as_size(c0 + ja);
+                                        for (std::size_t c = 0; c < ch_len; ++c)
+                                        {
+                                            B_blk[ij * ch_len + c] =
+                                                M_R[(c * r_len + ro) * n_ao2 + glob_ij];
+                                        }
+                                    }
+                                }
+
+                                const int n_d = n_abf_Mu;
+                                const int k_d = n_ij;
+                                dgemm_(&transN, &transN, &m_d, &n_d, &k_d, &d_one,
+                                       reinterpret_cast<const double *>(B_blk.data()), &m_d,
+                                       tensor.ptr(), &k_d, &d_one,
+                                       reinterpret_cast<double *>(wing_priv.data() + abf0 * ch_len),
+                                       &ldc_priv);
+                            }
+#pragma omp critical(cal_wing_full_bz_reduce)
+                            {
+                                for (int mu = 0; mu < n_abf; ++mu)
+                                {
+                                    auto *dst = local_wing_mu.data() + as_size(mu) * n_ch + ch_begin;
+                                    const auto *src = wing_priv.data() + as_size(mu) * ch_len;
+                                    for (std::size_t c = 0; c < ch_len; ++c) dst[c] += src[c];
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        std::vector<std::complex<double>> B_blk;
+                        for (const auto *pblk : active_r_blocks)
+                        {
+                            const auto &blk = *pblk;
+                            const std::size_t ro = blk.iR - r_begin;
+                            const int n_abf_Mu = static_cast<int>(atomic_basis_abf_.get_atom_nb(blk.Mu));
+                            const int n_ao_Mu = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.Mu));
+                            const int n_ao_J = static_cast<int>(atomic_basis_wfc_.get_atom_nb(blk.J));
+                            const int n_ij = n_ao_Mu * n_ao_J;
+                            if (n_abf_Mu == 0 || n_ij == 0) continue;
+                            const auto &tensor = *blk.tensor;
+                            const int r0 = static_cast<int>(wfc_part[blk.Mu]);
+                            const int c0 = static_cast<int>(wfc_part[blk.J]);
+                            const std::size_t abf0 = abf_part[blk.Mu];
+
+                            B_blk.resize(as_size(n_ij) * ch_len);
+                            for (int ia = 0; ia < n_ao_Mu; ++ia)
+                            {
+                                for (int ja = 0; ja < n_ao_J; ++ja)
+                                {
+                                    const std::size_t ij = as_size(ia * n_ao_J + ja);
+                                    const std::size_t glob_ij =
+                                        as_size(r0 + ia) * as_size(n_basis) + as_size(c0 + ja);
+                                    for (std::size_t c = 0; c < ch_len; ++c)
+                                    {
+                                        B_blk[ij * ch_len + c] =
+                                            M_R[(c * r_len + ro) * n_ao2 + glob_ij];
+                                    }
+                                }
+                            }
+
+                            const int m_d = static_cast<int>(2 * ch_len);
+                            const int n_d = n_abf_Mu;
+                            const int k_d = n_ij;
+                            const int ldc_d = static_cast<int>(2 * n_ch);
+                            dgemm_(&transN, &transN, &m_d, &n_d, &k_d, &d_one,
+                                   reinterpret_cast<const double *>(B_blk.data()), &m_d, tensor.ptr(),
+                                   &k_d, &d_one,
+                                   reinterpret_cast<double *>(local_wing_mu.data() + abf0 * n_ch +
+                                                              ch_begin),
+                                   &ldc_d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
     ArrayDesc desc_nao_nao(wing_blacs_h);
     desc_nao_nao.init_1b1p(n_basis, n_basis, 0, 0);
     std::map<int, std::map<libri_types<int, int>::TAC, RI::Tensor<double>>> Cs_IJ;
@@ -3290,6 +3751,7 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
     {
         Cs_IJ_k.clear();
         profiler.stop("headwing_transform_Cs2mnk_kblacs_para");
+    }
     }
 
     profiler.start("Comm_wing");
@@ -4799,19 +5261,47 @@ ArrayDesc diele_func::get_body_inv(matrix_m<std::complex<double>> &chi0_block,
 
     using global::profiler;
 
-    comm_h.barrier();
+    const int nbody = as_int(n_nonsingular) - 1;
+    if (comm_h.nprocs > 1) comm_h.barrier();
     ArrayDesc desc_body(blacs_h);
-    desc_body.init_square_blk(n_nonsingular - 1, n_nonsingular - 1, 0, 0);
+    desc_body.init_square_blk(nbody, nbody, 0, 0);
+    bool use_device = false;
+#if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
+    if (desc_nabf_nabf_opt.ddla_handle() != nullptr &&
+        ddla::ddlaGetBackend(desc_nabf_nabf_opt.ddla_handle()) == ddla::DdlaBackend::GPU &&
+        blacs_h.ddla_handle != nullptr)
+        use_device = true;
+#endif
+#ifdef LIBRPA_USE_DDLA
+    if (!use_device && desc_nabf_nabf_opt.use_ddla_linear() && blacs_h.ddla_cpu_handle != nullptr)
+    {
+        desc_body.set_linear_algorithm("ddla");
+        desc_body.set_ddla_handle(blacs_h.ddla_cpu_handle);
+    }
+#endif
     this->body_inv = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
     profiler.start("get_inverse_body_of_chi0");
-    comm_h.barrier();
+    if (comm_h.nprocs > 1) comm_h.barrier();
 
-    ScalapackConnector::pgemr2d_f(n_nonsingular - 1, n_nonsingular - 1, chi0_block.ptr(), 2, 2,
-                                  desc_nabf_nabf_opt.desc, this->body_inv.ptr(), 1, 1,
-                                  desc_body.desc, blacs_h.ictxt);
+    if (blacs_h.nprocs == 1)
+    {
+        const int ld_src = desc_nabf_nabf_opt.lld();
+        const int ld_dst = desc_body.lld();
+        const auto *src = chi0_block.ptr();
+        auto *dst = this->body_inv.ptr();
+        for (int j = 0; j < nbody; ++j)
+            std::copy_n(src + 1 + static_cast<std::size_t>(j + 1) * ld_src, nbody,
+                        dst + static_cast<std::size_t>(j) * ld_dst);
+    }
+    else
+    {
+        ScalapackConnector::pgemr2d_f(nbody, nbody, chi0_block.ptr(), 2, 2,
+                                      desc_nabf_nabf_opt.desc, this->body_inv.ptr(), 1, 1,
+                                      desc_body.desc, blacs_h.ictxt);
+    }
     // This is the Gamma strict-2D body. Keep its original matrix for an LU
     // retry, and solve against identity without changing the radial treatment.
-    invert_headwing_body_with_identity_solve(this->body_inv, desc_body, blacs_h, false);
+    invert_headwing_body_with_identity_solve(this->body_inv, desc_body, blacs_h, use_device);
 
     if (debug)
     {
@@ -4834,8 +5324,11 @@ void diele_func::construct_L(const int ifreq, ArrayDesc &desc_body, const BlacsC
     const int n_lambda = as_int(n_nonsingular) - 1;
     profiler.start("cal_L");
     this->Lind.resize(3, 3, MAJOR::COL);
+    this->Lind.zero_out();
     this->bw.resize(n_lambda, 3, MAJOR::COL);
+    this->bw.zero_out();
     this->wb.resize(3, n_lambda, MAJOR::COL);
+    this->wb.zero_out();
 
     ArrayDesc desc_wing_opt(blacs_h);
     desc_wing_opt.init(n_lambda, 3, desc_body.mb(), 1, 0, 0);
@@ -4846,45 +5339,77 @@ void diele_func::construct_L(const int ifreq, ArrayDesc &desc_body, const BlacsC
     ArrayDesc desc_3_3(blacs_h);
     desc_3_3.init_square_blk(3, 3, 0, 0);
 
+    // Keep host linear execution on host arrays (local BLAS on 1x1 grids).
+    ArrayDesc desc_body_host(blacs_h);
+    desc_body_host.init(desc_body.m(), desc_body.n(), desc_body.mb(), desc_body.nb(),
+                        desc_body.irsrc(), desc_body.icsrc());
+
     auto lam_3 = init_local_mat<complex<double>>(desc_lam_3, MAJOR::COL);
     auto _3_lam = init_local_mat<complex<double>>(desc_3_lam, MAJOR::COL);
     auto Lind_loc = init_local_mat<complex<double>>(desc_3_3, MAJOR::COL);
-    ScalapackConnector::pgemm_f('N', 'N', n_lambda, 3, n_lambda, 1.0,
-                                body_inv.ptr(), 1, 1, desc_body.desc, wing.at(ifreq).ptr(), 1, 1,
-                                desc_wing_opt.desc, 0.0, lam_3.ptr(), 1, 1, desc_lam_3.desc);
-    ScalapackConnector::pgemm_f('C', 'N', 3, 3, n_lambda, 1.0,
-                                wing.at(ifreq).ptr(), 1, 1, desc_wing_opt.desc, lam_3.ptr(), 1, 1,
-                                desc_lam_3.desc, 0.0, Lind_loc.ptr(), 1, 1, desc_3_3.desc);
-    ScalapackConnector::pgemm_f('C', 'N', 3, n_lambda, n_lambda, 1.0,
-                                wing.at(ifreq).ptr(), 1, 1, desc_wing_opt.desc,
-                                body_inv.ptr(), 1, 1, desc_body.desc, 0.0, _3_lam.ptr(), 1, 1,
-                                desc_3_lam.desc);
+    LaConnector::pgemm('N', 'N', n_lambda, 3, n_lambda, C_ONE,
+                       body_inv.ptr(), 1, 1, desc_body_host, wing.at(ifreq).ptr(), 1, 1,
+                       desc_wing_opt, C_ZERO, lam_3.ptr(), 1, 1, desc_lam_3);
+    LaConnector::pgemm('C', 'N', 3, 3, n_lambda, C_ONE,
+                       wing.at(ifreq).ptr(), 1, 1, desc_wing_opt, lam_3.ptr(), 1, 1,
+                       desc_lam_3, C_ZERO, Lind_loc.ptr(), 1, 1, desc_3_3);
+    LaConnector::pgemm('C', 'N', 3, n_lambda, n_lambda, C_ONE,
+                       wing.at(ifreq).ptr(), 1, 1, desc_wing_opt,
+                       body_inv.ptr(), 1, 1, desc_body_host, C_ZERO, _3_lam.ptr(), 1, 1,
+                       desc_3_lam);
 
-    for (int i = 0; i != 3; ++i)
+    if (comm_h.nprocs == 1)
     {
-        const int loc_i = desc_3_3.indx_g2l_r(i);
-        for (int ilambda = 0; ilambda != n_lambda; ++ilambda)
+        for (int i = 0; i != 3; ++i)
         {
-            const int loc_ilambda = desc_lam_3.indx_g2l_r(ilambda);
+            for (int ilambda = 0; ilambda != n_lambda; ++ilambda)
+            {
+                bw(ilambda, i) = lam_3(ilambda, i);
+                wb(i, ilambda) = _3_lam(i, ilambda);
+            }
+            for (int j = 0; j != 3; ++j)
+                Lind(i, j) = head.at(ifreq)(i, j) - Lind_loc(i, j);
+        }
+    }
+    else
+    {
+        // Fuse all (6*n_lambda + 9) scalar reductions into a single MPI_Allreduce.
+        const std::size_t n_bw = static_cast<std::size_t>(n_lambda) * 3;
+        const std::size_t n_wb = static_cast<std::size_t>(n_lambda) * 3;
+        std::vector<std::complex<double>> packed(n_bw + n_wb + 9, C_ZERO);
+        for (int i = 0; i != 3; ++i)
+        {
             const int loc_ibw = desc_lam_3.indx_g2l_c(i);
-            if (loc_ibw >= 0 && loc_ilambda >= 0) bw(ilambda, i) = lam_3(loc_ilambda, loc_ibw);
-
-            const int loc_3_lam = desc_3_lam.indx_g2l_c(ilambda);
             const int loc_iwb = desc_3_lam.indx_g2l_r(i);
-            if (loc_iwb >= 0 && loc_3_lam >= 0) wb(i, ilambda) = _3_lam(loc_iwb, loc_3_lam);
-
-            MPI_Allreduce(MPI_IN_PLACE, &bw(ilambda, i), 1, MPI_DOUBLE_COMPLEX, MPI_SUM,
-                          comm_h.comm);
-            MPI_Allreduce(MPI_IN_PLACE, &wb(i, ilambda), 1, MPI_DOUBLE_COMPLEX, MPI_SUM,
-                          comm_h.comm);
+            const int loc_i = desc_3_3.indx_g2l_r(i);
+            if (loc_ibw >= 0)
+                for (int ilo = 0; ilo != desc_lam_3.m_loc(); ++ilo)
+                {
+                    const int ilambda = desc_lam_3.indx_l2g_r(ilo);
+                    packed[static_cast<std::size_t>(ilambda) + static_cast<std::size_t>(i) * n_lambda] =
+                        lam_3(ilo, loc_ibw);
+                }
+            if (loc_iwb >= 0)
+                for (int jlo = 0; jlo != desc_3_lam.n_loc(); ++jlo)
+                {
+                    const int ilambda = desc_3_lam.indx_l2g_c(jlo);
+                    packed[n_bw + static_cast<std::size_t>(i) + static_cast<std::size_t>(ilambda) * 3] =
+                        _3_lam(loc_iwb, jlo);
+                }
+            if (loc_i >= 0)
+                for (int j = 0; j != 3; ++j)
+                {
+                    const int loc_j = desc_3_3.indx_g2l_c(j);
+                    if (loc_j >= 0)
+                        packed[n_bw + n_wb + static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * 3] =
+                            head.at(ifreq)(i, j) - Lind_loc(loc_i, loc_j);
+                }
         }
-
-        for (int j = 0; j != 3; ++j)
-        {
-            const int loc_j = desc_3_3.indx_g2l_c(j);
-            if (loc_j >= 0 && loc_i >= 0) Lind(i, j) = head.at(ifreq)(i, j) - Lind_loc(loc_i, loc_j);
-            MPI_Allreduce(MPI_IN_PLACE, &Lind(i, j), 1, MPI_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
-        }
+        MPI_Allreduce(MPI_IN_PLACE, packed.data(), static_cast<int>(packed.size()),
+                      MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+        std::copy_n(packed.data(), n_bw, bw.ptr());
+        std::copy_n(packed.data() + n_bw, n_wb, wb.ptr());
+        std::copy_n(packed.data() + n_bw + n_wb, 9, Lind.ptr());
     }
     profiler.stop("cal_L");
 }
@@ -5022,21 +5547,28 @@ void diele_func::cal_strict_2d_wc(const int ifreq, ArrayDesc &desc_nabf_nabf_opt
     const int nleb = as_int(qw_leb.size());
     construct_L(ifreq, desc_body, &blacs_h);
 
-    std::vector<std::complex<double>> i0_weights(nleb);
-    std::vector<std::complex<double>> i1_weights(nleb);
     std::vector<double> physical_qmax(nleb);
     double numeric_area = 0.0;
     std::complex<double> wc_head = 0.0;
+    std::complex<double> i0_x = 0.0, i0_y = 0.0;
+    std::complex<double> i1_xx = 0.0, i1_xy = 0.0, i1_yy = 0.0;
     for (int ileb = 0; ileb != nleb; ++ileb)
     {
+        const double qx = qx_leb[ileb];
+        const double qy = qy_leb[ileb];
         physical_qmax[ileb] = strict_2d_physical_q(q_gamma[ileb]);
-        const auto a = strict_2d_schur_coefficient(Lind, qx_leb[ileb], qy_leb[ileb]);
+        const auto a = strict_2d_schur_coefficient(Lind, qx, qy);
         validate_strict_2d_screening_denominator(a, physical_qmax[ileb]);
-        i0_weights[ileb] = qw_leb[ileb] * strict_2d_radial_i0(a, physical_qmax[ileb]) / gamma_area;
-        i1_weights[ileb] = qw_leb[ileb] * strict_2d_radial_i1(a, physical_qmax[ileb]) / gamma_area;
+        const auto w0 = qw_leb[ileb] * strict_2d_radial_i0(a, physical_qmax[ileb]) / gamma_area;
+        const auto w1 = qw_leb[ileb] * strict_2d_radial_i1(a, physical_qmax[ileb]) / gamma_area;
+        i0_x += w0 * qx;
+        i0_y += w0 * qy;
+        i1_xx += w1 * qx * qx;
+        i1_xy += w1 * qx * qy;
+        i1_yy += w1 * qy * qy;
         numeric_area +=
             qw_leb[ileb] * physical_qmax[ileb] * physical_qmax[ileb] / (2.0 * gamma_area);
-        wc_head += -TWO_PI * a * i0_weights[ileb];
+        wc_head += -TWO_PI * a * w0;
     }
 
     if (ifreq == 0 && mpi_comm_global_h.is_root())
@@ -5049,85 +5581,175 @@ void diele_func::cal_strict_2d_wc(const int ifreq, ArrayDesc &desc_nabf_nabf_opt
                   << pw_to_auxiliary_scale << std::endl;
     }
 
-    auto body_average = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-#pragma omp parallel for schedule(dynamic, 4) collapse(2)
-    for (int ilo = 0; ilo != desc_body.m_loc(); ++ilo)
+    // Detect diagonal regular_coulomb_basis (always true in the Coulomb eigenbasis)
+    // to replace two O(N^3) + two O(N^2) matrix products with exact O(N^2) scaling.
+    std::vector<std::complex<double>> regular_diag(nbody, C_ZERO);
+    int is_diagonal = 1;
+    for (int jlo = 0; jlo != desc_nabf_nabf_opt.n_loc(); ++jlo)
     {
-        for (int jlo = 0; jlo != desc_body.n_loc(); ++jlo)
+        const int gj = desc_nabf_nabf_opt.indx_l2g_c(jlo) - 1;
+        if (gj < 0 || gj >= nbody) continue;
+        for (int ilo = 0; ilo != desc_nabf_nabf_opt.m_loc(); ++ilo)
         {
-            const int i = desc_body.indx_l2g_r(ilo);
-            const int j = desc_body.indx_l2g_c(jlo);
-            std::complex<double> value = numeric_area * (body_inv(ilo, jlo) - (i == j ? 1.0 : 0.0));
-            const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
-            const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
-            for (int ileb = 0; ileb != nleb; ++ileb)
+            const int gi = desc_nabf_nabf_opt.indx_l2g_r(ilo) - 1;
+            if (gi < 0 || gi >= nbody) continue;
+            const auto v = regular_coulomb_basis(ilo, jlo);
+            if (gi == gj)
+                regular_diag[gi] = v;
+            else if (v != C_ZERO)
+                is_diagonal = 0;
+        }
+    }
+    if (comm_h.nprocs > 1)
+    {
+        MPI_Allreduce(MPI_IN_PLACE, &is_diagonal, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        if (is_diagonal)
+            MPI_Allreduce(MPI_IN_PLACE, regular_diag.data(), nbody, MPI_CXX_DOUBLE_COMPLEX,
+                          MPI_SUM, comm_h.comm);
+    }
+
+    const double neg_sqrt_two_pi = -std::sqrt(TWO_PI);
+    const auto wing_x = neg_sqrt_two_pi * i0_x;
+    const auto wing_y = neg_sqrt_two_pi * i0_y;
+
+    if (is_diagonal)
+    {
+        if (blacs_h.nprocs == 1)
+        {
+            // Write scaled body, wings, and head directly into chi0 without pgemr2d.
+#pragma omp parallel for schedule(static)
+            for (int j = 0; j < nbody; ++j)
             {
-                const auto bwq = bw_i0 * qx_leb[ileb] + bw_i1 * qy_leb[ileb];
-                const auto qwb = qx_leb[ileb] * wb_j0 + qy_leb[ileb] * wb_j1;
-                value += i1_weights[ileb] * bwq * qwb;
+                const auto dj = regular_diag[j];
+                const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
+                chi0(0, j + 1) = pw_to_auxiliary_scale * (wing_x * wb_j0 + wing_y * wb_j1) * dj;
+                for (int i = 0; i < nbody; ++i)
+                {
+                    const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
+                    const auto avg =
+                        numeric_area * (body_inv(i, j) - (i == j ? 1.0 : 0.0)) +
+                        bw_i0 * (i1_xx * wb_j0 + i1_xy * wb_j1) +
+                        bw_i1 * (i1_xy * wb_j0 + i1_yy * wb_j1);
+                    chi0(i + 1, j + 1) = regular_diag[i] * avg * dj;
+                }
             }
-            body_average(ilo, jlo) = value;
+            for (int i = 0; i < nbody; ++i)
+                chi0(i + 1, 0) = pw_to_auxiliary_scale * regular_diag[i] *
+                                 (wing_x * bw(i, 0) + wing_y * bw(i, 1));
         }
-    }
-
-    auto regular_body_sqrt = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-    // The input is diagonal in the fixed Coulomb eigenbasis.  The body starts
-    // at channel 1; use the same offset as get_body_inv()/assign_chi0.
-    ScalapackConnector::pgemr2d_f(nbody, nbody, regular_coulomb_basis.ptr(), 2, 2,
-                                  desc_nabf_nabf_opt.desc, regular_body_sqrt.ptr(), 1, 1,
-                                  desc_body.desc, blacs_h.ictxt);
-    auto body_tmp = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-    auto wc_body = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
-    ScalapackConnector::pgemm_f('N', 'N', nbody, nbody, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
-                                desc_body.desc, body_average.ptr(), 1, 1, desc_body.desc, C_ZERO,
-                                body_tmp.ptr(), 1, 1, desc_body.desc);
-    ScalapackConnector::pgemm_f('N', 'N', nbody, nbody, nbody, C_ONE, body_tmp.ptr(), 1, 1,
-                                desc_body.desc, regular_body_sqrt.ptr(), 1, 1, desc_body.desc,
-                                C_ZERO, wc_body.ptr(), 1, 1, desc_body.desc);
-    ScalapackConnector::pgemr2d_f(nbody, nbody, wc_body.ptr(), 1, 1, desc_body.desc, chi0.ptr(), 2,
-                                  2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
-
-    ArrayDesc desc_body_head(blacs_h);
-    desc_body_head.init(nbody, 1, desc_body.mb(), 1, 0, 0);
-    ArrayDesc desc_head_body(blacs_h);
-    desc_head_body.init(1, nbody, 1, desc_body.nb(), 0, 0);
-    auto body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
-    auto head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
-    for (int i = 0; i != nbody; ++i)
-    {
-        std::complex<double> body_head_value = 0.0;
-        std::complex<double> head_body_value = 0.0;
-        for (int ileb = 0; ileb != nleb; ++ileb)
+        else
         {
-            const auto bwq = bw(i, 0) * qx_leb[ileb] + bw(i, 1) * qy_leb[ileb];
-            const auto qwb = qx_leb[ileb] * wb(0, i) + qy_leb[ileb] * wb(1, i);
-            body_head_value += -std::sqrt(TWO_PI) * i0_weights[ileb] * bwq;
-            head_body_value += -std::sqrt(TWO_PI) * i0_weights[ileb] * qwb;
-        }
-        const int ilo = desc_body_head.indx_g2l_r(i);
-        const int jlo = desc_body_head.indx_g2l_c(0);
-        if (ilo >= 0 && jlo >= 0) body_head(ilo, jlo) = body_head_value;
-        const int irow = desc_head_body.indx_g2l_r(0);
-        const int jcol = desc_head_body.indx_g2l_c(i);
-        if (irow >= 0 && jcol >= 0) head_body(irow, jcol) = head_body_value;
-    }
+            auto wc_body = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+#pragma omp parallel for schedule(static) collapse(2)
+            for (int ilo = 0; ilo != desc_body.m_loc(); ++ilo)
+            {
+                for (int jlo = 0; jlo != desc_body.n_loc(); ++jlo)
+                {
+                    const int i = desc_body.indx_l2g_r(ilo);
+                    const int j = desc_body.indx_l2g_c(jlo);
+                    const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
+                    const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
+                    const auto avg =
+                        numeric_area * (body_inv(ilo, jlo) - (i == j ? 1.0 : 0.0)) +
+                        bw_i0 * (i1_xx * wb_j0 + i1_xy * wb_j1) +
+                        bw_i1 * (i1_xy * wb_j0 + i1_yy * wb_j1);
+                    wc_body(ilo, jlo) = regular_diag[i] * avg * regular_diag[j];
+                }
+            }
+            ScalapackConnector::pgemr2d_f(nbody, nbody, wc_body.ptr(), 1, 1, desc_body.desc,
+                                          chi0.ptr(), 2, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
 
-    auto wc_body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
-    auto wc_head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
-    ScalapackConnector::pgemm_f('N', 'N', nbody, 1, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
-                                desc_body.desc, body_head.ptr(), 1, 1, desc_body_head.desc, C_ZERO,
-                                wc_body_head.ptr(), 1, 1, desc_body_head.desc);
-    ScalapackConnector::pgemm_f('N', 'N', 1, nbody, nbody, C_ONE, head_body.ptr(), 1, 1,
-                                desc_head_body.desc, regular_body_sqrt.ptr(), 1, 1, desc_body.desc,
-                                C_ZERO, wc_head_body.ptr(), 1, 1, desc_head_body.desc);
-    for (std::size_t i = 0; i != wc_body_head.size(); ++i)
-        wc_body_head.ptr()[i] *= pw_to_auxiliary_scale;
-    for (std::size_t i = 0; i != wc_head_body.size(); ++i)
-        wc_head_body.ptr()[i] *= pw_to_auxiliary_scale;
-    ScalapackConnector::pgemr2d_f(nbody, 1, wc_body_head.ptr(), 1, 1, desc_body_head.desc,
-                                  chi0.ptr(), 2, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
-    ScalapackConnector::pgemr2d_f(1, nbody, wc_head_body.ptr(), 1, 1, desc_head_body.desc,
-                                  chi0.ptr(), 1, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+            const int jlo_head = desc_nabf_nabf_opt.indx_g2l_c(0);
+            if (jlo_head >= 0)
+                for (int ilo = 0; ilo != desc_nabf_nabf_opt.m_loc(); ++ilo)
+                {
+                    const int i = desc_nabf_nabf_opt.indx_l2g_r(ilo) - 1;
+                    if (i >= 0 && i < nbody)
+                        chi0(ilo, jlo_head) = pw_to_auxiliary_scale * regular_diag[i] *
+                                              (wing_x * bw(i, 0) + wing_y * bw(i, 1));
+                }
+            const int ilo_head = desc_nabf_nabf_opt.indx_g2l_r(0);
+            if (ilo_head >= 0)
+                for (int jlo = 0; jlo != desc_nabf_nabf_opt.n_loc(); ++jlo)
+                {
+                    const int j = desc_nabf_nabf_opt.indx_l2g_c(jlo) - 1;
+                    if (j >= 0 && j < nbody)
+                        chi0(ilo_head, jlo) = pw_to_auxiliary_scale *
+                                              (wing_x * wb(0, j) + wing_y * wb(1, j)) *
+                                              regular_diag[j];
+                }
+        }
+    }
+    else
+    {
+        auto body_average = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+#pragma omp parallel for schedule(static) collapse(2)
+        for (int ilo = 0; ilo != desc_body.m_loc(); ++ilo)
+        {
+            for (int jlo = 0; jlo != desc_body.n_loc(); ++jlo)
+            {
+                const int i = desc_body.indx_l2g_r(ilo);
+                const int j = desc_body.indx_l2g_c(jlo);
+                const auto bw_i0 = bw(i, 0), bw_i1 = bw(i, 1);
+                const auto wb_j0 = wb(0, j), wb_j1 = wb(1, j);
+                body_average(ilo, jlo) =
+                    numeric_area * (body_inv(ilo, jlo) - (i == j ? 1.0 : 0.0)) +
+                    bw_i0 * (i1_xx * wb_j0 + i1_xy * wb_j1) +
+                    bw_i1 * (i1_xy * wb_j0 + i1_yy * wb_j1);
+            }
+        }
+
+        auto regular_body_sqrt = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+        ScalapackConnector::pgemr2d_f(nbody, nbody, regular_coulomb_basis.ptr(), 2, 2,
+                                      desc_nabf_nabf_opt.desc, regular_body_sqrt.ptr(), 1, 1,
+                                      desc_body.desc, blacs_h.ictxt);
+        ArrayDesc desc_body_host(blacs_h);
+        desc_body_host.init(desc_body.m(), desc_body.n(), desc_body.mb(), desc_body.nb(),
+                            desc_body.irsrc(), desc_body.icsrc());
+        auto body_tmp = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+        auto wc_body = init_local_mat<complex<double>>(desc_body, MAJOR::COL);
+        LaConnector::pgemm('N', 'N', nbody, nbody, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
+                           desc_body_host, body_average.ptr(), 1, 1, desc_body_host, C_ZERO,
+                           body_tmp.ptr(), 1, 1, desc_body_host);
+        LaConnector::pgemm('N', 'N', nbody, nbody, nbody, C_ONE, body_tmp.ptr(), 1, 1,
+                           desc_body_host, regular_body_sqrt.ptr(), 1, 1, desc_body_host,
+                           C_ZERO, wc_body.ptr(), 1, 1, desc_body_host);
+        ScalapackConnector::pgemr2d_f(nbody, nbody, wc_body.ptr(), 1, 1, desc_body.desc, chi0.ptr(),
+                                      2, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+
+        ArrayDesc desc_body_head(blacs_h);
+        desc_body_head.init(nbody, 1, desc_body.mb(), 1, 0, 0);
+        ArrayDesc desc_head_body(blacs_h);
+        desc_head_body.init(1, nbody, 1, desc_body.nb(), 0, 0);
+        auto body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
+        auto head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
+        for (int i = 0; i != nbody; ++i)
+        {
+            const int ilo = desc_body_head.indx_g2l_r(i);
+            const int jlo = desc_body_head.indx_g2l_c(0);
+            if (ilo >= 0 && jlo >= 0) body_head(ilo, jlo) = wing_x * bw(i, 0) + wing_y * bw(i, 1);
+            const int irow = desc_head_body.indx_g2l_r(0);
+            const int jcol = desc_head_body.indx_g2l_c(i);
+            if (irow >= 0 && jcol >= 0) head_body(irow, jcol) = wing_x * wb(0, i) + wing_y * wb(1, i);
+        }
+
+        auto wc_body_head = init_local_mat<complex<double>>(desc_body_head, MAJOR::COL);
+        auto wc_head_body = init_local_mat<complex<double>>(desc_head_body, MAJOR::COL);
+        LaConnector::pgemm('N', 'N', nbody, 1, nbody, C_ONE, regular_body_sqrt.ptr(), 1, 1,
+                           desc_body_host, body_head.ptr(), 1, 1, desc_body_head, C_ZERO,
+                           wc_body_head.ptr(), 1, 1, desc_body_head);
+        LaConnector::pgemm('N', 'N', 1, nbody, nbody, C_ONE, head_body.ptr(), 1, 1,
+                           desc_head_body, regular_body_sqrt.ptr(), 1, 1, desc_body_host,
+                           C_ZERO, wc_head_body.ptr(), 1, 1, desc_head_body);
+        for (std::size_t i = 0; i != wc_body_head.size(); ++i)
+            wc_body_head.ptr()[i] *= pw_to_auxiliary_scale;
+        for (std::size_t i = 0; i != wc_head_body.size(); ++i)
+            wc_head_body.ptr()[i] *= pw_to_auxiliary_scale;
+        ScalapackConnector::pgemr2d_f(nbody, 1, wc_body_head.ptr(), 1, 1, desc_body_head.desc,
+                                      chi0.ptr(), 2, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+        ScalapackConnector::pgemr2d_f(1, nbody, wc_head_body.ptr(), 1, 1, desc_head_body.desc,
+                                      chi0.ptr(), 1, 2, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+    }
 
     const int ilo_head = desc_nabf_nabf_opt.indx_g2l_r(0);
     const int jlo_head = desc_nabf_nabf_opt.indx_g2l_c(0);
@@ -5149,10 +5771,18 @@ void diele_func::assign_chi0(matrix_m<std::complex<double>> &chi0_block,
 
     using global::profiler;
     profiler.start("assign_chi0");
-    comm_h.barrier();
+    if (comm_h.nprocs > 1) comm_h.barrier();
 
-    ScalapackConnector::pgemr2d_f(n_abf, n_abf, this->chi0.ptr(), 1, 1, desc_nabf_nabf_opt.desc,
-                                  chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+    if (blacs_h.nprocs == 1 && chi0_block.size() == this->chi0.size())
+    {
+        if (chi0_block.size() > 0)
+            std::copy_n(this->chi0.ptr(), chi0_block.size(), chi0_block.ptr());
+    }
+    else
+    {
+        ScalapackConnector::pgemr2d_f(n_abf, n_abf, this->chi0.ptr(), 1, 1, desc_nabf_nabf_opt.desc,
+                                      chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc, blacs_h.ictxt);
+    }
 
     profiler.stop("assign_chi0");
 }

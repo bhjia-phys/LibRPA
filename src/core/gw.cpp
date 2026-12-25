@@ -2031,61 +2031,81 @@ static void build_gf_libri_kblacs_para(
             symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw);
     global::ofs_myid << "GW kBLACS GF IBZ-input restore: "
                      << (restore_symmetry_kstars ? "on" : "off") << std::endl;
-    std::map<double, std::map<Vector3_Order<int>, Matz>> gf_taus_Rs_cplx;
-    if (restore_symmetry_kstars && mf.get_n_spinor() == 2)
+    std::map<double, std::map<Vector3_Order<int>, matrix_m<Tdata>>> gf_taus_Rs;
+    if constexpr (is_complex<Tdata>())
     {
-        // Spinor mean field: restore all four spin blocks through the unified
-        // (g, U_s, eta) kernel, then extract the requested (bra, ket) channel.
-        gf_taus_Rs_cplx = extract_spinor_gf_block_kblacs(
-            get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
-                ispin, mf, kfrac_list, taus, Rs, kblacs_ctxt, desc_wfc, desc_gf, symmetry_context,
-                pbc, atbasis_wfc),
-            ispinor_bra, ispinor_ket);
-    }
-    else if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
-    {
-        gf_taus_Rs_cplx = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
-            ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt, desc_wfc,
-            desc_gf, symmetry_context, pbc, atbasis_wfc);
+        if (restore_symmetry_kstars && mf.get_n_spinor() == 2)
+        {
+            // Spinor mean field: restore all four spin blocks through the unified
+            // (g, U_s, eta) kernel, then extract the requested (bra, ket) channel.
+            gf_taus_Rs = extract_spinor_gf_block_kblacs(
+                get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
+                    ispin, mf, kfrac_list, taus, Rs, kblacs_ctxt, desc_wfc, desc_gf, symmetry_context,
+                    pbc, atbasis_wfc),
+                ispinor_bra, ispinor_ket);
+        }
+        else if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
+        {
+            gf_taus_Rs = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
+                ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt, desc_wfc,
+                desc_gf, symmetry_context, pbc, atbasis_wfc);
+        }
+        else
+        {
+            gf_taus_Rs =
+                get_gf_cplx_imagtimes_Rs_kblacs_para(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list,
+                                                     taus, Rs, kblacs_ctxt, desc_wfc, desc_gf);
+        }
     }
     else
     {
-        gf_taus_Rs_cplx =
-            get_gf_cplx_imagtimes_Rs_kblacs_para(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list,
-                                                 taus, Rs, kblacs_ctxt, desc_wfc, desc_gf);
+        if (restore_symmetry_kstars || (use_symmetry_context && mf.get_n_spinor() == 1))
+        {
+            gf_taus_Rs = get_symmetry_restored_gf_real_imagtimes_Rs_kblacs_para(
+                ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, taus, Rs, kblacs_ctxt, desc_wfc,
+                desc_gf, symmetry_context, pbc, atbasis_wfc);
+        }
+        else
+        {
+            gf_taus_Rs =
+                get_gf_real_imagtimes_Rs_kblacs_para(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list,
+                                                     taus, Rs, kblacs_ctxt, desc_wfc, desc_gf);
+        }
     }
 
-    for (auto &tau_gf_R_cplx: gf_taus_Rs_cplx)
+    std::vector<double> mat_taus;
+    std::vector<Vector3_Order<int>> mat_Rs;
+    std::vector<const matrix_m<Tdata> *> mat_ptrs;
+    for (const double tau : taus)
     {
-        const auto &tau = tau_gf_R_cplx.first;
-        auto &gf_R_cplx = tau_gf_R_cplx.second;
-        for (auto &R_gf_cplx: gf_R_cplx)
+        auto &gf_R = gf_taus_Rs.at(tau);
+        for (const auto &R_gf : gf_R)
         {
-            const auto &R = R_gf_cplx.first;
-            auto &mat_blacs = R_gf_cplx.second;
-            auto pair_mat =
-                get_ap_map_from_blacs_dist_scheduler(mat_blacs, sched, atbasis_wfc,
-                                                     atbasis_wfc, desc_gf);
-            for (auto &[pair, mat_ap]: pair_mat)
-            {
-                const auto &I = as_int(pair.first);
-                const auto &J = as_int(pair.second);
-                const auto &n_I = atbasis_wfc.get_atom_nb(I);
-                const auto &n_J = atbasis_wfc.get_atom_nb(J);
-                mat_ap.swap_to_row_major();
-                if constexpr (is_complex<Tdata>())
-                {
-                    tau_gf_libri[tau][I][{J, {R.x, R.y, R.z}}] =
-                        RI::Tensor<Tdata>({n_I, n_J}, mat_ap.sptr());
-                }
-                else
-                {
-                    tau_gf_libri[tau][I][{J, {R.x, R.y, R.z}}] =
-                        RI::Tensor<Tdata>({n_I, n_J}, mat_ap.get_real().sptr());
-                }
-            }
-            mat_blacs.clear();
+            mat_taus.push_back(tau);
+            mat_Rs.push_back(R_gf.first);
+            mat_ptrs.push_back(&R_gf.second);
         }
+    }
+    std::vector<ap_p_map<matrix_m<Tdata>>> pair_mats;
+    fill_ap_maps_batch_from_blacs_dist_scheduler<Tdata>(
+        pair_mats, mat_ptrs, sched, atbasis_wfc, atbasis_wfc, desc_gf);
+    gf_taus_Rs.clear();
+
+    for (std::size_t idx = 0; idx < mat_Rs.size(); ++idx)
+    {
+        const double tau = mat_taus[idx];
+        const auto &R = mat_Rs[idx];
+        auto &dst_map = tau_gf_libri[tau];
+        for (auto &[pair, mat_ap] : pair_mats[idx])
+        {
+            const auto I = as_int(pair.first);
+            const auto J = as_int(pair.second);
+            const auto n_I = atbasis_wfc.get_atom_nb(I);
+            const auto n_J = atbasis_wfc.get_atom_nb(J);
+            if (mat_ap.is_col_major()) mat_ap.swap_to_row_major();
+            dst_map[I][{J, {R.x, R.y, R.z}}] = RI::Tensor<Tdata>({n_I, n_J}, mat_ap.sptr());
+        }
+        pair_mats[idx].clear();
     }
 
     global::profiler.stop("g0w0_build_gf_libri_kblacs_para");
@@ -2164,11 +2184,22 @@ static void prepare_dense_wc_libri(
     {
         global::profiler.start("g0w0_build_spacetime_prep_Wc_all",
                                "Prepare LibRI Wc object");
-        for (auto &[R, mat_blacs] : map_R_mat)
+        std::vector<Vector3_Order<int>> Rs;
+        std::vector<const matrix_m<Tin> *> mats;
+        Rs.reserve(map_R_mat.size());
+        mats.reserve(map_R_mat.size());
+        for (const auto &[R, mat_blacs] : map_R_mat)
         {
-            auto pair_mat = get_ap_map_from_blacs_dist_scheduler(
-                mat_blacs, sched, atbasis_abf, atbasis_abf, ad_Wc);
-            for (auto &[pair, mat_ap] : pair_mat)
+            Rs.push_back(R);
+            mats.push_back(&mat_blacs);
+        }
+        std::vector<ap_p_map<matrix_m<Tin>>> pair_mats;
+        fill_ap_maps_batch_from_blacs_dist_scheduler(
+            pair_mats, mats, sched, atbasis_abf, atbasis_abf, ad_Wc);
+        for (std::size_t ir = 0; ir < Rs.size(); ++ir)
+        {
+            const auto &R = Rs[ir];
+            for (auto &[pair, mat_ap] : pair_mats[ir])
             {
                 const auto I = as_int(pair.first);
                 const auto J = as_int(pair.second);
@@ -2178,7 +2209,7 @@ static void prepare_dense_wc_libri(
                 tau_Wc_libri[tau][I][{J, {R.x, R.y, R.z}}] =
                     make_dense_wc_libri_tensor<Tout>(mat_ap, nabf_I, nabf_J);
             }
-            mat_blacs.clear();
+            pair_mats[ir].clear();
         }
         map_R_mat.clear();
         release_free_mem();
@@ -2533,7 +2564,8 @@ void G0W0::build_spacetime(
     const BlacsCtxtHandler *blacs_ctxt_h,
     const ArrayDesc *desc_wfc_in,
     std::map<double, std::map<Vector3_Order<int>, Matd>> *Wc_gamma_freq_R,
-    [[maybe_unused]] bool use_gpu)
+    [[maybe_unused]] bool use_gpu,
+    GreenFunctionCache *gf_cache)
 {
     using global::profiler;
     using global::lib_printf_root;
@@ -3282,26 +3314,44 @@ void G0W0::build_spacetime(
                     const std::vector<double> taus{tau, -tau};
                     if (use_complex_tensor)
                     {
-                        if (this->is_eigvec_k_distributed_)
-                        {
-                            auto build_pair = [&](int bra, int ket, auto &greens) {
+                        auto fetch_or_build_cplx = [&](int bra, int ket, auto &greens) {
+                            if (gf_cache)
+                            {
+                                ztensor_map pos, neg;
+                                if (gf_cache->take<cplxdb>(tau, ispin, bra, ket, pos, neg))
+                                {
+                                    greens.clear();
+                                    greens.emplace(tau, std::move(pos));
+                                    greens.emplace(-tau, std::move(neg));
+                                    return;
+                                }
+                            }
+                            if (this->is_eigvec_k_distributed_)
                                 build_gf_libri_kblacs_para(
                                     mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
                                     ispin, bra, ket, this->pbc, this->symmetry_context, use_gf_symmetry,
                                     this->pbc.kfrac_list, taus, Rs_gf, greens);
-                            };
+                            else
+                                build_gf_libri_kserial(mf, atbasis_wfc, ispin, bra, ket, this->pbc,
+                                                    this->symmetry_context,
+                                                    use_gf_symmetry,
+                                                    this->pbc.kfrac_list,
+                                                    taus, IJR_local_gf, greens);
+                        };
+                        if (this->is_eigvec_k_distributed_)
+                        {
                             if (ispinor_bra == 1 && fallback[ispinor_ket])
                             {
                                 tau_gf_libri_cplx.swap(*fallback[ispinor_ket]);
                                 fallback[ispinor_ket].reset();
                             }
                             else
-                                build_pair(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
+                                fetch_or_build_cplx(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
 #ifdef LIBRPA_USE_LIBGDLA
                             if (real_wc && ispinor_bra == 0)
                             {
                                 decltype(tau_gf_libri_cplx) other;
-                                build_pair(1, 1 - ispinor_ket, other);
+                                fetch_or_build_cplx(1, 1 - ispinor_ket, other);
                                 const double sign = ispinor_ket == 0 ? 1 : -1;
                                 paired_spin[ispinor_ket] = soc_tr::agree(comm_h.comm,
                                     soc_tr::compare(tau_gf_libri_cplx.at(tau), other.at(tau), sign),
@@ -3315,27 +3365,37 @@ void G0W0::build_spacetime(
                         }
                         else
                         {
-                            build_gf_libri_kserial(mf, atbasis_wfc, ispin, ispinor_bra, ispinor_ket, this->pbc,
-                                                this->symmetry_context,
-                                                use_gf_symmetry,
-                                                this->pbc.kfrac_list,
-                                                taus, IJR_local_gf, tau_gf_libri_cplx);
+                            fetch_or_build_cplx(ispinor_bra, ispinor_ket, tau_gf_libri_cplx);
                         }
                     }
                     else
                     {
-                        if (this->is_eigvec_k_distributed_)
-                            build_gf_libri_kblacs_para(
-                                mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
-                                ispin, ispinor_bra, ispinor_ket, this->pbc,
-                                this->symmetry_context, use_gf_symmetry,
-                                this->pbc.kfrac_list, taus, Rs_gf, tau_gf_libri);
-                        else
-                            build_gf_libri_kserial(mf, atbasis_wfc, ispin, ispinor_bra, ispinor_ket, this->pbc,
-                                                this->symmetry_context,
-                                                use_gf_symmetry,
-                                                this->pbc.kfrac_list,
-                                                taus, IJR_local_gf, tau_gf_libri);
+                        bool reused = false;
+                        if (gf_cache)
+                        {
+                            dtensor_map pos, neg;
+                            if (gf_cache->take<double>(tau, ispin, ispinor_bra, ispinor_ket, pos, neg))
+                            {
+                                tau_gf_libri.emplace(tau, std::move(pos));
+                                tau_gf_libri.emplace(-tau, std::move(neg));
+                                reused = true;
+                            }
+                        }
+                        if (!reused)
+                        {
+                            if (this->is_eigvec_k_distributed_)
+                                build_gf_libri_kblacs_para(
+                                    mf, kblacs_ctxt, desc_wfc, desc_gf, sched_gf, atbasis_wfc,
+                                    ispin, ispinor_bra, ispinor_ket, this->pbc,
+                                    this->symmetry_context, use_gf_symmetry,
+                                    this->pbc.kfrac_list, taus, Rs_gf, tau_gf_libri);
+                            else
+                                build_gf_libri_kserial(mf, atbasis_wfc, ispin, ispinor_bra, ispinor_ket, this->pbc,
+                                                    this->symmetry_context,
+                                                    use_gf_symmetry,
+                                                    this->pbc.kfrac_list,
+                                                    taus, IJR_local_gf, tau_gf_libri);
+                        }
                     }
                     // if (itau == 0 && ispin == 0)  // debug
                     // {

@@ -223,165 +223,189 @@ void validate_symmetry_band_weights(const MeanField &mf, const AtomicBasis &basi
     const int stride = owners ? owners->nprocs : 1;
     if (stride <= 0 || (owners && (owners->myid < 0 || owners->myid >= stride)))
         throw LIBRPA_RUNTIME_ERROR("Invalid magnetic covariance owner communicator");
+    std::vector<int> targets;
     for (int target = owners ? owners->myid : 0; target < mf.get_n_kpoints(); target += stride)
+        targets.push_back(target);
+    std::exception_ptr first_error;
+    int has_error = 0;
+#pragma omp parallel for schedule(dynamic) if (targets.size() > 1)
+    for (int idx = 0; idx < static_cast<int>(targets.size()); ++idx)
     {
-        std::vector<ComplexMatrix> inverse;
-        for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+        int failed = 0;
+#pragma omp atomic read
+        failed = has_error;
+        if (failed) continue;
+        try
         {
-            auto c = packed(spin, target);
-            const auto adjoint = transpose(c, true);
-            const bool rectangular = bands != dimension;
-            if (rectangular) c = adjoint * c;
-            const auto gram = c;
-            std::vector<int> pivot(bands);
-            std::vector<std::complex<double>> work(bands);
-            int info = 0;
-            LapackConnector::getrf(bands, bands, c.c, bands, pivot.data(), info);
-            if (!info)
-                LapackConnector::getri(bands, c.c, bands, pivot.data(), work.data(), bands, info);
-            if (info)
-                throw LIBRPA_RUNTIME_ERROR("magnetic endpoint weights found a singular KS frame");
-            if (rectangular)
-            {
-                const auto infinity_norm = [](const ComplexMatrix &matrix)
-                {
-                    double result = 0;
-                    for (int row = 0; row < matrix.nr; ++row)
-                    {
-                        double sum = 0;
-                        for (int col = 0; col < matrix.nc; ++col)
-                            sum += std::abs(matrix(row, col));
-                        if (!std::isfinite(sum))
-                            return std::numeric_limits<double>::infinity();
-                        result = std::max(result, sum);
-                    }
-                    return result;
-                };
-                const double condition = infinity_norm(gram) * infinity_norm(c);
-                if (!std::isfinite(condition) ||
-                    condition * std::numeric_limits<double>::epsilon() > tolerance)
-                    throw LIBRPA_RUNTIME_ERROR("magnetic covariance found an ill-conditioned KS frame");
-                // A left inverse recovers the sewing only inside the retained
-                // span. The reconstruction check below must also pass.
-                c = c * adjoint;
-            }
-            inverse.push_back(std::move(c));
-        }
-        for (std::size_t operation = 0; operation < context.spin_operations.size(); ++operation)
-        {
-            const auto &op = context.spin_operations[operation];
-            auto source_k = apply_space_group_rotation_to_kpoint(
-                context.rspace_operations.at(op.spatial_id), pbc.kfrac_list[target]);
-            if (op.antiunitary) source_k = source_k * -1.0;
-            const int source =
-                fold_fractional_kpoint_to_targets(source_k, pbc.kfrac_list, 1e-8).target_k_index;
-            if (source < 0)
-                throw LIBRPA_RUNTIME_ERROR(
-                    "magnetic endpoint weights require a symmetry-closed k grid");
-            auto member = build_symmetry_kspace_operation_member(
-                context, static_cast<int>(op.spatial_id), op.antiunitary, pbc.kfrac_list[target],
-                pbc.kfrac_list[source], lmax);
-            member.action_id = operation;
+            const int target = targets[idx];
+            std::vector<ComplexMatrix> inverse;
             for (int spin = 0; spin < mf.get_n_spins(); ++spin)
             {
-                ComplexMatrix generated(dimension, bands);
-                if (components == 2)
+                auto c = packed(spin, target);
+                const auto adjoint = transpose(c, true);
+                const bool rectangular = bands != dimension;
+                if (rectangular) c = adjoint * c;
+                const auto gram = c;
+                std::vector<int> pivot(bands);
+                std::vector<std::complex<double>> work(bands);
+                int info = 0;
+                LapackConnector::getrf(bands, bands, c.c, bands, pivot.data(), info);
+                if (!info)
+                    LapackConnector::getri(bands, c.c, bands, pivot.data(), work.data(), bands, info);
+                if (info)
+                    throw LIBRPA_RUNTIME_ERROR("magnetic endpoint weights found a singular KS frame");
+                if (rectangular)
                 {
-                    const std::array<ComplexMatrix, 2> source_c{*mf.find_wfc(spin, 0, source),
-                                                                *mf.find_wfc(spin, 1, source)};
-                    const auto rotated = rotate_headwing_spinor_wfc_to_kstar_member(
-                        context, member, layouts, atom_nw, pbc.kfrac_list[source], source_c,
-                        &pbc.kfrac_list[target]);
-                    for (int component = 0; component < 2; ++component)
-                        for (int ao = 0; ao < naos; ++ao)
-                            for (int band = 0; band < bands; ++band)
-                                generated(component * naos + ao, band) =
-                                    rotated[component](band, ao);
-                }
-                else
-                    generated =
-                        transpose(rotate_headwing_wfc_to_kstar_member(
-                                      context, member, layouts, atom_nw, pbc.kfrac_list[source],
-                                      *mf.find_wfc(spin, 0, source), &pbc.kfrac_list[target]),
-                                  false);
-                const auto sewing = inverse[spin] * generated;
-                const auto metric = transpose(sewing, true) * sewing;
-                // Sewing maps source columns into target rows. B^dagger B acts
-                // on the source only. Report its indices separately from the
-                // energy/occupation commutators, which have one index at each k.
-                struct Peak
-                {
-                    double value = 0;
-                    int row = -1, col = -1;
-                    void record(double x, int i, int j)
+                    const auto infinity_norm = [](const ComplexMatrix &matrix)
                     {
-                        if (!std::isfinite(x))
-                            throw LIBRPA_RUNTIME_ERROR("magnetic covariance found non-finite residual");
-                        if (x > value) *this = {x, i, j};
-                    }
-                };
-                Peak span, unitarity, energy, occupation, endpoint;
-                if (bands != dimension)
-                {
-                    const auto reconstructed = packed(spin, target) * sewing;
-                    double scale = 0;
-                    for (int i = 0; i < generated.size; ++i)
-                    {
-                        span.record(std::abs(reconstructed.c[i] - generated.c[i]),
-                                    i / bands, i % bands);
-                        scale = std::max(scale, std::abs(generated.c[i]));
-                    }
-                    if (!(scale > 0))
-                        throw LIBRPA_RUNTIME_ERROR("magnetic covariance found a zero KS frame");
-                    span.value /= scale;
-                }
-                for (int row = 0; row < bands; ++row)
-                    for (int col = 0; col < bands; ++col)
-                    {
-                        unitarity.record(std::abs(metric(row, col) - (row == col ? 1.0 : 0.0)),
-                                         row, col);
-                        const double b = std::abs(sewing(row, col));
-                        const double et = mf.get_eigenvals()[spin](target, row);
-                        const double es = mf.get_eigenvals()[spin](source, col);
-                        energy.record(b * std::abs(et - es) /
-                                          std::max({1.0, std::abs(et), std::abs(es)}),
-                                      row, col);
-                        occupation.record(b * mf.get_n_kpoints() *
-                                              std::abs(mf.get_weight()[spin](target, row) -
-                                                       mf.get_weight()[spin](source, col)),
-                                          row, col);
-                        if (!weights.empty())
-                            endpoint.record(b * std::abs(weights[spin][target][row] -
-                                                         weights[spin][source][col]),
-                                            row, col);
-                    }
-                const auto residual = std::max({span.value, unitarity.value, energy.value,
-                                                occupation.value, endpoint.value});
-                if (!std::isfinite(residual) || residual > tolerance)
-                {
-                    std::ostringstream message;
-                    message << "magnetic KS/endpoint-weight covariance failed: k=" << target
-                            << ", source=" << source << ", spin=" << spin
-                            << ", operation=" << operation << ", residual=" << residual
-                            << ", spatial_id=" << op.spatial_id << ", antiunitary=" << op.antiunitary
-                            << ", tolerance=" << tolerance;
-                    const auto report = [&](const char *name, const Peak &peak, const char *indices)
-                    {
-                        message << ", " << name << "=" << peak.value;
-                        if (peak.value > tolerance)
-                            message << " (" << indices << " 1-based: " << peak.row + 1
-                                    << "," << peak.col + 1 << ")";
+                        double result = 0;
+                        for (int row = 0; row < matrix.nr; ++row)
+                        {
+                            double sum = 0;
+                            for (int col = 0; col < matrix.nc; ++col)
+                                sum += std::abs(matrix(row, col));
+                            if (!std::isfinite(sum))
+                                return std::numeric_limits<double>::infinity();
+                            result = std::max(result, sum);
+                        }
+                        return result;
                     };
-                    if (bands != dimension) report("span", span, "component-AO/source band");
-                    report("unitarity", unitarity, "source/source bands");
-                    report("energy", energy, "target/source bands");
-                    report("occupation", occupation, "target/source bands");
-                    if (!weights.empty()) report("endpoint", endpoint, "target/source bands");
-                    throw LIBRPA_RUNTIME_ERROR(message.str());
+                    const double condition = infinity_norm(gram) * infinity_norm(c);
+                    if (!std::isfinite(condition) ||
+                        condition * std::numeric_limits<double>::epsilon() > tolerance)
+                        throw LIBRPA_RUNTIME_ERROR("magnetic covariance found an ill-conditioned KS frame");
+                    // A left inverse recovers the sewing only inside the retained
+                    // span. The reconstruction check below must also pass.
+                    c = c * adjoint;
+                }
+                inverse.push_back(std::move(c));
+            }
+            for (std::size_t operation = 0; operation < context.spin_operations.size(); ++operation)
+            {
+                const auto &op = context.spin_operations[operation];
+                auto source_k = apply_space_group_rotation_to_kpoint(
+                    context.rspace_operations.at(op.spatial_id), pbc.kfrac_list[target]);
+                if (op.antiunitary) source_k = source_k * -1.0;
+                const int source =
+                    fold_fractional_kpoint_to_targets(source_k, pbc.kfrac_list, 1e-8).target_k_index;
+                if (source < 0)
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "magnetic endpoint weights require a symmetry-closed k grid");
+                auto member = build_symmetry_kspace_operation_member(
+                    context, static_cast<int>(op.spatial_id), op.antiunitary, pbc.kfrac_list[target],
+                    pbc.kfrac_list[source], lmax);
+                member.action_id = operation;
+                for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+                {
+                    ComplexMatrix generated(dimension, bands);
+                    if (components == 2)
+                    {
+                        const std::array<ComplexMatrix, 2> source_c{*mf.find_wfc(spin, 0, source),
+                                                                    *mf.find_wfc(spin, 1, source)};
+                        const auto rotated = rotate_headwing_spinor_wfc_to_kstar_member(
+                            context, member, layouts, atom_nw, pbc.kfrac_list[source], source_c,
+                            &pbc.kfrac_list[target]);
+                        for (int component = 0; component < 2; ++component)
+                            for (int ao = 0; ao < naos; ++ao)
+                                for (int band = 0; band < bands; ++band)
+                                    generated(component * naos + ao, band) =
+                                        rotated[component](band, ao);
+                    }
+                    else
+                        generated =
+                            transpose(rotate_headwing_wfc_to_kstar_member(
+                                          context, member, layouts, atom_nw, pbc.kfrac_list[source],
+                                          *mf.find_wfc(spin, 0, source), &pbc.kfrac_list[target]),
+                                      false);
+                    const auto sewing = inverse[spin] * generated;
+                    const auto metric = transpose(sewing, true) * sewing;
+                    // Sewing maps source columns into target rows. B^dagger B acts
+                    // on the source only. Report its indices separately from the
+                    // energy/occupation commutators, which have one index at each k.
+                    struct Peak
+                    {
+                        double value = 0;
+                        int row = -1, col = -1;
+                        void record(double x, int i, int j)
+                        {
+                            if (!std::isfinite(x))
+                                throw LIBRPA_RUNTIME_ERROR("magnetic covariance found non-finite residual");
+                            if (x > value) *this = {x, i, j};
+                        }
+                    };
+                    Peak span, unitarity, energy, occupation, endpoint;
+                    if (bands != dimension)
+                    {
+                        const auto reconstructed = packed(spin, target) * sewing;
+                        double scale = 0;
+                        for (int i = 0; i < generated.size; ++i)
+                        {
+                            span.record(std::abs(reconstructed.c[i] - generated.c[i]),
+                                        i / bands, i % bands);
+                            scale = std::max(scale, std::abs(generated.c[i]));
+                        }
+                        if (!(scale > 0))
+                            throw LIBRPA_RUNTIME_ERROR("magnetic covariance found a zero KS frame");
+                        span.value /= scale;
+                    }
+                    for (int row = 0; row < bands; ++row)
+                        for (int col = 0; col < bands; ++col)
+                        {
+                            unitarity.record(std::abs(metric(row, col) - (row == col ? 1.0 : 0.0)),
+                                             row, col);
+                            const double b = std::abs(sewing(row, col));
+                            const double et = mf.get_eigenvals()[spin](target, row);
+                            const double es = mf.get_eigenvals()[spin](source, col);
+                            energy.record(b * std::abs(et - es) /
+                                              std::max({1.0, std::abs(et), std::abs(es)}),
+                                          row, col);
+                            occupation.record(b * mf.get_n_kpoints() *
+                                                  std::abs(mf.get_weight()[spin](target, row) -
+                                                           mf.get_weight()[spin](source, col)),
+                                              row, col);
+                            if (!weights.empty())
+                                endpoint.record(b * std::abs(weights[spin][target][row] -
+                                                             weights[spin][source][col]),
+                                                row, col);
+                        }
+                    const auto residual = std::max({span.value, unitarity.value, energy.value,
+                                                    occupation.value, endpoint.value});
+                    if (!std::isfinite(residual) || residual > tolerance)
+                    {
+                        std::ostringstream message;
+                        message << "magnetic KS/endpoint-weight covariance failed: k=" << target
+                                << ", source=" << source << ", spin=" << spin
+                                << ", operation=" << operation << ", residual=" << residual
+                                << ", spatial_id=" << op.spatial_id << ", antiunitary=" << op.antiunitary
+                                << ", tolerance=" << tolerance;
+                        const auto report = [&](const char *name, const Peak &peak, const char *indices)
+                        {
+                            message << ", " << name << "=" << peak.value;
+                            if (peak.value > tolerance)
+                                message << " (" << indices << " 1-based: " << peak.row + 1
+                                        << "," << peak.col + 1 << ")";
+                        };
+                        if (bands != dimension) report("span", span, "component-AO/source band");
+                        report("unitarity", unitarity, "source/source bands");
+                        report("energy", energy, "target/source bands");
+                        report("occupation", occupation, "target/source bands");
+                        if (!weights.empty()) report("endpoint", endpoint, "target/source bands");
+                        throw LIBRPA_RUNTIME_ERROR(message.str());
+                    }
                 }
             }
         }
+        catch (...)
+        {
+#pragma omp critical(validate_sym_band_weights_err)
+            {
+                if (!first_error) first_error = std::current_exception();
+            }
+#pragma omp atomic write
+            has_error = 1;
+        }
     }
+    if (first_error) std::rethrow_exception(first_error);
 }
 
 void redistribute_meanfield_eigvecs_kblacs(
@@ -804,31 +828,57 @@ static void pgemm_wfc_scaled_wfc_h(const int n_aos, const int n_cols,
 #else
     (void)immutable_bra_key;
     global::profiler.start("pgemm_entry_wait", LIBRPA_VERBOSE_DEBUG);
-    blacs_h.barrier();
+    if (blacs_h.nprocs > 1) blacs_h.barrier();
     global::profiler.stop("pgemm_entry_wait");
     global::profiler.start("pgemm", LIBRPA_VERBOSE_DEBUG);
-    ScalapackConnector::pgemm_f('N', 'C', n_aos, n_aos, n_cols, C_ONE,
-                                wfc_bra, 1, 1,
-                                workspace.desc_wfc_compute.desc,
-                                scaled_wfc_ket, 1, 1,
-                                workspace.desc_wfc_compute.desc,
-                                C_ZERO, out_opt, 1, 1,
-                                workspace.desc_out_opt.desc);
+    if (blacs_h.nprocs == 1)
+    {
+        if (n_aos > 0 && n_cols > 0)
+            LapackConnector::gemm_f('N', 'C', n_aos, n_aos, n_cols, C_ONE,
+                                    wfc_bra, workspace.desc_wfc_compute.lld(),
+                                    scaled_wfc_ket, workspace.desc_wfc_compute.lld(),
+                                    C_ZERO, out_opt, workspace.desc_out_opt.lld());
+        else if (n_aos > 0)
+            std::fill_n(out_opt, static_cast<std::size_t>(workspace.desc_out_opt.lld()) * n_aos, C_ZERO);
+    }
+    else
+    {
+        ScalapackConnector::pgemm_f('N', 'C', n_aos, n_aos, n_cols, C_ONE,
+                                    wfc_bra, 1, 1,
+                                    workspace.desc_wfc_compute.desc,
+                                    scaled_wfc_ket, 1, 1,
+                                    workspace.desc_wfc_compute.desc,
+                                    C_ZERO, out_opt, 1, 1,
+                                    workspace.desc_out_opt.desc);
+    }
     global::profiler.stop("pgemm");
     global::profiler.start("pgemm_exit_wait", LIBRPA_VERBOSE_DEBUG);
-    blacs_h.barrier();
+    if (blacs_h.nprocs > 1) blacs_h.barrier();
     global::profiler.stop("pgemm_exit_wait");
 #endif
     global::profiler.start("pgemr2d", LIBRPA_VERBOSE_DEBUG);
-    ScalapackConnector::pgemr2d_f(n_aos, n_aos,
-                                  out_opt, 1, 1,
-                                  workspace.desc_out_opt.desc,
-                                  out.ptr() == nullptr ? dummy.data() : out.ptr(),
-                                  1, 1, desc_out.desc,
-                                  blacs_h.ictxt);
+    if (blacs_h.nprocs == 1 &&
+        workspace.desc_out_opt.m_loc() == desc_out.m_loc() &&
+        workspace.desc_out_opt.n_loc() == desc_out.n_loc() &&
+        workspace.desc_out_opt.lld() == desc_out.lld())
+    {
+        const std::size_t copy_elems =
+            static_cast<std::size_t>(desc_out.m_loc()) * desc_out.n_loc();
+        if (copy_elems > 0 && out.ptr() != nullptr)
+            std::memcpy(out.ptr(), out_opt, copy_elems * sizeof(cplxdb));
+    }
+    else
+    {
+        ScalapackConnector::pgemr2d_f(n_aos, n_aos,
+                                      out_opt, 1, 1,
+                                      workspace.desc_out_opt.desc,
+                                      out.ptr() == nullptr ? dummy.data() : out.ptr(),
+                                      1, 1, desc_out.desc,
+                                      blacs_h.ictxt);
+    }
     global::profiler.stop("pgemr2d");
     global::profiler.start("pgemr2d_exit_wait", LIBRPA_VERBOSE_DEBUG);
-    blacs_h.barrier();
+    if (blacs_h.nprocs > 1) blacs_h.barrier();
     global::profiler.stop("pgemr2d_exit_wait");
     global::profiler.stop(__FUNCTION__);
 }
@@ -1607,13 +1657,14 @@ struct GFStarPlan
     std::vector<std::optional<GFStarColumn>> inverse;
     std::size_t total_sources = 0;
 
-    void pack(std::size_t source, const Matz &gf_k, Matz &kmat) const
+    template <typename TOut>
+    void pack_colmajor(std::size_t source, const Matz &gf_k, matrix_m<TOut> &kmat) const
     {
         auto matrix = matz_to_complex_matrix(gf_k);
         const int n = matrix.nr;
+        const std::size_t n_elem = static_cast<std::size_t>(n) * n;
         const auto first = offsets[source], last = offsets[source + 1];
         const auto stride = columns.size();
-        std::vector<cplxdb> scratch(n);
         // A split star can start at a different member. Undo its
         // antiunitary operation first, then return to the common IBZ gauge.
         if (inverse[source])
@@ -1622,6 +1673,7 @@ struct GFStarPlan
             if (op.conjugate)
                 for (int i = 0; i < n * n; ++i) matrix.c[i] = std::conj(matrix.c[i]);
             ComplexMatrix ibz(n, n);
+            std::vector<cplxdb> scratch(n);
             for (int i = 0; i < n; ++i)
             {
                 op.rotation.multiply_row(i, matrix.c, n, scratch.data());
@@ -1630,16 +1682,47 @@ struct GFStarPlan
             }
             matrix = std::move(ibz);
         }
-        for (auto col = first; col < last; ++col)
+        const int ncols = static_cast<int>(last - first);
+#pragma omp parallel if (ncols > 1)
         {
-            const auto &op = columns[col];
-            for (int i = 0; i < n; ++i)
+            std::vector<cplxdb> scratch(n);
+#pragma omp for schedule(static)
+            for (int idx = 0; idx < ncols; ++idx)
             {
-                op.rotation.multiply_row(i, matrix.c, n, scratch.data());
-                for (int j = 0; j < n; ++j)
+                const auto col = first + static_cast<std::size_t>(idx);
+                const auto &op = columns[col];
+                if constexpr (std::is_same_v<TOut, double>)
                 {
-                    const auto value = op.rotation.multiply_adjoint_column(scratch.data(), j);
-                    kmat.ptr()[col + stride * (i + n * j)] = op.conjugate ? std::conj(value) : value;
+                    double *dst_re = kmat.ptr() + col * n_elem;
+                    double *dst_im = kmat.ptr() + (stride + col) * n_elem;
+                    for (int i = 0; i < n; ++i)
+                    {
+                        op.rotation.multiply_row(i, matrix.c, n, scratch.data());
+                        for (int j = 0; j < n; ++j)
+                        {
+                            const auto raw = op.rotation.multiply_adjoint_column(scratch.data(), j);
+                            const auto value = op.conjugate ? std::conj(raw) : raw;
+                            const std::size_t pos = static_cast<std::size_t>(i) +
+                                                    static_cast<std::size_t>(n) * j;
+                            dst_re[pos] = value.real();
+                            dst_im[pos] = value.imag();
+                        }
+                    }
+                }
+                else
+                {
+                    cplxdb *dst = kmat.ptr() + col * n_elem;
+                    for (int i = 0; i < n; ++i)
+                    {
+                        op.rotation.multiply_row(i, matrix.c, n, scratch.data());
+                        for (int j = 0; j < n; ++j)
+                        {
+                            const auto raw = op.rotation.multiply_adjoint_column(scratch.data(), j);
+                            const std::size_t pos = static_cast<std::size_t>(i) +
+                                                    static_cast<std::size_t>(n) * j;
+                            dst[pos] = op.conjugate ? std::conj(raw) : raw;
+                        }
+                    }
                 }
             }
         }
@@ -1826,13 +1909,15 @@ static GFStarPlan build_full_grid_gf_plan(
     return plan;
 }
 
-static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
+template <typename TOut>
+static std::map<double, std::map<Vector3_Order<int>, matrix_m<TOut>>> gf_kblacs_impl(
     int ispin, int ispinor_bra, int ispinor_ket, const MeanField &mf,
     const std::vector<Vector3_Order<double>> &kfrac_list, std::vector<double> imagtimes,
     const std::vector<Vector3_Order<int>> &Rs,
     const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
     const std::vector<bool> &band_mask, const GFStarPlan *plan)
 {
+    constexpr bool is_real_out = std::is_same_v<TOut, double>;
     if (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands()))
         throw LIBRPA_RUNTIME_ERROR("Green's-function band mask has inconsistent size");
 
@@ -1867,7 +1952,7 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
     collect_Rs(Rs, n_Rs_all, Rs_all, nR_max, kblacs_ctxt.comm_kpoint_h);
     global::profiler.stop("gf_collect_Rs");
 
-    std::map<double, std::map<Vector3_Order<int>, Matz>> gf;
+    std::map<double, std::map<Vector3_Order<int>, matrix_m<TOut>>> gf;
     if (imagtimes.empty())
     {
         global::profiler.stop("get_gf_cplx_imagtimes_Rs_kblacs_para");
@@ -1875,7 +1960,7 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
     }
     if (nR_max == 0)
     {
-        for (const auto tau: imagtimes) gf.emplace(tau, std::map<Vector3_Order<int>, Matz>{});
+        for (const auto tau: imagtimes) gf.emplace(tau, std::map<Vector3_Order<int>, matrix_m<TOut>>{});
         global::profiler.stop("get_gf_cplx_imagtimes_Rs_kblacs_para");
         return gf;
     }
@@ -1908,16 +1993,85 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
     std::optional<SpatialFFT> fft;
     // Star expansion packs one column per target, not per local source.
     if (period && !plan) fft.emplace(SpatialFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, kfrac_list);
-    Matz kmat;
-    if (!fft) kmat.resize(nk_local, n_elem, MAJOR::COL);
+
+    const int nprocs_k = kblacs_ctxt.comm_kpoint_h.nprocs;
+    const int myid_k = kblacs_ctxt.comm_kpoint_h.myid;
+    std::vector<int> r_offsets(nprocs_k + 1, 0);
+    for (int pid = 0; pid < nprocs_k; ++pid)
+        r_offsets[pid + 1] = r_offsets[pid] + n_Rs_all[pid];
+    const int nR_total = r_offsets[nprocs_k];
+    std::vector<Vector3_Order<int>> Rs_flat;
+    matrix_m<TOut> kmat;
+    matrix_m<TOut> phase_mat;
+    bool phase_mat_ready = false;
+    const int k_cols = is_real_out ? 2 * nk_local : nk_local;
+    const auto &k_indices = plan ? plan->targets : iks_local;
+    const std::optional<std::array<int, 3>> slice_fft_period =
+        (!fft && nk_local > 0) ? SpatialFFT::mesh_period(kfrac_list) : std::nullopt;
+    std::optional<SpatialFFT> slice_fft;
+    if (!fft)
+    {
+        if (n_elem > 0 && k_cols > 0)
+            kmat.resize(n_elem, k_cols, MAJOR::COL);
+        Rs_flat.reserve(nR_total);
+        for (int pid = 0; pid < nprocs_k; ++pid)
+        {
+            for (int iR = 0; iR < n_Rs_all[pid]; ++iR)
+            {
+                const int index = pid * nR_max * 3 + iR * 3;
+                Rs_flat.emplace_back(Rs_all[index], Rs_all[index + 1], Rs_all[index + 2]);
+            }
+        }
+    }
+    auto ensure_phase_mat = [&]() {
+        if (phase_mat_ready || nk_local <= 0 || nR_total <= 0) return;
+        phase_mat.resize(k_cols, nR_total, MAJOR::COL);
+        const std::size_t n_pairs = static_cast<std::size_t>(nk_local) * nR_total;
+#pragma omp parallel for schedule(static) if (n_pairs > 4096)
+        for (int ir = 0; ir < nR_total; ++ir)
+        {
+            const auto &R = Rs_flat[ir];
+            if constexpr (is_real_out)
+            {
+                double *pcol = phase_mat.ptr() + static_cast<std::size_t>(ir) * k_cols;
+                for (int ik = 0; ik < nk_local; ++ik)
+                {
+                    const auto &k = kfrac_list[k_indices[ik]];
+                    const double angle = -(k.x * R.x + k.y * R.y + k.z * R.z) * TWO_PI;
+                    pcol[ik] = std::cos(angle);
+                    pcol[nk_local + ik] = -std::sin(angle);
+                }
+            }
+            else
+            {
+                cplxdb *pcol = phase_mat.ptr() + static_cast<std::size_t>(ir) * nk_local;
+                for (int ik = 0; ik < nk_local; ++ik)
+                {
+                    const auto &k = kfrac_list[k_indices[ik]];
+                    const double angle = -(k.x * R.x + k.y * R.y + k.z * R.z) * TWO_PI;
+                    pcol[ik] = cplxdb{std::cos(angle), std::sin(angle)};
+                }
+            }
+        }
+        phase_mat_ready = true;
+    };
     global::profiler.stop("gf_workspace_init");
 
+    std::vector<double> scales(n_states);
+    std::vector<double> wfc_col_scale(desc_wfc.n_loc(), 0.0);
     for (const auto tau: imagtimes)
     {
-        std::map<Vector3_Order<int>, Matz> gf_tau;
-        for (const auto &R: Rs)
+        std::map<Vector3_Order<int>, matrix_m<TOut>> gf_tau;
+        std::map<Vector3_Order<int>, Matz> gf_tau_fft;
+        if (fft)
         {
-            gf_tau.emplace(R, Matz(desc_dm.m_loc(), desc_dm.n_loc(), MAJOR::COL));
+            for (const auto &R: Rs)
+                gf_tau_fft.emplace(R, Matz(desc_dm.m_loc(), desc_dm.n_loc(), MAJOR::COL));
+        }
+        else
+        {
+            for (const auto &R: Rs)
+                gf_tau.emplace(R, matrix_m<TOut>(desc_dm.m_loc(), desc_dm.n_loc(), MAJOR::COL));
         }
 
         for (int ik_local = 0; ik_local != n_sources; ++ik_local)
@@ -1936,7 +2090,6 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
                 throw LIBRPA_RUNTIME_ERROR("wave-function ket block size is inconsistent with descriptor");
 
             global::profiler.start("gf_scale_wfc", LIBRPA_VERBOSE_DEBUG);
-            std::vector<double> scales(n_states);
 #pragma omp parallel for schedule(static) if (n_states > 64)
             for (int ib = 0; ib != n_states; ++ib)
             {
@@ -1946,22 +2099,26 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
                           ispin, ik, ib, tau, 1.0 / static_cast<double>(n_kpoints));
             }
 
-            scaled_wfc_ket = C_ZERO;
-            if (wfc_ket != nullptr && wfc_size_loc > 0)
-                std::memcpy(scaled_wfc_ket.ptr(), wfc_ket->c, wfc_size_loc * sizeof(cplxdb));
             const int wfc_m_loc = desc_wfc.m_loc();
-            std::vector<double> wfc_col_scale(desc_wfc.n_loc(), 0.0);
             for (int jloc = 0; jloc != desc_wfc.n_loc(); ++jloc)
             {
                 const int jglob = desc_wfc.indx_l2g_c(jloc);
-                if (jglob < 0 || jglob >= n_states) continue;
-                wfc_col_scale[jloc] = scales[jglob];
+                wfc_col_scale[jloc] = (jglob < 0 || jglob >= n_states) ? 0.0 : scales[jglob];
             }
-#pragma omp parallel for schedule(static) if (wfc_size_loc > 4096)
-            for (size_t i = 0; i < wfc_size_loc; ++i)
+            if (wfc_ket != nullptr && wfc_size_loc > 0)
             {
-                const int jloc = static_cast<int>(i / wfc_m_loc);
-                scaled_wfc_ket.ptr()[i] *= wfc_col_scale[jloc];
+                const cplxdb *src_ket = wfc_ket->c;
+                cplxdb *dst_ket = scaled_wfc_ket.ptr();
+#pragma omp parallel for schedule(static) if (wfc_size_loc > 4096)
+                for (size_t i = 0; i < wfc_size_loc; ++i)
+                {
+                    const int jloc = static_cast<int>(i / wfc_m_loc);
+                    dst_ket[i] = src_ket[i] * wfc_col_scale[jloc];
+                }
+            }
+            else if (wfc_size_loc > 0)
+            {
+                scaled_wfc_ket = C_ZERO;
             }
 
             gf_k = C_ZERO;
@@ -1973,77 +2130,240 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
                                    kblacs_ctxt.blacs_h);
             global::profiler.start("gf_pack_kmat", LIBRPA_VERBOSE_DEBUG);
             if (plan)
-                plan->pack(ik_local, gf_k, kmat);
+            {
+                if (n_elem > 0) plan->pack_colmajor<TOut>(ik_local, gf_k, kmat);
+            }
             else if (fft)
             {
-                if (n_elem) std::copy_n(gf_k.ptr(), n_elem, gf_tau.at(Rs[ik_local]).ptr());
+                if (n_elem > 0) std::copy_n(gf_k.ptr(), n_elem, gf_tau_fft.at(Rs[ik_local]).ptr());
             }
-            else
+            else if (n_elem > 0)
             {
+                if constexpr (is_real_out)
+                {
+                    double *dst_re = kmat.ptr() + static_cast<std::size_t>(ik_local) * n_elem;
+                    double *dst_im = kmat.ptr() + static_cast<std::size_t>(nk_local + ik_local) * n_elem;
+                    const cplxdb *src = gf_k.ptr();
 #pragma omp parallel for schedule(static) if (n_elem > 4096)
-                for (int i = 0; i != n_elem; ++i)
-                    kmat.ptr()[ik_local + static_cast<size_t>(i) * nk_local] = gf_k.ptr()[i];
+                    for (int i = 0; i < n_elem; ++i)
+                    {
+                        dst_re[i] = src[i].real();
+                        dst_im[i] = src[i].imag();
+                    }
+                }
+                else
+                {
+                    std::memcpy(kmat.ptr() + static_cast<std::size_t>(ik_local) * n_elem,
+                                gf_k.ptr(), static_cast<std::size_t>(n_elem) * sizeof(cplxdb));
+                }
             }
             global::profiler.stop("gf_pack_kmat");
         }
 
-        wfc_gemm_workspace.release_device_buffers();
         if (fft)
         {
             global::profiler.start("gf_k_to_R_local", LIBRPA_VERBOSE_DEBUG);
-            transform_blacs_slice(*fft, iks_local, Rs, gf_tau, n_elem);
+            transform_blacs_slice(*fft, iks_local, Rs, gf_tau_fft, n_elem);
             global::profiler.stop("gf_k_to_R_local");
-            gf.emplace(tau, std::move(gf_tau));
-            continue;
-        }
-        for (int pid = 0; pid != kblacs_ctxt.comm_kpoint_h.nprocs; ++pid)
-        {
-            const int nR_this = n_Rs_all[pid];
-            if (nR_this < 1) continue;
-
-            global::profiler.start("gf_k_to_R_local", LIBRPA_VERBOSE_DEBUG);
-            Matz rmat(nR_this, n_elem, MAJOR::COL);
-            project_k_slice(kfrac_list, plan ? plan->targets : iks_local,
-                            Rs_all.data() + pid * nR_max * 3,
-                            nR_this, kmat, rmat, MAJOR::ROW);
-            global::profiler.stop("gf_k_to_R_local");
-
-            const size_t count = static_cast<size_t>(nR_this) * n_elem;
-            if (count > static_cast<size_t>(std::numeric_limits<int>::max()))
-                throw LIBRPA_RUNTIME_ERROR("local Green's-function Fourier block is too large for MPI collectives");
-            const int count_int = static_cast<int>(count);
-            global::profiler.start("gf_k_to_R_reduce", LIBRPA_VERBOSE_DEBUG);
-            if (kblacs_ctxt.comm_kpoint_h.myid == pid)
+            if constexpr (is_real_out)
             {
-                kblacs_ctxt.comm_kpoint_h.reduce(MPI_IN_PLACE, rmat.ptr(), count_int, pid, MPI_SUM);
+                for (auto &[R, mat_c] : gf_tau_fft)
+                {
+                    Matd mat_r(desc_dm.m_loc(), desc_dm.n_loc(), MAJOR::COL);
+                    const cplxdb *src = mat_c.ptr();
+                    double *dst = mat_r.ptr();
+#pragma omp parallel for schedule(static) if (n_elem > 4096)
+                    for (int i = 0; i < n_elem; ++i) dst[i] = src[i].real();
+                    gf_tau.emplace(R, std::move(mat_r));
+                }
+                gf.emplace(tau, std::move(gf_tau));
             }
             else
             {
-                kblacs_ctxt.comm_kpoint_h.reduce(MPI_IN_PLACE, rmat.ptr(), count_int, pid, MPI_SUM);
+                gf.emplace(tau, std::move(gf_tau_fft));
             }
-            global::profiler.stop("gf_k_to_R_reduce");
-            if (kblacs_ctxt.comm_kpoint_h.myid == pid)
-            {
-                global::profiler.start("gf_store_R", LIBRPA_VERBOSE_DEBUG);
-                for (int iR = 0; iR != nR_this; ++iR)
+            continue;
+        }
+
+        if (n_elem > 0 && nR_total > 0)
+        {
+            constexpr std::size_t kMaxReduceBytes = 128ULL << 20;
+            const std::size_t elem_bytes = static_cast<std::size_t>(n_elem) * sizeof(TOut);
+            const std::size_t max_r_by_int =
+                static_cast<std::size_t>(std::numeric_limits<int>::max()) / static_cast<std::size_t>(n_elem);
+            const std::size_t max_r_by_mem = std::max<std::size_t>(1, kMaxReduceBytes / elem_bytes);
+            const std::size_t max_r_batch = std::max<std::size_t>(1, std::min(max_r_by_int, max_r_by_mem));
+
+            auto run_k_to_r_gemm = [&](int r_global_start, int r_cnt, matrix_m<TOut> &rmat) {
+                global::profiler.start("gf_k_to_R_local", LIBRPA_VERBOSE_DEBUG);
+                if (nk_local > 0)
                 {
-                    const int index = pid * nR_max * 3 + iR * 3;
-                    Vector3_Order<int> R{Rs_all[index], Rs_all[index + 1], Rs_all[index + 2]};
-                    auto &m = gf_tau[R];
-                    m.resize(desc_dm.m_loc(), desc_dm.n_loc(), MAJOR::COL);
-                    const auto *rmat_iR = rmat.ptr() + iR;
-#pragma omp parallel for schedule(static) if (n_elem > 4096)
-                    for (int i = 0; i != n_elem; ++i)
+                    const std::size_t pairs = static_cast<std::size_t>(nk_local) * r_cnt;
+                    if (slice_fft_period && pairs >= 32 * static_cast<std::size_t>(n_kpoints))
                     {
-                        m.ptr()[i] = rmat_iR[static_cast<size_t>(i) * nR_this];
+                        if (!slice_fft)
+                        {
+                            std::vector<Vector3_Order<double>> local_ks;
+                            local_ks.reserve(nk_local);
+                            for (int ik : k_indices) local_ks.push_back(kfrac_list[ik]);
+                            slice_fft.emplace(SpatialFFT::Kind::q_to_r, *slice_fft_period,
+                                              Matrix3::IDENTITY, local_ks);
+                        }
+                        std::vector<Vector3_Order<int>> cells(
+                            Rs_flat.begin() + r_global_start,
+                            Rs_flat.begin() + r_global_start + r_cnt);
+                        global::profiler.start("project_k_slice_fft_interleaved");
+                        if constexpr (is_real_out)
+                        {
+                            Matz kmat_c(n_elem, nk_local, MAJOR::COL);
+                            for (int ik = 0; ik < nk_local; ++ik)
+                            {
+                                const double *re = kmat.ptr() + static_cast<std::size_t>(ik) * n_elem;
+                                const double *im = kmat.ptr() + static_cast<std::size_t>(nk_local + ik) * n_elem;
+                                cplxdb *dst = kmat_c.ptr() + static_cast<std::size_t>(ik) * n_elem;
+                                for (int i = 0; i < n_elem; ++i) dst[i] = cplxdb{re[i], im[i]};
+                            }
+                            Matz rmat_c(n_elem, r_cnt, MAJOR::COL);
+                            std::vector<SpatialFFT::QSource> src;
+                            std::vector<cplxdb *> dst;
+                            src.reserve(nk_local);
+                            dst.reserve(r_cnt);
+                            for (int ik = 0; ik < nk_local; ++ik)
+                                src.push_back({kmat_c.ptr() + static_cast<std::size_t>(ik) * n_elem, false});
+                            for (int ir = 0; ir < r_cnt; ++ir)
+                                dst.push_back(rmat_c.ptr() + static_cast<std::size_t>(ir) * n_elem);
+                            slice_fft->q_to_r(cells, src, dst, n_elem, static_cast<double>(n_kpoints));
+                            const std::size_t total = static_cast<std::size_t>(n_elem) * r_cnt;
+                            for (std::size_t i = 0; i < total; ++i) rmat.ptr()[i] = rmat_c.ptr()[i].real();
+                        }
+                        else
+                        {
+                            std::vector<SpatialFFT::QSource> src;
+                            std::vector<cplxdb *> dst;
+                            src.reserve(nk_local);
+                            dst.reserve(r_cnt);
+                            for (int ik = 0; ik < nk_local; ++ik)
+                                src.push_back({kmat.ptr() + static_cast<std::size_t>(ik) * n_elem, false});
+                            for (int ir = 0; ir < r_cnt; ++ir)
+                                dst.push_back(rmat.ptr() + static_cast<std::size_t>(ir) * n_elem);
+                            slice_fft->q_to_r(cells, src, dst, n_elem, static_cast<double>(n_kpoints));
+                        }
+                        global::profiler.stop("project_k_slice_fft_interleaved");
+                    }
+                    else
+                    {
+                        ensure_phase_mat();
+                        const TOut one = TOut(1.0);
+                        const TOut zero = TOut(0.0);
+                        const TOut *phase_ptr =
+                            phase_mat.ptr() + static_cast<std::size_t>(r_global_start) * k_cols;
+                        LapackConnector::gemm_f('N', 'N', n_elem, r_cnt, k_cols, one,
+                                                kmat.ptr(), n_elem,
+                                                phase_ptr, k_cols,
+                                                zero, rmat.ptr(), n_elem);
                     }
                 }
-                global::profiler.stop("gf_store_R");
+                else
+                {
+                    std::fill_n(rmat.ptr(), static_cast<std::size_t>(n_elem) * r_cnt, TOut{});
+                }
+                global::profiler.stop("gf_k_to_R_local");
+            };
+
+            int pid = 0;
+            while (pid < nprocs_k)
+            {
+                while (pid < nprocs_k && n_Rs_all[pid] < 1) ++pid;
+                if (pid >= nprocs_k) break;
+
+                int pid_end = pid + 1;
+                std::size_t batch_nR = static_cast<std::size_t>(n_Rs_all[pid]);
+                while (pid_end < nprocs_k &&
+                       batch_nR + static_cast<std::size_t>(n_Rs_all[pid_end]) <= max_r_batch)
+                {
+                    batch_nR += static_cast<std::size_t>(n_Rs_all[pid_end]);
+                    ++pid_end;
+                }
+
+                if (nprocs_k == 1 || pid_end - pid == 1)
+                {
+                    const int nR_this = n_Rs_all[pid];
+                    const int r_base = r_offsets[pid];
+                    for (int r_off = 0; r_off < nR_this; r_off += static_cast<int>(max_r_batch))
+                    {
+                        const int r_cnt = std::min(static_cast<int>(max_r_batch), nR_this - r_off);
+                        matrix_m<TOut> rmat(n_elem, r_cnt, MAJOR::COL);
+                        run_k_to_r_gemm(r_base + r_off, r_cnt, rmat);
+
+                        const int count_int = n_elem * r_cnt;
+                        if (nprocs_k > 1)
+                        {
+                            global::profiler.start("gf_k_to_R_reduce", LIBRPA_VERBOSE_DEBUG);
+                            if (myid_k == pid)
+                                MPI_Reduce(MPI_IN_PLACE, rmat.ptr(), count_int,
+                                           mpi_datatype<TOut>::value, MPI_SUM, pid,
+                                           kblacs_ctxt.comm_kpoint_h.comm);
+                            else
+                                MPI_Reduce(rmat.ptr(), rmat.ptr(), count_int,
+                                           mpi_datatype<TOut>::value, MPI_SUM, pid,
+                                           kblacs_ctxt.comm_kpoint_h.comm);
+                            global::profiler.stop("gf_k_to_R_reduce");
+                        }
+                        if (myid_k == pid)
+                        {
+                            global::profiler.start("gf_store_R", LIBRPA_VERBOSE_DEBUG);
+                            for (int i = 0; i < r_cnt; ++i)
+                            {
+                                auto &m = gf_tau.at(Rs_flat[r_base + r_off + i]);
+                                std::memcpy(m.ptr(),
+                                            rmat.ptr() + static_cast<std::size_t>(i) * n_elem,
+                                            elem_bytes);
+                            }
+                            global::profiler.stop("gf_store_R");
+                        }
+                    }
+                }
+                else
+                {
+                    const int r_base = r_offsets[pid];
+                    const int batch_nR_int = static_cast<int>(batch_nR);
+                    matrix_m<TOut> sendbuf(n_elem, batch_nR_int, MAJOR::COL);
+                    run_k_to_r_gemm(r_base, batch_nR_int, sendbuf);
+
+                    std::vector<int> recvcounts(nprocs_k, 0);
+                    for (int p = pid; p < pid_end; ++p)
+                        recvcounts[p] = n_Rs_all[p] * n_elem;
+                    const int my_recv = recvcounts[myid_k];
+                    std::vector<TOut> recvbuf(std::max(1, my_recv));
+
+                    global::profiler.start("gf_k_to_R_reduce", LIBRPA_VERBOSE_DEBUG);
+                    MPI_Reduce_scatter(sendbuf.ptr(), recvbuf.data(), recvcounts.data(),
+                                       mpi_datatype<TOut>::value, MPI_SUM,
+                                       kblacs_ctxt.comm_kpoint_h.comm);
+                    global::profiler.stop("gf_k_to_R_reduce");
+
+                    if (my_recv > 0)
+                    {
+                        global::profiler.start("gf_store_R", LIBRPA_VERBOSE_DEBUG);
+                        const int my_r_base = r_offsets[myid_k];
+                        const int my_nR = n_Rs_all[myid_k];
+                        for (int i = 0; i < my_nR; ++i)
+                        {
+                            auto &m = gf_tau.at(Rs_flat[my_r_base + i]);
+                            std::memcpy(m.ptr(),
+                                        recvbuf.data() + static_cast<std::size_t>(i) * n_elem,
+                                        elem_bytes);
+                        }
+                        global::profiler.stop("gf_store_R");
+                    }
+                }
+                pid = pid_end;
             }
         }
         gf.emplace(tau, std::move(gf_tau));
     }
 
+    wfc_gemm_workspace.release_device_buffers();
     global::profiler.stop("get_gf_cplx_imagtimes_Rs_kblacs_para");
     return gf;
 }
@@ -2055,8 +2375,19 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
     const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
     const std::vector<bool> &band_mask)
 {
-    return gf_kblacs_impl(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes),
-                          Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask, nullptr);
+    return gf_kblacs_impl<cplxdb>(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes),
+                                  Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask, nullptr);
+}
+
+std::map<double, std::map<Vector3_Order<int>, Matd>> get_gf_real_imagtimes_Rs_kblacs_para(
+    int ispin, int ispinor_bra, int ispinor_ket, const MeanField &mf,
+    const std::vector<Vector3_Order<double>> &kfrac_list, std::vector<double> imagtimes,
+    const std::vector<Vector3_Order<int>> &Rs,
+    const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
+    const std::vector<bool> &band_mask)
+{
+    return gf_kblacs_impl<double>(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes),
+                                  Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask, nullptr);
 }
 
 std::map<double, std::map<Vector3_Order<int>, Matz>>
@@ -2125,7 +2456,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
             if (!ready)
                 return get_gf_cplx_imagtimes_Rs_kblacs_para(ispin, ispinor_bra, ispinor_ket,
                     mf, kfrac_list, imagtimes, Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask);
-            auto reduced = gf_kblacs_impl(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list,
+            auto reduced = gf_kblacs_impl<cplxdb>(ispin, ispinor_bra, ispinor_ket, mf, kfrac_list,
                 imagtimes, Rs, kblacs_ctxt, desc_wfc, desc_dm, band_mask, &plan);
             global::ofs_myid << "GF full-grid k-stars: representatives=" << plan.total_sources
                              << " crystal_stars=" << reps.size()
@@ -2275,7 +2606,6 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
                                        gf_k, desc_dm,
                                        kblacs_ctxt.blacs_h);
 
-                wfc_gemm_workspace.release_device_buffers();
                 for (std::size_t imember = 0; imember != star.members.size(); ++imember)
                 {
                     const auto &member = star.members[imember];
@@ -2381,7 +2711,104 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
         }
     }
 
+    wfc_gemm_workspace.release_device_buffers();
     return gf;
+}
+
+std::map<double, std::map<Vector3_Order<int>, Matd>>
+get_symmetry_restored_gf_real_imagtimes_Rs_kblacs_para(
+    int ispin, int ispinor_bra, int ispinor_ket, const MeanField &mf,
+    const std::vector<Vector3_Order<double>> &kfrac_list, std::vector<double> imagtimes,
+    const std::vector<Vector3_Order<int>> &Rs,
+    const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
+    const SymmetryContext &symmetry_context, const PeriodicBoundaryData &pbc,
+    const AtomicBasis &atbasis_wfc, const std::vector<bool> &band_mask)
+{
+    if (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands()))
+        throw LIBRPA_RUNTIME_ERROR("Green's-function band mask has inconsistent size");
+    if (!kblacs_ctxt.is_initialized())
+        throw LIBRPA_RUNTIME_ERROR("KPointBlacsParallelContext is not initialized");
+
+    const int n_aos = mf.get_n_aos();
+    const int n_states = mf.get_n_states();
+    const int n_kpoints = mf.get_n_kpoints();
+    if (static_cast<int>(kfrac_list.size()) != n_kpoints)
+        throw LIBRPA_RUNTIME_ERROR("k-point fractional coordinate list has inconsistent size");
+    if (kblacs_ctxt.n_kpoints() != n_kpoints)
+        throw LIBRPA_RUNTIME_ERROR("k-point BLACS context has inconsistent number of k-points");
+    if (!desc_wfc.is_initialized() || !desc_dm.is_initialized())
+        throw LIBRPA_RUNTIME_ERROR("BLACS array descriptors are not initialized");
+    if (desc_wfc.m() != n_aos || desc_wfc.n() != n_states)
+        throw LIBRPA_RUNTIME_ERROR("wave-function descriptor must be n_aos x n_states");
+    if (desc_dm.m() != n_aos || desc_dm.n() != n_aos)
+        throw LIBRPA_RUNTIME_ERROR("Green's-function descriptor must be n_aos x n_aos");
+    if (desc_wfc.ictxt() != desc_dm.ictxt())
+        throw LIBRPA_RUNTIME_ERROR("wave-function and Green's-function descriptors must use the same BLACS context");
+
+    const auto atom_nw = atbasis_wfc.get_atom_nb_map();
+    const auto wfc_layouts = atbasis_wfc.has_l_shells()
+        ? atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type)
+        : std::vector<SpeciesBasisLayout>{};
+    if (desc_dm.nprocs() == 1 && mf.get_n_spinor() == 1 && mf.get_n_spins() == 1 &&
+        mf.get_n_bands() == n_aos && band_mask.empty() && !wfc_layouts.empty() &&
+        symmetry_context.available && symmetry_context.kstars.size() < kfrac_list.size())
+    {
+        const auto reps = build_symmetry_full_grid_kstar_representative_indices(
+            symmetry_context, kfrac_list);
+        const auto targets = build_symmetry_full_grid_kstar_member_kfrac_targets(
+            symmetry_context, kfrac_list);
+        if (!reps.empty() && !targets.empty())
+        {
+            GFStarPlan plan;
+            int ready = 1;
+            try
+            {
+                plan = build_full_grid_gf_plan(
+                    symmetry_context, wfc_layouts, atom_nw, kfrac_list, kblacs_ctxt,
+                    reps, targets, mf, imagtimes);
+            }
+            catch (const std::exception &e)
+            {
+                global::ofs_myid << "GF full-grid k-star plan unavailable: " << e.what() << std::endl;
+                ready = 0;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, kblacs_ctxt.comm_global_h.comm);
+            if (!ready)
+                return get_gf_real_imagtimes_Rs_kblacs_para(
+                    ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes), Rs,
+                    kblacs_ctxt, desc_wfc, desc_dm, band_mask);
+            auto reduced = gf_kblacs_impl<double>(
+                ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes), Rs,
+                kblacs_ctxt, desc_wfc, desc_dm, band_mask, &plan);
+            global::ofs_myid << "GF full-grid k-stars (real): representatives=" << plan.total_sources
+                             << " crystal_stars=" << reps.size()
+                             << " members=" << n_kpoints << " local_sources=" << plan.sources.size()
+                             << " local_members=" << plan.columns.size() << std::endl;
+            return reduced;
+        }
+    }
+    if (!can_restore_symmetry_kstar_meanfield(
+            symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw))
+    {
+        return get_gf_real_imagtimes_Rs_kblacs_para(
+            ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes), Rs,
+            kblacs_ctxt, desc_wfc, desc_dm, band_mask);
+    }
+
+    auto gf_cplx = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
+        ispin, ispinor_bra, ispinor_ket, mf, kfrac_list, std::move(imagtimes), Rs,
+        kblacs_ctxt, desc_wfc, desc_dm, symmetry_context, pbc, atbasis_wfc, band_mask);
+    std::map<double, std::map<Vector3_Order<int>, Matd>> gf_real;
+    for (auto &[tau, rmap] : gf_cplx)
+    {
+        auto &dst_rmap = gf_real[tau];
+        for (auto &[R, mat_c] : rmap)
+        {
+            dst_rmap.emplace(R, mat_c.get_real());
+            mat_c.clear();
+        }
+    }
+    return gf_real;
 }
 
 std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kblacs_para(
