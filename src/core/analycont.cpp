@@ -137,6 +137,12 @@ void compute_aaa_weights(const std::vector<cplxdb> &xs, const std::vector<cplxdb
     }
     if (!std::isfinite(weight_scale) || weight_scale <= std::numeric_limits<double>::epsilon())
         throw AnalyContError("AAA SVD returned machine-zero weights");
+    const double zero_weight_cutoff =
+        100.0 * std::numeric_limits<double>::epsilon() * weight_scale;
+    for (cplxdb &weight : weights)
+    {
+        if (std::abs(weight) <= zero_weight_cutoff) weight = {0.0, 0.0};
+    }
 }
 
 using cplxld = std::complex<long double>;
