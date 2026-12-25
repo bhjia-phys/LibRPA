@@ -42,6 +42,7 @@ struct CheckpointContext
     const ThermalGWTransform* thermal_transform = nullptr;
     const TFGrids* thermal_response = nullptr;
     bool live_eigenbasis = false;
+    bool symmetrize_hamiltonian = false;
 };
 
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,

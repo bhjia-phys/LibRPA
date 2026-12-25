@@ -75,6 +75,7 @@ public:
     void prepare();
     void set_hr_atom_pair_images(bool enabled);
     void set_static_basis(const std::string& basis);
+    void set_symmetrize_hamiltonian(bool enabled);
     void set_input(TaskInput input);
     void set_output(std::function<void(const TaskOutput&)> sink);
     void set_extension(std::shared_ptr<TaskExtension> extension);
@@ -95,5 +96,6 @@ private:
     bool prepared_ = false, input_set_ = false, ran_ = false;
     bool hr_atom_pair_images_ = false;
     bool live_eigenbasis_staticization_ = false;
+    bool symmetrize_hamiltonian_ = false;
 };
 }  // namespace librpa_int::qsgw

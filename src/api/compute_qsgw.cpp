@@ -419,6 +419,10 @@ void librpa_set_qsgw_static_basis(LibrpaQsgwTask* task, const char* basis)
     librpa_int::api::qsgw_task_instance(task).set_static_basis(
         basis ? std::string(basis) : std::string("fixed_reference"));
 }
+void librpa_set_qsgw_symmetrize_hamiltonian(LibrpaQsgwTask* task, int enabled)
+{
+    librpa_int::api::qsgw_task_instance(task).set_symmetrize_hamiltonian(enabled != 0);
+}
 void librpa_prepare_qsgw_task(LibrpaQsgwTask* task)
 {
     librpa_int::api::qsgw_task_instance(task).prepare();

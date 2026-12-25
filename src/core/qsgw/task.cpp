@@ -37,6 +37,7 @@
 #include "fixed_basis.h"
 #include "hamiltonian_cut.h"
 #include "hamiltonian_mixing.h"
+#include "hamiltonian_symmetry.h"
 #include "hartree_scf.h"
 #include "iteration_trace.h"
 #include "occupation.h"
@@ -645,6 +646,12 @@ void Task::set_static_basis(const std::string& basis)
         throw LIBRPA_INVALID_ARGUMENT(
             "qsgw_static_basis must be fixed_reference or live_eigenbasis");
 }
+void Task::set_symmetrize_hamiltonian(bool enabled)
+{
+    if (prepared_ || ran_)
+        throw LIBRPA_RUNTIME_ERROR("Set QSGW Hamiltonian symmetrization before preparation");
+    symmetrize_hamiltonian_ = enabled;
+}
 void Task::set_output(std::function<void(const TaskOutput&)> sink) { sink_ = std::move(sink); }
 void Task::set_extension(std::shared_ptr<TaskExtension> extension)
 {
@@ -816,6 +823,23 @@ void Task::run()
                                   throw LIBRPA_INVALID_ARGUMENT(
                                       "Thermal QSGW requires intraband velocities; "
                                       "use current_hr with matching native operators");
+                              if (symmetrize_hamiltonian_)
+                              {
+                                  const bool any_symmetry = enabled(opts.use_symmetry_exx) ||
+                                                            enabled(opts.use_symmetry_gw) ||
+                                                            enabled(opts.use_symmetry_rpa);
+                                  if (!any_symmetry)
+                                      throw LIBRPA_INVALID_ARGUMENT(
+                                          "qsgw_symmetrize_hamiltonian requires active crystal "
+                                          "symmetry (use_symmetry_exx/rpa/gw)");
+                                  dataset->initialize_symmetry(true);
+                                  if (!dataset->symmetry_context.available ||
+                                      dataset->symmetry_context.spin_operations.empty() ||
+                                      !dataset->basis_wfc.has_l_shells())
+                                      throw LIBRPA_INVALID_ARGUMENT(
+                                          "qsgw_symmetrize_hamiltonian requires initialized "
+                                          "crystal symmetry operations and AO l-shell metadata");
+                              }
                           });
     const MeanField reference = dataset->mf;
     // Capture the DFT density before checkpoint restoration or any live update.
@@ -982,7 +1006,8 @@ void Task::run()
         ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional,
         soc_sector_projection_requested(dataset->comm_h.comm),
         thermal_transform, thermal_transform ? &dataset->tfg : nullptr,
-        live_eigenbasis_staticization_};
+        live_eigenbasis_staticization_,
+        symmetrize_hamiltonian_};
     int starting_iteration = 0;
     IterationSummary starting_summary;
     starting_summary.fermi_energy_ev = reference.get_efermi() * HA2EV;
@@ -1620,23 +1645,26 @@ void Task::run()
         SpinKMatrixMap mixed_hamiltonian;
         SpinKMatrixMap mixed_band_hamiltonian;
         SpinKMatrixMap band_exchange_output;
+        SpinKMatrixMap correlation;
+        SpinKMatrixMap correlation_band;
+        SpinKMatrixMap raw;
+        SpinKMatrixMap raw_band;
         double residual_l2 = 0.0;
         double residual_max = 0.0;
         std::string matrix_rows;
         profiler.start("qsgw_static_update");
         collective_root_stage(
-            dataset->comm_h, "QSGW Hamiltonian update",
+            dataset->comm_h, "QSGW raw Hamiltonian assembly",
             [&]
             {
                 // The optional trace records the full pre-cut potential.
                 const auto* window =
                     apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
-                const SpinKMatrixMap correlation =
+                correlation =
                     build_correlation_map(
                         dataset->mf, sigma, frequencies, opts, window, spinor_pt,
                         &reference_hamiltonian,
                         live_eigenbasis_staticization_ ? &qp_rotation : nullptr);
-                SpinKMatrixMap correlation_band;
                 if (compute_band)
                 {
                     correlation_band =
@@ -1657,11 +1685,9 @@ void Task::run()
                     reference_hamiltonian, dft_vxc, exchange, correlation,
                     controls_.qsgw_update_hartree ? &delta_hartree : nullptr, &skew);
                 report_skew("grid");
-                const SpinKMatrixMap raw =
-                    apply_cut ? apply_hamiltonian_cut(raw_uncut, reference_hamiltonian, dataset->mf,
-                                                      cut_options)
-                              : raw_uncut;
-                SpinKMatrixMap raw_band;
+                raw = apply_cut ? apply_hamiltonian_cut(raw_uncut, reference_hamiltonian,
+                                                        dataset->mf, cut_options)
+                                : raw_uncut;
                 if (compute_band)
                 {
                     band_exchange_output = exchange_band;
@@ -1672,6 +1698,35 @@ void Task::run()
                     raw_band = apply_hamiltonian_cut(raw_band_uncut, band_reference_hamiltonian,
                                                      dataset->mf_band, cut_options);
                 }
+            });
+        if (symmetrize_hamiltonian_)
+        {
+            profiler.start("qsgw_hamiltonian_symmetry");
+            broadcast_spin_k_matrix_map(raw, 0, dataset->comm_h);
+            HamiltonianSymmetryAuditResult sym_audit;
+            collective_all_stage(
+                dataset->comm_h, "QSGW Hamiltonian symmetry audit and projection",
+                [&]
+                {
+                    sym_audit = audit_and_symmetrize_hamiltonian(
+                        raw, reference, dataset->basis_wfc, dataset->pbc,
+                        dataset->symmetry_context, 2.0e-6, &dataset->comm_h);
+                });
+            if (dataset->comm_h.is_root())
+                lib_printf(
+                    "QSGW iteration %d Hamiltonian symmetry projection: raw_max=%.3e -> "
+                    "projected_max=%.3e (ref_unitarity=%.3e, ops=%zu, worst spin=%d k=%d src=%d "
+                    "op=%d elem=%d,%d)\n",
+                    iteration, sym_audit.raw_max_residual, sym_audit.projected_max_residual,
+                    sym_audit.reference_unitarity_max, sym_audit.n_operations,
+                    sym_audit.worst_spin, sym_audit.worst_kpoint, sym_audit.worst_source,
+                    sym_audit.worst_operation, sym_audit.worst_row + 1, sym_audit.worst_col + 1);
+            profiler.stop("qsgw_hamiltonian_symmetry");
+        }
+        collective_root_stage(
+            dataset->comm_h, "QSGW Hamiltonian update",
+            [&]
+            {
                 const auto residual = measure_spin_k_hamiltonian_residual(raw, current_hamiltonian);
                 residual_l2 = residual.l2;
                 residual_max = residual.maximum;

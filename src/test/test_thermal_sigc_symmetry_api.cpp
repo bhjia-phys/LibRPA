@@ -157,7 +157,11 @@ std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = fal
 }
 
 std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
-                             const char* static_basis = "fixed_reference")
+                             const char* static_basis = "fixed_reference",
+                             bool symmetrize_hamiltonian = false,
+                             const char* mixer = "none",
+                             double mixing_beta = 1.0,
+                             int iterations = 2)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -265,7 +269,9 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
 
     LibrpaQsgwControls controls{};
     librpa_init_qsgw_controls(&controls);
-    controls.min_iterations = controls.max_iterations = 2;
+    controls.min_iterations = controls.max_iterations = iterations;
+    controls.mixer = mixer;
+    controls.mixing_beta = mixing_beta;
     controls.checkpoint_file = "none";
     controls.restart_file = "none";
     controls.export_hamiltonian = 0;
@@ -291,6 +297,7 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
 
     auto task = h.create_qsgw_task(opts, controls);
     librpa_set_qsgw_static_basis(task.get(), static_basis);
+    librpa_set_qsgw_symmetrize_hamiltonian(task.get(), symmetrize_hamiltonian ? 1 : 0);
     librpa_prepare_qsgw_task(task.get());
     librpa_set_qsgw_input(task.get(), rank ? nullptr : &input);
     librpa_run_qsgw_task(task.get());
@@ -395,6 +402,31 @@ int main(int argc, char **argv)
                                   ? "THERMAL_QSGW_IBZ_LIVE_API device="
                                   : "THERMAL_QSGW_IBZ_API device=")
                           << device << " max_state_error=" << qsgw_error << " mu=" << qsgw_ibz[0]
+                          << '\n';
+            }
+        }
+        // Combined live_eigenbasis + audit-then-symmetrize Reynolds projection + Pulay mixing.
+        {
+            const auto qsgw_pulay_full =
+                run_qsgw(device, 0, false, "live_eigenbasis", false, "pulay", 0.5, 3);
+            const auto qsgw_pulay_sym =
+                run_qsgw(device, 7, true, "live_eigenbasis", true, "pulay", 0.5, 3);
+            if (rank == 0)
+            {
+                double sym_error = 0.0;
+                if (qsgw_pulay_full.size() != qsgw_pulay_sym.size() ||
+                    qsgw_pulay_full.size() != 13)
+                    status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < qsgw_pulay_full.size(); ++i)
+                    {
+                        if (!std::isfinite(qsgw_pulay_sym[i])) status = 1;
+                        sym_error = std::max(
+                            sym_error, std::abs(qsgw_pulay_full[i] - qsgw_pulay_sym[i]));
+                    }
+                if (sym_error > 1e-10) status = 1;
+                std::cout << "THERMAL_QSGW_IBZ_LIVE_SYM_PULAY_API device=" << device
+                          << " max_state_error=" << sym_error << " mu=" << qsgw_pulay_sym[0]
                           << '\n';
             }
         }
