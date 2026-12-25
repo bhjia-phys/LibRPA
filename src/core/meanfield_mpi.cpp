@@ -1893,7 +1893,7 @@ static std::map<double, std::map<Vector3_Order<int>, matrix_m<TOut>>> gf_kblacs_
     const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
     const std::vector<bool> &band_mask, const GFStarPlan *plan)
 {
-    constexpr bool is_real_out = std::is_same_v<TOut, double>;
+    static constexpr bool is_real_out = std::is_same_v<TOut, double>;
     if (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands()))
         throw LIBRPA_RUNTIME_ERROR("Green's-function band mask has inconsistent size");
 

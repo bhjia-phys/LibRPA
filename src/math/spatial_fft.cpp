@@ -344,10 +344,17 @@ struct SpatialFFT::Plan
                     return {entry.data[e].real(),
                             entry.conjugate ? -entry.data[e].imag() : entry.data[e].imag()};
                 }
-                else if constexpr (std::is_same_v<Source, const double *>)
-                    return {src[i][e], 0.};
                 else
-                    return {src[i][e].real(), src[i][e].imag()};
+                {
+                    if constexpr (std::is_same_v<Source, const double *>)
+                    {
+                        return {src[i][e], 0.};
+                    }
+                    else
+                    {
+                        return {src[i][e].real(), src[i][e].imag()};
+                    }
+                }
             }
         };
         const Loader load{src, nq};

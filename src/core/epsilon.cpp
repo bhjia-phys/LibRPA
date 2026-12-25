@@ -4470,7 +4470,7 @@ WcFreqQResult compute_Wc_freq_q(
     world.allreduce(MPI_IN_PLACE, &capacity, 1, MPI_MIN);
     if (capacity > 1)
         global::ofs_myid << "Wc pool chi0 batch: capacity=" << capacity << "\n";
-    const WcCollectionRequest empty_request;
+    const WcCollectionRequest empty_request{};
     int local_separate_coul = (&coulmat_eps == &coulmat_wc) ? 0 : 1;
     int global_separate_coul = 0;
     world.allreduce(&local_separate_coul, &global_separate_coul, 1, MPI_MAX);

@@ -227,7 +227,7 @@ void check_solves_at(const BlacsCtxtHandler& grid, int ia, int ja)
         for (int i = 0; i < n; ++i) a[index_a(i, j)] = T(0);
     LaConnector::pgetrf(n, n, a.data(), ia, ja, ad, pivots.data(), info);
     assert(info == 1);
-    for (const auto [rows, cols] : {std::pair<int, int>{0, 2}, {2, 0}})
+    for (const auto [rows, cols] : std::initializer_list<std::pair<int, int>>{{0, 2}, {2, 0}})
     {
         const auto before = a;
         std::fill(pivots.begin(), pivots.end(), -123);
@@ -254,7 +254,7 @@ void check_solves_at(const BlacsCtxtHandler& grid, int ia, int ja)
 template <typename T>
 void check_solves(const BlacsCtxtHandler& grid)
 {
-    for (const auto [ia, ja] : {std::pair<int, int>{1, 1}, {1, 3}, {2, 3},
+    for (const auto [ia, ja] : std::initializer_list<std::pair<int, int>>{{1, 1}, {1, 3}, {2, 3},
                               {3, 1}, {3, 2}, {4, 4}})
         check_solves_at<T>(grid, ia, ja);
 }

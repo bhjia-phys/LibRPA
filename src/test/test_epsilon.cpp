@@ -1104,7 +1104,8 @@ void test_dense_wc_gamma_atom_pair_export(const BlacsCtxtHandler &blacs_h, bool 
         return 1.0 + 10.0 * ifreq + (i + 1) * (j + 1) + (i == j ? 0.1 * (i + 1) : 0.0);
     };
     // Unequal atom blocks cross process boundaries; the small case has empty owners.
-    for (const std::vector<std::size_t> counts : {std::vector<std::size_t>{2, 3, 2}, {1, 1}})
+    for (const std::vector<std::size_t> counts :
+         std::initializer_list<std::vector<std::size_t>>{{2, 3, 2}, {1, 1}})
     {
         const AtomicBasis basis(counts);
         const int n = basis.nb_total;
@@ -1173,7 +1174,7 @@ void test_parallel_matrix_export(const BlacsCtxtHandler &blacs_h)
 {
     const auto check = [&](auto one) {
         using T = decltype(one);
-        for (const auto shape : {std::pair<int, int>{2, 2}, {7, 7}, {7, 5}})
+        for (const auto shape : std::initializer_list<std::pair<int, int>>{{2, 2}, {7, 7}, {7, 5}})
         {
             const int nr = shape.first, nc = shape.second;
             const int block = nr == 2 ? 2 : 1;
