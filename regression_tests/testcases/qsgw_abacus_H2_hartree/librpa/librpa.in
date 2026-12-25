@@ -36,6 +36,7 @@ sqrt_coulomb_threshold = 0
 # Keep the stored two-step lagged-feedback and fixed-reference trajectory.
 qsgw_hartree_inner = false
 qsgw_static_basis = fixed_reference
+qsgw_smooth_degeneracy_ev = 0
 qsgw_mixer = none
 qsgw_cut_mode = 0
 qsgw_min_iter = 2

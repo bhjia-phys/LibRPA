@@ -75,6 +75,7 @@ public:
     void prepare();
     void set_hr_atom_pair_images(bool enabled);
     void set_static_basis(const std::string& basis);
+    void set_smooth_degeneracy_ev(double width_ev);
     void set_input(TaskInput input);
     void set_output(std::function<void(const TaskOutput&)> sink);
     void set_extension(std::shared_ptr<TaskExtension> extension);
@@ -95,5 +96,6 @@ private:
     bool prepared_ = false, input_set_ = false, ran_ = false;
     bool hr_atom_pair_images_ = false;
     bool live_eigenbasis_staticization_ = true;
+    double smooth_degeneracy_width_ha_ = 0.3 / 27.211386245988;
 };
 }  // namespace librpa_int::qsgw

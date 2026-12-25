@@ -396,6 +396,10 @@ void librpa_set_qsgw_hr_atom_pair_images(LibrpaQsgwTask *, int enabled);
  * rotate Vc back) or "fixed_reference" (immutable initial KS basis).
  * Call collectively before preparation. */
 void librpa_set_qsgw_static_basis(LibrpaQsgwTask *, const char *basis);
+/** Set the Gaussian energy-difference width (in eV) for smooth Mode B
+ * off-diagonal value blending near accidental degeneracies (default 0.3 eV;
+ * 0.0 restores exact unsmoothed Mode B). Call collectively before preparation. */
+void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask *, double width_ev);
 void librpa_set_qsgw_output_sink(LibrpaQsgwTask *, LibrpaQsgwOutputSink, void *user_data);
 void librpa_run_qsgw_task(LibrpaQsgwTask *);
 void librpa_delete_qsgw_task(LibrpaQsgwTask *);

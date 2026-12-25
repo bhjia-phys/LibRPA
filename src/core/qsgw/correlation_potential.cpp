@@ -162,6 +162,24 @@ void validate_contract(
         throw std::invalid_argument(
             "QSGW symmetry degeneracy tolerance must be finite and non-negative");
     }
+    if (!std::isfinite(settings.smooth_degeneracy_width_ha) ||
+        settings.smooth_degeneracy_width_ha < 0.0)
+    {
+        throw std::invalid_argument(
+            "QSGW smooth degeneracy width must be finite and non-negative");
+    }
+}
+
+double smooth_mode_b_weight(const double row_energy, const double column_energy,
+                            const CorrelationPotentialSettings& settings)
+{
+    if (settings.mode != CorrelationPotentialMode::ModeB ||
+        !(settings.smooth_degeneracy_width_ha > 0.0))
+        return 0.0;
+    const double ratio = (row_energy - column_energy) / settings.smooth_degeneracy_width_ha;
+    if (std::abs(ratio) >= 6.0) return 0.0;
+    const double weight = std::exp(-ratio * ratio);
+    return weight <= 1.0e-14 ? 0.0 : weight;
 }
 
 std::unique_ptr<AnalyCont> fit_channel(const std::vector<cplxdb>& source_points,
@@ -319,19 +337,45 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
             if (rows.size() == 1 && cols.size() == 1) continue;
             if (a != b && use_linear_zero)
             {
-                for (const int row : rows)
-                    for (const int col : cols)
+                const double row_e = energies[rows.front()];
+                const double col_e = energies[cols.front()];
+                const double blend = smooth_mode_b_weight(row_e, col_e, settings);
+                Channel forward_mean;
+                Channel reverse_mean;
+                if (blend > 0.0)
+                {
+                    const double mean_e = 0.5 * (row_e + col_e);
+                    forward_mean =
+                        continue_block(rows, cols, points, matrices, mean_e, mean_e, settings);
+                    reverse_mean =
+                        continue_block(cols, rows, points, matrices, mean_e, mean_e, settings);
+                }
+                for (std::size_t i = 0; i < rows.size(); ++i)
+                    for (std::size_t j = 0; j < cols.size(); ++j)
                     {
-                        cplxdb value{0.0, 0.0};
+                        const int row = rows[i];
+                        const int col = cols[j];
+                        cplxdb v_zero{0.0, 0.0};
                         for (std::size_t f = 0; f < matrices.size(); ++f)
                         {
                             const cplxdb herm =
                                 0.5 * ((*matrices[f])(row, col) + std::conj((*matrices[f])(col, row)));
-                            value += settings.offdiag_zero_weights[f] * herm;
+                            v_zero += settings.offdiag_zero_weights[f] * herm;
                         }
-                        if (!finite_complex(value))
+                        if (!finite_complex(v_zero))
                             throw std::runtime_error(
                                 "QSGW linear zero-frequency staticization produced non-finite data");
+                        cplxdb value = v_zero;
+                        if (blend > 0.0)
+                        {
+                            const cplxdb v_mean =
+                                0.5 * (forward_mean[i * cols.size() + j] +
+                                       std::conj(reverse_mean[j * rows.size() + i]));
+                            value = blend * v_mean + (1.0 - blend) * v_zero;
+                            if (!finite_complex(value))
+                                throw std::runtime_error(
+                                    "QSGW smooth Mode B staticization produced non-finite data");
+                        }
                         result(row, col) = value;
                         result(col, row) = std::conj(value);
                     }
@@ -343,11 +387,33 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
             const auto forward = continue_block(rows, cols, points, matrices, left, right, settings);
             const auto reverse = a == b ? forward :
                 continue_block(cols, rows, points, matrices, left, right, settings);
+            const double blend =
+                at_zero ? smooth_mode_b_weight(energies[rows.front()], energies[cols.front()],
+                                               settings)
+                        : 0.0;
+            Channel forward_mean;
+            Channel reverse_mean;
+            if (blend > 0.0)
+            {
+                const double mean_e = 0.5 * (energies[rows.front()] + energies[cols.front()]);
+                forward_mean =
+                    continue_block(rows, cols, points, matrices, mean_e, mean_e, settings);
+                reverse_mean =
+                    continue_block(cols, rows, points, matrices, mean_e, mean_e, settings);
+            }
             for (std::size_t i = 0; i < rows.size(); ++i)
                 for (std::size_t j = 0; j < cols.size(); ++j)
                 {
-                    const auto value = 0.5 * (forward[i * cols.size() + j] +
-                                              std::conj(reverse[j * rows.size() + i]));
+                    const auto v_base = 0.5 * (forward[i * cols.size() + j] +
+                                               std::conj(reverse[j * rows.size() + i]));
+                    auto value = v_base;
+                    if (blend > 0.0)
+                    {
+                        const auto v_mean =
+                            0.5 * (forward_mean[i * cols.size() + j] +
+                                   std::conj(reverse_mean[j * rows.size() + i]));
+                        value = blend * v_mean + (1.0 - blend) * v_base;
+                    }
                     result(rows[i], cols[j]) = value;
                     result(cols[j], rows[i]) = std::conj(value);
                 }
@@ -522,24 +588,41 @@ void staticize_active_block(Matz& result, int active, const std::vector<Level>& 
                 result(column, row) = {0.0, 0.0};
                 continue;
             }
+            const double column_energy = energies[column];
+            const double blend = smooth_mode_b_weight(row_energy, column_energy, settings);
             if (settings.mode == CorrelationPotentialMode::ModeB &&
                 !settings.offdiag_zero_weights.empty())
             {
-                cplxdb value{0.0, 0.0};
+                cplxdb v_zero{0.0, 0.0};
                 for (std::size_t f = 0; f < source_matrices.size(); ++f)
                 {
                     const cplxdb herm = 0.5 * ((*source_matrices[f])(row, column) +
                                                std::conj((*source_matrices[f])(column, row)));
-                    value += settings.offdiag_zero_weights[f] * herm;
+                    v_zero += settings.offdiag_zero_weights[f] * herm;
                 }
-                if (!finite_complex(value))
+                if (!finite_complex(v_zero))
                     throw std::runtime_error(
                         "QSGW linear zero-frequency staticization produced non-finite data");
+                cplxdb value = v_zero;
+                if (blend > 0.0)
+                {
+                    const auto forward_pade =
+                        fit_element(source_points, source_matrices, row, column, settings);
+                    const auto reverse_pade =
+                        fit_element(source_points, source_matrices, column, row, settings);
+                    const double mean_energy = 0.5 * (row_energy + column_energy);
+                    const cplxdb v_mean =
+                        0.5 * (evaluate_element(*forward_pade, mean_energy) +
+                               std::conj(evaluate_element(*reverse_pade, mean_energy)));
+                    value = blend * v_mean + (1.0 - blend) * v_zero;
+                    if (!finite_complex(value))
+                        throw std::runtime_error(
+                            "QSGW smooth Mode B staticization produced non-finite data");
+                }
                 result(row, column) = value;
                 result(column, row) = std::conj(value);
                 continue;
             }
-            const double column_energy = energies[column];
             // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
             // Reuse each fit only at the energies required by the static potential.
             const auto forward_pade =
@@ -548,8 +631,20 @@ void staticize_active_block(Matz& result, int active, const std::vector<Level>& 
                 fit_element(source_points, source_matrices, column, row, settings);
             if (settings.mode == CorrelationPotentialMode::ModeB)
             {
-                result(row, column) = 0.5 * (evaluate_element(*forward_pade, 0.0) +
+                const cplxdb v_zero = 0.5 * (evaluate_element(*forward_pade, 0.0) +
                                              std::conj(evaluate_element(*reverse_pade, 0.0)));
+                if (blend > 0.0)
+                {
+                    const double mean_energy = 0.5 * (row_energy + column_energy);
+                    const cplxdb v_mean =
+                        0.5 * (evaluate_element(*forward_pade, mean_energy) +
+                               std::conj(evaluate_element(*reverse_pade, mean_energy)));
+                    result(row, column) = blend * v_mean + (1.0 - blend) * v_zero;
+                }
+                else
+                {
+                    result(row, column) = v_zero;
+                }
             }
             else
             {

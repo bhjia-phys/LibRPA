@@ -613,6 +613,18 @@ struct DriverParams
     //! @since Unreleased
     std::string qsgw_static_basis;
 
+    //! Gaussian energy-difference width in eV for smooth Mode B off-diagonal
+    //! value blending near accidental degeneracies:
+    //! w = exp(-((e_i - e_j) / sigma)^2), blending H_{ij}((e_i + e_j)/2) into
+    //! the Mode B zero-energy off-diagonal value. Set to 0 for exact unsmoothed
+    //! Mode B.
+    //! @par Default
+    //! 0.3
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double qsgw_smooth_degeneracy_ev;
+
     //! Export the complete SCF-grid Hamiltonian before each QSGW diagonalization.
     //! Writes full complex Ry CSR as hrsS_nao_qsgw_iter_NNNN.csr, with H padded
     //! to the actual H/S/r support union. Preserves native DFT hrs1_nao.csr

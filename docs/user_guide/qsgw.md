@@ -627,7 +627,13 @@ crystal-symmetry covariance when bands of different representations cross
 between outer iterations. Checkpoints tag this mode; a completed iteration-1
 `fixed_reference` checkpoint (whose entering state is the initial reference)
 may continue under `live_eigenbasis`, while iteration `> 1` mismatches are
-rejected.
+rejected. To remove the Mode B discontinuity when two distinct bands undergo
+an accidental near-degeneracy far from the Fermi level, `qsgw_smooth_degeneracy_ev`
+(default `0.3` eV) smoothly blends the off-diagonal static potential with
+Gaussian weight $w = \exp(-((e_i - e_j)/\sigma)^2)$ between the mean-energy
+Hermitian continuation $H_{ij}((e_i + e_j)/2)$ and the Mode B zero-energy
+value ($w = 0$ for $|\Delta e| \ge 6\sigma$, leaving separated bands identical
+to pure Mode B; set `qsgw_smooth_degeneracy_ev = 0` for exact unsmoothed Mode B).
 
 After mixing and the cut actually selected by the task, but **before
 diagonalization**, the driver writes

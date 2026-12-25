@@ -239,6 +239,7 @@ void driver::task_qsgw()
     auto task = h.create_qsgw_task(opts, controls);
     librpa_set_qsgw_hr_atom_pair_images(task.get(), driver_params.qsgw_hr_atom_pair_images);
     librpa_set_qsgw_static_basis(task.get(), driver_params.qsgw_static_basis.c_str());
+    librpa_set_qsgw_smooth_degeneracy_ev(task.get(), driver_params.qsgw_smooth_degeneracy_ev);
     librpa_prepare_qsgw_task(task.get());
     librpa_get_meanfield_dimensions(handler, 0, &ns, &nk, &nstates, &naos, &nspinor);
 

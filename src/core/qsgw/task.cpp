@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -380,13 +381,30 @@ void write_row_major_matz(std::ofstream& out, const Matz& m)
               static_cast<std::streamsize>(buf.size() * sizeof(cplxdb)));
 }
 
+double resolve_smooth_degeneracy_width_ha(const double configured_ha)
+{
+    const char* raw = std::getenv("LIBRPA_QSGW_SMOOTH_DEGENERACY_EV");
+    if (raw == nullptr || raw[0] == '\0') return configured_ha;
+    const std::string text(raw);
+    std::size_t consumed = 0;
+    const double width_ev = std::stod(text, &consumed);
+    while (consumed < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[consumed])))
+        ++consumed;
+    if (consumed != text.size() || !std::isfinite(width_ev) || width_ev < 0.0)
+        throw std::invalid_argument(
+            "LIBRPA_QSGW_SMOOTH_DEGENERACY_EV must be finite and non-negative: " + text);
+    return width_ev / librpa_int::HA2EV;
+}
+
 SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap& sigma,
                                      const std::vector<double>& frequencies,
                                      const LibrpaOptions& options,
                                      const librpa_int::qsgw::HamiltonianCutOptions* cut,
                                      bool spinor_pt,
                                      const std::vector<double>& offdiag_zero_weights = {},
-                                     const SpinKMatrixMap* live_rotation = nullptr)
+                                     const SpinKMatrixMap* live_rotation = nullptr,
+                                     double smooth_degeneracy_width_ha = 0.0)
 {
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
@@ -401,6 +419,7 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
                                             ? options.n_params_anacon
                                             : options.n_params_anacon_resample;
     settings.offdiag_zero_weights = offdiag_zero_weights;
+    settings.smooth_degeneracy_width_ha = smooth_degeneracy_width_ha;
     if (options.use_symmetry_exx == LIBRPA_SWITCH_ON ||
         options.use_symmetry_gw == LIBRPA_SWITCH_ON ||
         options.use_symmetry_rpa == LIBRPA_SWITCH_ON)
@@ -557,7 +576,10 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
 
 }  // namespace
 Task::Task(std::shared_ptr<TaskContext> ds, const LibrpaOptions& opts, TaskControls controls)
-    : dataset_(std::move(ds)), options_(opts), controls_(std::move(controls))
+    : dataset_(std::move(ds)),
+      options_(opts),
+      controls_(std::move(controls)),
+      smooth_degeneracy_width_ha_(0.3 / librpa_int::HA2EV)
 {
 }
 void Task::set_input(TaskInput input)
@@ -700,6 +722,15 @@ void Task::set_static_basis(const std::string& basis)
     else
         throw LIBRPA_INVALID_ARGUMENT(
             "qsgw_static_basis must be fixed_reference or live_eigenbasis");
+}
+void Task::set_smooth_degeneracy_ev(const double width_ev)
+{
+    if (prepared_ || ran_)
+        throw LIBRPA_RUNTIME_ERROR("Set QSGW smooth degeneracy width before preparation");
+    if (!std::isfinite(width_ev) || width_ev < 0.0)
+        throw LIBRPA_INVALID_ARGUMENT(
+            "qsgw_smooth_degeneracy_ev must be finite and non-negative");
+    smooth_degeneracy_width_ha_ = width_ev / librpa_int::HA2EV;
 }
 void Task::set_output(std::function<void(const TaskOutput&)> sink) { sink_ = std::move(sink); }
 void Task::set_extension(std::shared_ptr<TaskExtension> extension)
@@ -1563,9 +1594,12 @@ void Task::run()
         check_magnetic_state(true, iteration == starting_iteration + 1);
         const bool spinor_pt = has_spinor_pt(dataset->mf, dataset->symmetry_context);
         cut_options.spinor_pt = spinor_pt;
+        const double smooth_degeneracy_ha =
+            resolve_smooth_degeneracy_width_ha(smooth_degeneracy_width_ha_);
         if (dataset->comm_h.is_root())
-            lib_printf("QSGW %s block Mode B, PT doublet check=%s\n",
+            lib_printf("QSGW %s block Mode B (smooth_degeneracy=%.4f eV), PT doublet check=%s\n",
                        live_eigenbasis_staticization_ ? "live-eigenbasis" : "fixed-reference",
+                       smooth_degeneracy_ha * librpa_int::HA2EV,
                        spinor_pt ? "on" : "off");
         prepare_optical_state(iteration, true);
         profiler.stop("qsgw_prepare_optical");
@@ -1667,7 +1701,8 @@ void Task::run()
                 const SpinKMatrixMap correlation =
                     build_correlation_map(
                         dataset->mf, sigma, frequencies, opts, window, spinor_pt, offdiag_weights,
-                        live_eigenbasis_staticization_ ? &qp_rotation : nullptr);
+                        live_eigenbasis_staticization_ ? &qp_rotation : nullptr,
+                        smooth_degeneracy_ha);
                 if (!dump_kpair.empty())
                 {
                     dump_entering_efermi = dataset->mf.get_efermi();
@@ -1689,7 +1724,8 @@ void Task::run()
                         build_correlation_map(
                             dataset->mf_band, sigma_band, frequencies, opts, window, spinor_pt,
                             offdiag_weights,
-                            live_eigenbasis_staticization_ ? &qp_band_rotation : nullptr);
+                            live_eigenbasis_staticization_ ? &qp_band_rotation : nullptr,
+                            smooth_degeneracy_ha);
                 }
                 HermiticityResidual skew;
                 const auto report_skew = [&](const char* channel)

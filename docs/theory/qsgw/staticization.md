@@ -88,7 +88,20 @@ energies. By default, `qsgw_static_basis = live_eigenbasis` rotates
 $\Sigma^c(i\omega)$ into the entering live eigenstates $U$, applies the same
 multiplet-block Mode B formula in that basis, and rotates $V^c$ back by
 $U V^{c,\mathrm{live}} U^\dagger$, restoring exact crystal-symmetry
-covariance across arbitrary band crossings and state hybridization.
+covariance across arbitrary band crossings and state hybridization. To make
+Mode B continuous across accidental near-degeneracies far from $E_F$ without
+introducing global Mode A continuation noise on separated bands,
+`qsgw_smooth_degeneracy_ev` ($\sigma$, default `0.3` eV) blends distinct-level
+off-diagonals using $w(\Delta e) = \exp(-((e_a - e_b)/\sigma)^2)$:
+
+$$
+V^{c,B,\mathrm{smooth}}_{ab} = w(\Delta e)\,H_{ab}\!\left(\frac{e_a+e_b}{2}\right)
++ \bigl(1 - w(\Delta e)\bigr)\,V^{c,B}_{ab}(0),
+$$
+
+with $w$ clamped to zero for $|e_a - e_b| \ge 6\sigma$ (or $\sigma = 0$),
+leaving well-separated pairs bit-for-bit identical to pure Mode B while
+eliminating discontinuous jumps as $\Delta e \to 0$.
 
 For a block pair, let $X_l$ denote the matrix of samples at $i\omega_l$.
 Independent rotations act by $X_l\mapsto U_a^\dagger X_l U_b$. Scalar

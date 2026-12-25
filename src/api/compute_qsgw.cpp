@@ -357,6 +357,10 @@ void librpa_set_qsgw_static_basis(LibrpaQsgwTask* task, const char* basis)
     librpa_int::api::qsgw_task_instance(task).set_static_basis(
         basis ? std::string(basis) : std::string("live_eigenbasis"));
 }
+void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask* task, double width_ev)
+{
+    librpa_int::api::qsgw_task_instance(task).set_smooth_degeneracy_ev(width_ev);
+}
 void librpa_prepare_qsgw_task(LibrpaQsgwTask* task)
 {
     librpa_int::api::qsgw_task_instance(task).prepare();

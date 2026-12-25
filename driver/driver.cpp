@@ -91,6 +91,7 @@ DriverParams::DriverParams():
     qsgw_output_qp(true),
     qsgw_hr_atom_pair_images(false),
     qsgw_static_basis("live_eigenbasis"),
+    qsgw_smooth_degeneracy_ev(0.3),
     qsgw_export_hamiltonian_for_pyatb(true),
     qsgw_headwing_velocity("reference"),
     qsgw_fn_sr("srs1_nao.csr"),
@@ -274,6 +275,7 @@ std::string DriverParams::format()
         ss << "qsgw_hr_atom_pair_images = " << std::boolalpha << qsgw_hr_atom_pair_images
            << std::endl;
         ss << "qsgw_static_basis = " << qsgw_static_basis << std::endl;
+        ss << "qsgw_smooth_degeneracy_ev = " << qsgw_smooth_degeneracy_ev << std::endl;
         ss << "qsgw_export_hamiltonian_for_pyatb = " << std::boolalpha
            << qsgw_export_hamiltonian_for_pyatb << std::endl;
         ss << "qsgw_restart_file = " << qsgw_restart_file << std::endl;

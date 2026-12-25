@@ -6,9 +6,13 @@
 
 - QSGW Mode B staticization now defaults to `qsgw_static_basis = live_eigenbasis`
   (rotating imaginary-axis $\Sigma^c(i\omega)$ into the entering eigenstates
-  before Mode B and rotating $V^c$ back to the reference basis). Existing
-  workflows or multi-iteration checkpoints requiring the previous immutable
-  initial-KS-basis staticization must set `qsgw_static_basis = fixed_reference`
+  before Mode B and rotating $V^c$ back to the reference basis) with smooth
+  near-degeneracy off-diagonal blending `qsgw_smooth_degeneracy_ev = 0.3` eV
+  ($w = \exp(-(\Delta e/\sigma)^2)$ between mean-energy and zero-energy Mode B,
+  bit-for-bit unchanged for $|\Delta e| \ge 6\sigma$). Existing workflows or
+  multi-iteration checkpoints requiring the previous immutable
+  initial-KS-basis unsmoothed trajectory must set
+  `qsgw_static_basis = fixed_reference` and `qsgw_smooth_degeneracy_ev = 0`
   explicitly; iteration-1 `fixed_reference` checkpoints may still continue
   under `live_eigenbasis`.
 

@@ -38,6 +38,12 @@ struct CorrelationPotentialSettings
     // Diagonal level blocks (a == b) always retain energy-dependent continuation.
     std::vector<double> offdiag_zero_weights;
     double symmetry_degeneracy_tol_ha = 0.0;
+    // Optional Gaussian energy-difference width (in Ha) for Mode B off-diagonal
+    // value blending near accidental degeneracies:
+    //   w = exp(-((e_i - e_j) / sigma)^2),
+    //   V_c(i, j) = w * H_{i,j}((e_i + e_j)/2) + (1 - w) * V_c^{ModeB,0}(i, j).
+    // Zero (default in low-level settings) preserves exact unsmoothed Mode B.
+    double smooth_degeneracy_width_ha = 0.0;
 };
 
 // Solve C_t2f^T w = 2 * w_tau so sum_f w_f H(i omega_f) algebraically cancels the
