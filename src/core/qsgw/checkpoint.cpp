@@ -2,12 +2,14 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <stdexcept>
 
 #include "../../io/fs.h"
+#include "../../io/global_io.h"
 #include "../../utils/constants.h"
 namespace librpa_int::qsgw
 {
@@ -380,9 +382,24 @@ void check_context(std::istream& input, const CheckpointContext& context,
 {
     if (get<std::int32_t>(input) != (context.band_reference != nullptr))
         throw std::runtime_error("QSGW checkpoint task differs from the input");
-    for (const int value :
-         {context.cut_mode, context.unoccupied_keep, context.nfreq, context.head_mode})
-        require_equal(get<std::int32_t>(input), value);
+    const int stored_cut_mode = get<std::int32_t>(input);
+    const int stored_unoccupied_keep = get<std::int32_t>(input);
+    const int stored_nfreq = get<std::int32_t>(input);
+    const int stored_head_mode = get<std::int32_t>(input);
+    require_equal(stored_cut_mode, context.cut_mode);
+    require_equal(stored_unoccupied_keep, context.unoccupied_keep);
+    if (stored_nfreq != context.nfreq)
+    {
+        const char* allow = std::getenv("LIBRPA_QSGW_ALLOW_RESTART_NFREQ_CHANGE");
+        const bool allowed = allow && allow[0] == '1' && !allow[1] &&
+                             stored_nfreq > 0 && context.nfreq > 0;
+        if (!allowed) require_equal(stored_nfreq, context.nfreq);
+        librpa_int::global::lib_printf(
+            "QSGW checkpoint restart: overriding stored nfreq=%d with requested nfreq=%d "
+            "(LIBRPA_QSGW_ALLOW_RESTART_NFREQ_CHANGE=1)\n",
+            stored_nfreq, context.nfreq);
+    }
+    require_equal(stored_head_mode, context.head_mode);
     require_equal(get_real(input), context.cut_shift_ha);
     require_equal(get_real(input), context.mixing_beta);
     // Fixed-mode files retain compatibility with version 1--3 checkpoints.

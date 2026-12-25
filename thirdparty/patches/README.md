@@ -11,6 +11,7 @@ Each patch retains the upstream license. Upstream submission status for the exis
 | LibComm/0001-wait-for-receive-task.patch | Wait explicitly for the receive task, which avoids the unused-result warning of `std::async`. |
 | ELPA/0001-macos-thread-affinity.patch | Avoid Linux CPU-affinity APIs on macOS. |
 | greenX/0001-librpa-build-integration.patch | Select LibRPA components, use relative install paths, and preserve compiler-specific flags. |
+| greenX/0002-fix-n16-erange14-tau-table.patch | Fix the 3-element cyclic shift in the N=16 imaginary-time table column 14 (4000 < R <= 5000). |
 | [LibDDLA/0001-macos-cpu-portability.patch](LibDDLA/0001-macos-cpu-portability.patch) | On macOS, resolve optional BLAS thread controls at runtime and label the fallback resource counters as process-wide. |
 
 LibRI and cereal use unmodified upstream headers. LibDDLA uses its release

@@ -44,9 +44,9 @@ librpa_thirdparty_declare(greenX
   URL "https://github.com/nomad-coe/greenX/archive/c90d131873eeec68406c335dc22ae8ad4b445dd8.tar.gz"
   ARCHIVE "greenX-c90d131.tar.gz"
   ARCHIVE_SHA256 f8276bb332e8b5c17903ad9d53ff3e67a6eb577a2b99654c0e204f4968eaba35
-  PATCHES greenX/0001-librpa-build-integration.patch
+  PATCHES greenX/0001-librpa-build-integration.patch greenX/0002-fix-n16-erange14-tau-table.patch
   PRISTINE_SHA256 2e62f2a2869deb2e084aab49965f9398dacacb05f7fd0e4975898c4f486de930
-  TREE_SHA256 9edacf36b8fc53b131c7f0651e3986e969d7638b17df3ad05309333ad44f104a
+  TREE_SHA256 b9c904c6c2e9807f47ddd689601a25e014b8a533fdd9835030c97517f0027fcd
   LICENSE Apache-2.0)
 
 librpa_thirdparty_declare(ELPA

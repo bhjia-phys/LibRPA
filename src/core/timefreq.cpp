@@ -273,6 +273,32 @@ double TFGrids::generate_minimax(double emin, double emax, double regulation)
     require_finite(max_errors, 3, "transform fit errors");
     require_finite(&cosft_duality_error, 1, "cosine duality error");
 
+    const auto require_positive = [&](const std::vector<double> &values, const char *quantity)
+    {
+        for (std::size_t i = 0; i < values.size(); ++i)
+            if (!(values[i] > 0.0))
+                throw LIBRPA_RUNTIME_ERROR("minimax grid generation produced non-positive " +
+                                           string(quantity) + " (n=" + std::to_string(n_grids) +
+                                           ", emin=" + std::to_string(emin) +
+                                           ", emax=" + std::to_string(emax) + ")");
+    };
+    const auto require_strictly_increasing = [&](const std::vector<double> &values, const char *quantity)
+    {
+        for (std::size_t i = 1; i < values.size(); ++i)
+            if (!(values[i] > values[i - 1]))
+                throw LIBRPA_RUNTIME_ERROR("minimax grid generation produced non-monotonic " +
+                                           string(quantity) + " at index " + std::to_string(i) +
+                                           " (n=" + std::to_string(n_grids) +
+                                           ", emin=" + std::to_string(emin) +
+                                           ", emax=" + std::to_string(emax) + ")");
+    };
+    require_positive(time_nodes, "time nodes");
+    require_positive(time_weights, "time weights");
+    require_positive(freq_nodes, "frequency nodes");
+    require_positive(freq_weights, "frequency weights");
+    require_strictly_increasing(time_nodes, "time nodes");
+    require_strictly_increasing(freq_nodes, "frequency nodes");
+
     return cosft_duality_error;
 
     // zmy debug

@@ -192,6 +192,44 @@ void check_minimax_narrow_transition_interval()
     check_transform(narrow);
 }
 
+void check_minimax_ng16_erange14_monotonic_and_accurate()
+{
+    // Regression test for upstream GreenX c90d131 minimax_tau.F90 case(16) col 14
+    // (4000 < emax/emin <= 5000), where a 3-element cyclic shift produced unsorted
+    // time nodes and cosft_duality_error ~ 1.26.
+    const double emin = 0.00254746362016;
+    const double emax = 11.9322876062;
+    TFGrids tfg(16);
+    const double duality = tfg.generate_minimax(emin, emax);
+    const auto times = tfg.get_time_nodes();
+    const auto tweights = tfg.get_time_weights();
+    const auto freqs = tfg.get_freq_nodes();
+    const auto fweights = tfg.get_freq_weights();
+    for (std::size_t i = 0; i < tfg.size(); ++i)
+    {
+        if (!(times[i] > 0.0) || !(tweights[i] > 0.0) || !(freqs[i] > 0.0) || !(fweights[i] > 0.0))
+            throw std::runtime_error("N=16 erange 14 minimax grid must be strictly positive");
+        if (i > 0 && (!(times[i] > times[i - 1]) || !(freqs[i] > freqs[i - 1])))
+            throw std::runtime_error("N=16 erange 14 minimax grid must be strictly increasing");
+    }
+    if (!(duality < 1e-2))
+        throw std::runtime_error("N=16 erange 14 minimax cosine duality error too large: " +
+                                 std::to_string(duality));
+    const auto& cmat = tfg.get_costrans_t2f();
+    const std::array<double, 5> deltas{emin, 0.05, 0.5, 4.0, emax};
+    for (std::size_t i = 0; i < tfg.size(); ++i)
+        for (const double delta : deltas)
+        {
+            double actual = 0.0;
+            for (std::size_t j = 0; j < tfg.size(); ++j)
+                actual += cmat(i, j) * std::exp(-delta * times[j]);
+            const double expected = 2.0 * delta / (delta * delta + freqs[i] * freqs[i]);
+            const double scale = std::max(1.0, std::abs(expected));
+            if (!std::isfinite(actual) || std::abs(actual - expected) > 5e-3 * scale)
+                throw std::runtime_error("N=16 erange 14 minimax cosine transform inaccurate");
+        }
+}
+
 void check_minimax_ng16_diamond_k222()
 {
     TFGrids tfg(16);
@@ -322,6 +360,7 @@ int main (int argc, char **argv)
     check_gauss_grids();
     check_minimax_rejection();
     check_minimax_narrow_transition_interval();
+    check_minimax_ng16_erange14_monotonic_and_accurate();
     check_minimax_ng16_diamond_k222();
     check_minimax_ng6_HF_123();
     check_minimax_ng32_H2O();

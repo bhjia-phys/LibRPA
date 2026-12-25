@@ -5,6 +5,7 @@
 #include <cassert>
 #include <chrono>
 #include <complex>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -240,6 +241,26 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
         assert(mismatch);
     }
     context.soc_sector_projection = false;
+    // Static checkpoints carry no frequency-grid payload: reject nfreq changes
+    // by default, and allow them only under the explicit opt-in override while
+    // keeping all other context checks strict.
+    write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+    context.nfreq = 12;
+    ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_NFREQ_CHANGE");
+    assert(!exception_message([&]() {
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    }).empty());
+    ::setenv("LIBRPA_QSGW_ALLOW_RESTART_NFREQ_CHANGE", "1", 1);
+    const auto nfreq_override_summary =
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    assert(nfreq_override_summary.iteration == 2);
+    context.head_mode = 3;
+    assert(!exception_message([&]() {
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    }).empty());
+    ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_NFREQ_CHANGE");
+    context.head_mode = 0;
+    context.nfreq = 8;
     std::filesystem::remove(path);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);
