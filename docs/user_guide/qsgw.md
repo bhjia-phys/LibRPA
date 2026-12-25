@@ -4,9 +4,9 @@ Use `task = qsgw` for both molecular and periodic calculations. The library task
 constructs self-energies in the immutable initial KS basis and updates the
 eigenvalues and wavefunctions each iteration.
 Mode B evaluates whole degenerate blocks at their current level energies
-and interlevel entries at the Fermi energy. See the source-only note
-`docs/theory/qsgw/staticization.md`. For singleton levels this gives the
-usual diagonal and off-diagonal prescription.
+and interlevel entries at the Fermi energy. See
+[the static correlation potential](../theory/qsgw/staticization.md). For singleton
+levels this gives the usual diagonal and off-diagonal prescription.
 This fixed-reference prescription is retained throughout iteration and restart.
 It is distinct from applying Mode B in the current eigenbasis and rotating the
 result back, even with exact analytic continuation.
