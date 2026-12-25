@@ -94,6 +94,6 @@ private:
     std::optional<SymmetryExpandedMeanField> expanded_reference_;
     bool prepared_ = false, input_set_ = false, ran_ = false;
     bool hr_atom_pair_images_ = false;
-    bool live_eigenbasis_staticization_ = false;
+    bool live_eigenbasis_staticization_ = true;
 };
 }  // namespace librpa_int::qsgw

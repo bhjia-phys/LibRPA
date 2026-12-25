@@ -34,5 +34,6 @@ qsgw_write_iteration_matrices = false
 # This retained fixture has no native H/S/r export.
 qsgw_export_hamiltonian_for_pyatb = false
 
-# Preserve the fixed-Hartree reference trajectory.
+# Preserve the fixed-Hartree and fixed-reference trajectory.
 qsgw_update_hartree = false
+qsgw_static_basis = fixed_reference

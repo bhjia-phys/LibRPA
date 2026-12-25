@@ -355,7 +355,7 @@ void librpa_set_qsgw_hr_atom_pair_images(LibrpaQsgwTask* task, int enabled)
 void librpa_set_qsgw_static_basis(LibrpaQsgwTask* task, const char* basis)
 {
     librpa_int::api::qsgw_task_instance(task).set_static_basis(
-        basis ? std::string(basis) : std::string("fixed_reference"));
+        basis ? std::string(basis) : std::string("live_eigenbasis"));
 }
 void librpa_prepare_qsgw_task(LibrpaQsgwTask* task)
 {

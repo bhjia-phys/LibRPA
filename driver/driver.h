@@ -603,11 +603,11 @@ struct DriverParams
     bool qsgw_hr_atom_pair_images;
 
     //! Staticization basis for the QSGW correlation potential Mode B:
-    //! fixed_reference (immutable initial KS basis) or live_eigenbasis
-    //! (rotate imaginary-axis Sigma into the entering eigenstates before
-    //! Mode B and rotate the static potential back to the reference basis).
+    //! live_eigenbasis (rotate imaginary-axis Sigma into the entering eigenstates
+    //! before Mode B and rotate the static potential back to the reference basis)
+    //! or fixed_reference (immutable initial KS basis).
     //! @par Default
-    //! fixed_reference
+    //! live_eigenbasis
     //! @par Status
     //! Experimental
     //! @since Unreleased

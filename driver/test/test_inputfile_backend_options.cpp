@@ -164,10 +164,26 @@ int main(int argc, char **argv)
               "qsgw_mixer = pulay\n",
               true, "qsgw");
         require(driver::driver_params.qsgw_update_hartree &&
+                    driver::driver_params.qsgw_static_basis == "live_eigenbasis" &&
                     driver::get_bool(driver::opts.use_2d_dielectric) &&
                     driver::driver_params.prefix_coul_hartree == "v1_coulomb_hartree_iq_" &&
                     driver::driver_params.prefix_lri_coeff_hartree == "v1_Cs_hartree_data_",
-                "default-on QSGW Hartree with use_2d_dielectric=true did not parse cleanly");
+                "default-on QSGW Hartree and live_eigenbasis with use_2d_dielectric=true did not parse cleanly");
+        parse(path, "qsgw_update_hartree = false\nqsgw_static_basis = fixed_reference\n", true,
+              "qsgw");
+        require(driver::driver_params.qsgw_static_basis == "fixed_reference",
+                "explicit qsgw_static_basis = fixed_reference was not preserved");
+        bool rejected_static_basis = false;
+        try
+        {
+            parse(path, "qsgw_update_hartree = false\nqsgw_static_basis = bogus\n", true, "qsgw");
+        }
+        catch (const std::runtime_error &error)
+        {
+            rejected_static_basis =
+                std::string(error.what()).find("qsgw_static_basis") != std::string::npos;
+        }
+        require(rejected_static_basis, "invalid qsgw_static_basis must be rejected explicitly");
         bool rejected_mixer = false;
         try { parse(path, "qsgw_update_hartree = false\nqsgw_mixer = bogus\n", true, "qsgw"); }
         catch (const std::runtime_error &error)

@@ -90,7 +90,7 @@ DriverParams::DriverParams():
     qsgw_hartree_tol_ev(1.0e-9),
     qsgw_output_qp(true),
     qsgw_hr_atom_pair_images(false),
-    qsgw_static_basis("fixed_reference"),
+    qsgw_static_basis("live_eigenbasis"),
     qsgw_export_hamiltonian_for_pyatb(true),
     qsgw_headwing_velocity("reference"),
     qsgw_fn_sr("srs1_nao.csr"),

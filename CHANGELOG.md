@@ -4,6 +4,14 @@
 
 ### Breaking changes
 
+- QSGW Mode B staticization now defaults to `qsgw_static_basis = live_eigenbasis`
+  (rotating imaginary-axis $\Sigma^c(i\omega)$ into the entering eigenstates
+  before Mode B and rotating $V^c$ back to the reference basis). Existing
+  workflows or multi-iteration checkpoints requiring the previous immutable
+  initial-KS-basis staticization must set `qsgw_static_basis = fixed_reference`
+  explicitly; iteration-1 `fixed_reference` checkpoints may still continue
+  under `live_eigenbasis`.
+
 - QSGW now converges the Hartree correction at fixed XC by default, including
   a single outer update. For the previous trajectory and its +200 checkpoints
   use `qsgw_hartree_inner = false`. The inner mode writes +300 checkpoints.
