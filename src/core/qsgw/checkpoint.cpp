@@ -401,7 +401,21 @@ void check_context(std::istream& input, const CheckpointContext& context,
     }
     require_equal(stored_head_mode, context.head_mode);
     require_equal(get_real(input), context.cut_shift_ha);
-    require_equal(get_real(input), context.mixing_beta);
+    const double stored_mixing_beta = get_real(input);
+    if (!std::isfinite(context.mixing_beta) ||
+        std::abs(stored_mixing_beta - context.mixing_beta) > 1.0e-12)
+    {
+        const char* allow = std::getenv("LIBRPA_QSGW_ALLOW_RESTART_BETA_CHANGE");
+        const bool allowed = allow && allow[0] == '1' && !allow[1] &&
+                             std::isfinite(stored_mixing_beta) && std::isfinite(context.mixing_beta) &&
+                             stored_mixing_beta > 0.0 && stored_mixing_beta <= 1.0 &&
+                             context.mixing_beta > 0.0 && context.mixing_beta <= 1.0;
+        if (!allowed) require_equal(stored_mixing_beta, context.mixing_beta);
+        librpa_int::global::lib_printf(
+            "QSGW checkpoint restart: overriding stored mixing_beta=%.8f with requested mixing_beta=%.8f "
+            "(LIBRPA_QSGW_ALLOW_RESTART_BETA_CHANGE=1)\n",
+            stored_mixing_beta, context.mixing_beta);
+    }
     // Fixed-mode files retain compatibility with version 1--3 checkpoints.
     // Mixer history belongs to the separate automatic-mixing implementation.
     if (version >= 2 && get<std::int32_t>(input) != 0)

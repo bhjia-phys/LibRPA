@@ -261,6 +261,25 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_NFREQ_CHANGE");
     context.head_mode = 0;
     context.nfreq = 8;
+    // Static checkpoints also carry no Pulay/DIIS history: reject mixing_beta
+    // changes by default, and allow them only under explicit opt-in override.
+    const double saved_beta = context.mixing_beta;
+    context.mixing_beta = 0.8;
+    ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_BETA_CHANGE");
+    assert(!exception_message([&]() {
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    }).empty());
+    ::setenv("LIBRPA_QSGW_ALLOW_RESTART_BETA_CHANGE", "1", 1);
+    const auto beta_override_summary =
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    assert(beta_override_summary.iteration == 2);
+    context.head_mode = 3;
+    assert(!exception_message([&]() {
+        read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+    }).empty());
+    ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_BETA_CHANGE");
+    context.head_mode = 0;
+    context.mixing_beta = saved_beta;
     std::filesystem::remove(path);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);

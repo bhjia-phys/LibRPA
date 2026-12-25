@@ -1745,6 +1745,17 @@ void Task::run()
                             compute_band ? &raw_band : nullptr,
                             compute_band ? &mixed_band_hamiltonian : nullptr);
                     }
+                    std::ostringstream wbuf;
+                    wbuf << std::fixed << std::setprecision(6);
+                    const auto& pw = pulay_mixer.last_weights();
+                    for (std::size_t wi = 0; wi < pw.size(); ++wi)
+                    {
+                        if (wi > 0) wbuf << ",";
+                        wbuf << pw[wi];
+                    }
+                    lib_printf("QSGW Pulay/DIIS: outer=%d history=%zu beta=%.6f weights=[%s]\n",
+                               iteration, pulay_mixer.history_size(), mixing_beta,
+                               wbuf.str().c_str());
                 }
                 else
                 {
