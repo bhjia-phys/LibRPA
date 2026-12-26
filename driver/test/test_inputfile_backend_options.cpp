@@ -166,6 +166,7 @@ int main(int argc, char **argv)
         require(driver::driver_params.qsgw_update_hartree &&
                     driver::driver_params.qsgw_static_basis == "live_eigenbasis" &&
                     driver::driver_params.qsgw_smooth_degeneracy_ev == 0.3 &&
+                    driver::driver_params.qsgw_offdiag_zero_mode == "pade" &&
                     !driver::driver_params.qsgw_symmetrize_hamiltonian &&
                     driver::get_bool(driver::opts.use_2d_dielectric) &&
                     driver::driver_params.prefix_coul_hartree == "v1_coulomb_hartree_iq_" &&
@@ -175,12 +176,17 @@ int main(int argc, char **argv)
               "qsgw_update_hartree = false\n"
               "qsgw_static_basis = fixed_reference\n"
               "qsgw_smooth_degeneracy_ev = 0\n"
+              "qsgw_offdiag_zero_mode = minimax_tau\n"
               "qsgw_symmetrize_hamiltonian = true\n",
               true, "qsgw");
         require(driver::driver_params.qsgw_static_basis == "fixed_reference" &&
                     driver::driver_params.qsgw_smooth_degeneracy_ev == 0.0 &&
+                    driver::driver_params.qsgw_offdiag_zero_mode == "minimax_tau" &&
                     driver::driver_params.qsgw_symmetrize_hamiltonian,
-                "explicit qsgw_static_basis = fixed_reference, qsgw_smooth_degeneracy_ev = 0, and qsgw_symmetrize_hamiltonian = true were not preserved");
+                "explicit qsgw_static_basis, qsgw_smooth_degeneracy_ev, qsgw_offdiag_zero_mode, and qsgw_symmetrize_hamiltonian were not preserved");
+        parse(path, "qsgw_update_hartree = false\nqsgw_offdiag_zero_mode = DEFAULT\n", true, "qsgw");
+        require(driver::driver_params.qsgw_offdiag_zero_mode == "pade",
+                "qsgw_offdiag_zero_mode = default should normalize to pade");
         parse(path, "qsgw_update_hartree = false\nqsgw_smooth_degeneracy_ev = 0.45\n", true, "qsgw");
         require(driver::driver_params.qsgw_smooth_degeneracy_ev == 0.45,
                 "custom positive qsgw_smooth_degeneracy_ev was not preserved");
@@ -207,6 +213,19 @@ int main(int argc, char **argv)
                 std::string(error.what()).find("qsgw_static_basis") != std::string::npos;
         }
         require(rejected_static_basis, "invalid qsgw_static_basis must be rejected explicitly");
+        bool rejected_offdiag_zero = false;
+        try
+        {
+            parse(path, "qsgw_update_hartree = false\nqsgw_offdiag_zero_mode = bogus\n", true,
+                  "qsgw");
+        }
+        catch (const std::runtime_error &error)
+        {
+            rejected_offdiag_zero =
+                std::string(error.what()).find("qsgw_offdiag_zero_mode") != std::string::npos;
+        }
+        require(rejected_offdiag_zero,
+                "invalid qsgw_offdiag_zero_mode must be rejected explicitly");
         bool rejected_mixer = false;
         try { parse(path, "qsgw_update_hartree = false\nqsgw_mixer = bogus\n", true, "qsgw"); }
         catch (const std::runtime_error &error)

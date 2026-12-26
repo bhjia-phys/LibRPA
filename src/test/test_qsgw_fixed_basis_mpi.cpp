@@ -12,6 +12,9 @@
 #include "../core/qsgw/fixed_basis.h"
 #include "../io/global_io.h"
 #include "../mpi/global_mpi.h"
+#include "librpa_compute.h"
+#include "librpa_handler.h"
+#include "librpa_options.h"
 
 using librpa_int::ComplexMatrix;
 using librpa_int::cplxdb;
@@ -160,6 +163,55 @@ void test_distributed_velocity_basis_alignment()
     assert_velocity_equal(untouched, expected_velocity);
 }
 
+void test_collective_offdiag_zero_mode_setter()
+{
+    LibrpaHandler* handler = librpa_create_handler(MPI_COMM_WORLD);
+    assert(handler != nullptr);
+    LibrpaOptions opts;
+    librpa_init_options(&opts);
+    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.replace_w_head = LIBRPA_SWITCH_OFF;
+    LibrpaQsgwControls controls;
+    librpa_init_qsgw_controls(&controls);
+    controls.update_hartree = 0;
+    controls.export_hamiltonian = 0;
+    LibrpaQsgwTask* task = librpa_create_qsgw_task(handler, &opts, &controls);
+    assert(task != nullptr);
+
+    // Valid collective call across all ranks.
+    librpa_set_qsgw_offdiag_zero_mode(task, "minimax_tau");
+
+    // Rank-asymmetric invalid mode on rank 1 must reject collectively on all ranks.
+    bool threw_invalid = false;
+    try
+    {
+        librpa_set_qsgw_offdiag_zero_mode(task, myid_global == 1 ? "bogus" : "pade");
+    }
+    catch (const std::exception&)
+    {
+        threw_invalid = true;
+    }
+    assert(threw_invalid);
+
+    // Rank-asymmetric mismatch between two individually valid modes must also reject collectively.
+    bool threw_mismatch = false;
+    try
+    {
+        librpa_set_qsgw_offdiag_zero_mode(task, myid_global == 2 ? "even_lagrange" : "pade");
+    }
+    catch (const std::exception&)
+    {
+        threw_mismatch = true;
+    }
+    assert(threw_mismatch);
+
+    // Subsequent collective valid update still works cleanly without deadlock.
+    librpa_set_qsgw_offdiag_zero_mode(task, "pade");
+
+    librpa_delete_qsgw_task(task);
+    librpa_destroy_handler(handler);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -170,6 +222,7 @@ int main(int argc, char* argv[])
     init_global_io();
 
     test_distributed_velocity_basis_alignment();
+    test_collective_offdiag_zero_mode_setter();
 
     finalize_global_io();
     finalize_global_mpi();

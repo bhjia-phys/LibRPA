@@ -326,21 +326,39 @@ SigmaMatrixMap collect_sigma_root(const librpa_int::G0W0& self_energy, const Mea
     return result;
 }
 
-std::vector<double> resolve_offdiag_zero_weights(const librpa_int::TFGrids& tfg)
+std::string normalize_offdiag_zero_mode(const std::string& mode)
 {
+    if (mode == "default" || mode == "pade") return "pade";
+    if (mode == "minimax_tau" || mode == "even_lagrange") return mode;
+    throw LIBRPA_INVALID_ARGUMENT(
+        "qsgw_offdiag_zero_mode must be pade, minimax_tau, or even_lagrange");
+}
+
+std::vector<double> resolve_offdiag_zero_weights(const librpa_int::TFGrids& tfg,
+                                                 const std::string& configured_mode)
+{
+    const std::string base_mode =
+        configured_mode.empty() ? std::string("pade") : normalize_offdiag_zero_mode(configured_mode);
     const char* raw = std::getenv("LIBRPA_QSGW_OFFDIAG_ZERO_MODE");
-    if (raw == nullptr || raw[0] == '\0') return {};
-    const std::string mode(raw);
-    if (mode == "default" || mode == "pade") return {};
-    std::vector<double> weights;
-    if (mode == "minimax_tau")
-        weights = compute_minimax_zero_frequency_weights(tfg);
-    else if (mode == "even_lagrange")
-        weights = compute_even_lagrange_zero_weights(tfg.get_freq_nodes());
-    else
-        throw std::invalid_argument(
-            "Unknown LIBRPA_QSGW_OFFDIAG_ZERO_MODE: " + mode +
-            " (expected default, pade, minimax_tau, or even_lagrange)");
+    std::string mode = base_mode;
+    if (raw != nullptr && raw[0] != '\0')
+    {
+        std::string env_text(raw);
+        std::transform(env_text.begin(), env_text.end(), env_text.begin(),
+                       [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        mode = normalize_offdiag_zero_mode(env_text);
+        if (mode != base_mode)
+        {
+            librpa_int::global::lib_printf(
+                "QSGW Mode-B off-diagonal staticization: LIBRPA_QSGW_OFFDIAG_ZERO_MODE=%s "
+                "overrides qsgw_offdiag_zero_mode=%s\n",
+                mode.c_str(), base_mode.c_str());
+        }
+    }
+    if (mode == "pade") return {};
+    std::vector<double> weights =
+        mode == "minimax_tau" ? compute_minimax_zero_frequency_weights(tfg)
+                              : compute_even_lagrange_zero_weights(tfg.get_freq_nodes());
     double l1 = 0.0, sum = 0.0;
     for (const double w : weights)
     {
@@ -357,19 +375,7 @@ std::vector<int> parse_dump_kpair_indices(const int nk)
 {
     const char* raw = std::getenv("LIBRPA_QSGW_DUMP_KPAIR");
     if (raw == nullptr || raw[0] == '\0') return {};
-    std::vector<int> indices;
-    std::stringstream ss(raw);
-    std::string token;
-    while (std::getline(ss, token, ','))
-    {
-        if (token.empty()) continue;
-        const int idx = std::stoi(token);
-        if (idx < 0 || idx >= nk)
-            throw std::invalid_argument("LIBRPA_QSGW_DUMP_KPAIR index out of range: " + token);
-        if (std::find(indices.begin(), indices.end(), idx) == indices.end())
-            indices.push_back(idx);
-    }
-    return indices;
+    return parse_qsgw_dump_kpair_spec(std::string(raw), nk);
 }
 
 void write_row_major_matz(std::ofstream& out, const Matz& m)
@@ -576,6 +582,45 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
 }
 
 }  // namespace
+
+std::vector<int> parse_qsgw_dump_kpair_spec(const std::string& spec, const int nk)
+{
+    if (nk <= 0)
+        throw std::invalid_argument("LIBRPA_QSGW_DUMP_KPAIR requires a positive k-point count");
+    std::vector<int> indices;
+    std::stringstream ss(spec);
+    std::string token;
+    while (std::getline(ss, token, ','))
+    {
+        std::size_t first = 0;
+        while (first < token.size() && std::isspace(static_cast<unsigned char>(token[first])))
+            ++first;
+        std::size_t last = token.size();
+        while (last > first && std::isspace(static_cast<unsigned char>(token[last - 1])))
+            --last;
+        if (first == last) continue;
+        const std::string trimmed = token.substr(first, last - first);
+        for (const char ch : trimmed)
+            if (!std::isdigit(static_cast<unsigned char>(ch)))
+                throw std::invalid_argument("Invalid LIBRPA_QSGW_DUMP_KPAIR index: " + trimmed);
+        std::size_t consumed = 0;
+        int idx = -1;
+        try
+        {
+            idx = std::stoi(trimmed, &consumed);
+        }
+        catch (const std::exception&)
+        {
+            throw std::invalid_argument("LIBRPA_QSGW_DUMP_KPAIR index out of range: " + trimmed);
+        }
+        if (consumed != trimmed.size() || idx < 0 || idx >= nk)
+            throw std::invalid_argument("LIBRPA_QSGW_DUMP_KPAIR index out of range: " + trimmed);
+        if (std::find(indices.begin(), indices.end(), idx) == indices.end())
+            indices.push_back(idx);
+    }
+    return indices;
+}
+
 Task::Task(std::shared_ptr<TaskContext> ds, const LibrpaOptions& opts, TaskControls controls)
     : dataset_(std::move(ds)),
       options_(opts),
@@ -732,6 +777,32 @@ void Task::set_smooth_degeneracy_ev(const double width_ev)
         throw LIBRPA_INVALID_ARGUMENT(
             "qsgw_smooth_degeneracy_ev must be finite and non-negative");
     smooth_degeneracy_width_ha_ = width_ev / librpa_int::HA2EV;
+}
+void Task::set_offdiag_zero_mode(const std::string& mode)
+{
+    std::string validated;
+    int local_code = -1;
+    collective_all_stage(
+        dataset_->comm_h, "QSGW off-diagonal zero-frequency mode",
+        [&]
+        {
+            if (prepared_ || ran_)
+                throw LIBRPA_RUNTIME_ERROR(
+                    "Set QSGW off-diagonal zero-frequency mode before preparation");
+            validated = normalize_offdiag_zero_mode(mode);
+            local_code = validated == "pade" ? 0 : (validated == "minimax_tau" ? 1 : 2);
+        });
+    int root_code = local_code;
+    dataset_->comm_h.bcast(&root_code, 1, 0);
+    collective_all_stage(
+        dataset_->comm_h, "QSGW off-diagonal zero-frequency mode consistency",
+        [&]
+        {
+            if (local_code != root_code)
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "qsgw_offdiag_zero_mode must match across all participating MPI ranks");
+        });
+    offdiag_zero_mode_ = std::move(validated);
 }
 void Task::set_symmetrize_hamiltonian(bool enabled)
 {
@@ -1722,7 +1793,16 @@ void Task::run()
             dataset->comm_h, "QSGW raw Hamiltonian assembly",
             [&]
             {
-                const auto offdiag_weights = resolve_offdiag_zero_weights(dataset->tfg);
+                if (opts.anacon_method == LIBRPA_ANACON_PADE && opts.n_params_anacon > 0 &&
+                    static_cast<std::size_t>(opts.n_params_anacon) < frequencies.size())
+                {
+                    lib_printf(
+                        "QSGW note: n_params_anacon=%d subsamples nfreq=%zu source frequencies "
+                        "for Pade continuation; set n_params_anacon=-1 to retain all frequency nodes\n",
+                        opts.n_params_anacon, frequencies.size());
+                }
+                const auto offdiag_weights =
+                    resolve_offdiag_zero_weights(dataset->tfg, offdiag_zero_mode_);
                 dump_kpair = parse_dump_kpair_indices(dataset->mf.get_n_kpoints());
                 // The optional trace records the full pre-cut potential.
                 const auto* window =
@@ -1814,6 +1894,20 @@ void Task::run()
                 residual_max = residual.maximum;
                 if (effective_mixer == "pulay")
                 {
+                    std::vector<int> cut_window;
+                    if (apply_cut)
+                    {
+                        for (int spin = 0; spin < dataset->mf.get_n_spins(); ++spin)
+                            for (int kpoint = 0; kpoint < dataset->mf.get_n_kpoints(); ++kpoint)
+                                cut_window.push_back(
+                                    active_band_count(dataset->mf, spin, kpoint, cut_options));
+                        if (compute_band)
+                            for (int spin = 0; spin < dataset->mf_band.get_n_spins(); ++spin)
+                                for (int kpoint = 0; kpoint < dataset->mf_band.get_n_kpoints();
+                                     ++kpoint)
+                                    cut_window.push_back(active_band_count(
+                                        dataset->mf_band, spin, kpoint, cut_options));
+                    }
                     if (controls_.qsgw_update_hartree && inner)
                     {
                         const auto subtract_map = [](const SpinKMatrixMap& a, const SpinKMatrixMap& b)
@@ -1853,7 +1947,8 @@ void Task::run()
                             in_xc, raw_xc,
                             compute_band ? &in_band_xc : nullptr,
                             compute_band ? &raw_band_xc : nullptr,
-                            compute_band ? &mixed_band_hamiltonian : nullptr);
+                            compute_band ? &mixed_band_hamiltonian : nullptr,
+                            std::move(cut_window));
                         add_map(mixed_hamiltonian, delta_hartree);
                         if (compute_band) add_map(mixed_band_hamiltonian, delta_hartree_band);
                     }
@@ -1863,7 +1958,8 @@ void Task::run()
                             current_hamiltonian, raw,
                             compute_band ? &current_band_hamiltonian : nullptr,
                             compute_band ? &raw_band : nullptr,
-                            compute_band ? &mixed_band_hamiltonian : nullptr);
+                            compute_band ? &mixed_band_hamiltonian : nullptr,
+                            std::move(cut_window));
                     }
                     std::ostringstream wbuf;
                     wbuf << std::fixed << std::setprecision(6);

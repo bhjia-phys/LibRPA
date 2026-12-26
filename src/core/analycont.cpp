@@ -287,19 +287,27 @@ AnalyContPade::AnalyContPade(int n_pars_in, const std::vector<cplxdb> &xs, const
         source_xs = xs;
         source_data = data;
     }
+    else if (n_pars == 1)
+    {
+        source_xs = {xs.front()};
+        source_data = {data.front()};
+    }
     else
     {
-        // Select the data points evenly, when number of parameters are fewer than data points
+        // Select n_pars distinct points quasi-uniformly across [0, n_data - 1],
+        // anchoring both endpoints: j_p = round(p * (n_data - 1) / (n_pars - 1)).
         source_xs.resize(n_pars);
         source_data.resize(n_pars);
-        int step = n_pars == 1 ? 0 : n_data / (n_pars - 1);
-        for (int ipar = 0; ipar < n_pars - 1; ipar++)
+        const auto span = static_cast<unsigned long long>(n_data - 1);
+        const auto intervals = static_cast<unsigned long long>(n_pars - 1);
+        for (int ipar = 0; ipar < n_pars; ++ipar)
         {
-            source_xs[ipar] = xs[ipar * step];
-            source_data[ipar] = data[ipar * step];
+            const auto idx = static_cast<std::size_t>(
+                (2ULL * static_cast<unsigned long long>(ipar) * span + intervals) /
+                (2ULL * intervals));
+            source_xs[ipar] = xs[idx];
+            source_data[ipar] = data[idx];
         }
-        source_xs[n_pars - 1] = xs[n_pars == 1 ? 0 : n_data - 1];
-        source_data[n_pars - 1] = data[n_pars == 1 ? 0 : n_data - 1];
     }
 
     // Band exclusion can make the correlation self-energy identically zero.

@@ -15,6 +15,7 @@
 #include "../core/qsgw/checkpoint.h"
 #include "../core/qsgw/effective_hamiltonian.h"
 #include "../core/qsgw/hamiltonian_mixing.h"
+#include "../core/qsgw/task.h"
 
 using librpa_int::cplxdb;
 using librpa_int::Matz;
@@ -512,10 +513,36 @@ void test_fixed_basis_pulay_mixer()
     assert(pulay.history_size() == 1);
     assert(pulay.last_weights().size() == 1 && std::abs(pulay.last_weights()[0] - 1.0) < 1.0e-15);
 
+    // Changing the shifted-cut active window must also reset Pulay history.
+    FixedBasisPulayMixer windowed(0.8, 6);
+    const auto step1 = apply_map(init_grid, target_grid);
+    const auto m1 = windowed.advance(init_grid, step1, nullptr, nullptr, nullptr, {2, 2});
+    assert(windowed.history_size() == 1);
+    const auto step2 = apply_map(m1, target_grid);
+    const auto m2 = windowed.advance(m1, step2, nullptr, nullptr, nullptr, {2, 2});
+    assert(windowed.history_size() == 2);
+    const auto step3 = apply_map(m2, target_grid);
+    windowed.advance(m2, step3, nullptr, nullptr, nullptr, {3, 2});
+    assert(windowed.history_size() == 1);
+    assert(windowed.last_weights().size() == 1 &&
+           std::abs(windowed.last_weights()[0] - 1.0) < 1.0e-15);
+
     // Invalid beta and partial band arguments must be rejected.
     assert(!exception_message([&] { FixedBasisPulayMixer invalid(0.0); }).empty());
     assert(!exception_message([&] { FixedBasisPulayMixer invalid(1.5); }).empty());
     assert(!exception_message([&] { pulay.advance(init_grid, target_grid, &init_band); }).empty());
+
+    // Strict k-pair dump index parser checks.
+    using librpa_int::qsgw::parse_qsgw_dump_kpair_spec;
+    assert((parse_qsgw_dump_kpair_spec("82,502", 512) == std::vector<int>{82, 502}));
+    assert((parse_qsgw_dump_kpair_spec(" 82 , 502 , 82 ", 512) == std::vector<int>{82, 502}));
+    assert(parse_qsgw_dump_kpair_spec("   ,  ", 512).empty());
+    assert(!exception_message([&] { parse_qsgw_dump_kpair_spec("82x", 512); }).empty());
+    assert(!exception_message([&] { parse_qsgw_dump_kpair_spec("-1", 512); }).empty());
+    assert(!exception_message([&] { parse_qsgw_dump_kpair_spec("+2", 512); }).empty());
+    assert(!exception_message([&] { parse_qsgw_dump_kpair_spec("1.5", 512); }).empty());
+    assert(!exception_message([&] { parse_qsgw_dump_kpair_spec("512", 512); }).empty());
+    assert(!exception_message([&] { parse_qsgw_dump_kpair_spec("999999999999999", 512); }).empty());
 }
 
 }  // namespace

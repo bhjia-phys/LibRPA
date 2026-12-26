@@ -462,6 +462,12 @@ static void validate_input_parameters()
             params.qsgw_smooth_degeneracy_ev < 0.0)
             throw std::runtime_error(
                 "qsgw_smooth_degeneracy_ev must be finite and non-negative");
+        if (params.qsgw_offdiag_zero_mode != "pade" &&
+            params.qsgw_offdiag_zero_mode != "default" &&
+            params.qsgw_offdiag_zero_mode != "minimax_tau" &&
+            params.qsgw_offdiag_zero_mode != "even_lagrange")
+            throw std::runtime_error(
+                "qsgw_offdiag_zero_mode must be pade, minimax_tau, or even_lagrange");
         if (!(params.qsgw_mixing_beta > 0.0 &&
               params.qsgw_mixing_beta <= 1.0) ||
             !std::isfinite(params.qsgw_mixing_beta))
@@ -677,6 +683,16 @@ void parse_inputfile_to_params(const std::string &fn)
                        });
         parse_qsgw_double(parser, "qsgw_smooth_degeneracy_ev",
                           driver_params.qsgw_smooth_degeneracy_ev);
+        parse_qsgw_string(parser, "qsgw_offdiag_zero_mode",
+                          driver_params.qsgw_offdiag_zero_mode);
+        std::transform(driver_params.qsgw_offdiag_zero_mode.begin(),
+                       driver_params.qsgw_offdiag_zero_mode.end(),
+                       driver_params.qsgw_offdiag_zero_mode.begin(),
+                       [](const unsigned char ch) {
+                           return static_cast<char>(std::tolower(ch));
+                       });
+        if (driver_params.qsgw_offdiag_zero_mode == "default")
+            driver_params.qsgw_offdiag_zero_mode = "pade";
         parse_qsgw_bool(parser, "qsgw_symmetrize_hamiltonian",
                         driver_params.qsgw_symmetrize_hamiltonian);
         parse_qsgw_bool(parser, "qsgw_export_hamiltonian_for_pyatb",

@@ -361,6 +361,11 @@ void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask* task, double width_ev)
 {
     librpa_int::api::qsgw_task_instance(task).set_smooth_degeneracy_ev(width_ev);
 }
+void librpa_set_qsgw_offdiag_zero_mode(LibrpaQsgwTask* task, const char* mode)
+{
+    librpa_int::api::qsgw_task_instance(task).set_offdiag_zero_mode(
+        mode ? std::string(mode) : std::string("pade"));
+}
 void librpa_set_qsgw_symmetrize_hamiltonian(LibrpaQsgwTask* task, int enabled)
 {
     librpa_int::api::qsgw_task_instance(task).set_symmetrize_hamiltonian(enabled != 0);

@@ -400,6 +400,13 @@ void librpa_set_qsgw_static_basis(LibrpaQsgwTask *, const char *basis);
  * off-diagonal value blending near accidental degeneracies (default 0.3 eV;
  * 0.0 restores exact unsmoothed Mode B). Call collectively before preparation. */
 void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask *, double width_ev);
+/** Select the QSGW Mode B distinct-level off-diagonal zero-frequency
+ * staticization prescription: "pade" (default, evaluate the selected analytic
+ * continuation at omega = 0), "minimax_tau" (invert the minimax cosine
+ * transform C^T w = 2 w_tau onto the Hermitian part of Sigma_c(i omega)), or
+ * "even_lagrange" (even-polynomial Lagrange evaluation at omega^2 = 0).
+ * Call collectively before preparation. */
+void librpa_set_qsgw_offdiag_zero_mode(LibrpaQsgwTask *, const char *mode);
 /** Audit the raw assembled QSGW SCF-grid Hamiltonian against every active
  * space-group and magnetic operation, then apply the exact Reynolds group
  * average before mixing/diagonalization. Rejects raw covariance errors above

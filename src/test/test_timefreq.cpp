@@ -331,6 +331,42 @@ void check_minimax_ng6_HF_123()
 /*    0.06496  -0.00675  -0.01183   0.01955  -0.03648   0.13263 */
 }
 
+void check_minimax_input_domain_guard()
+{
+    const auto expect_reject = [](unsigned n, double emin, double emax, double reg,
+                                  const char* expected_msg)
+    {
+        bool rejected = false;
+        try
+        {
+            TFGrids tfg(n);
+            tfg.generate_minimax(emin, emax, reg);
+        }
+        catch (const std::runtime_error& error)
+        {
+            rejected = std::string(error.what()).find(expected_msg) != std::string::npos;
+        }
+        if (!rejected)
+            throw std::runtime_error("invalid minimax input domain was not rejected before GreenX");
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    expect_reject(0, 0.1, 10.0, 0.0, "minimax grid size must be positive");
+    expect_reject(16, 0.0, 10.0, 0.0, "invalid minimax energy range or regularization");
+    expect_reject(16, -0.05, 10.0, 0.0, "invalid minimax energy range or regularization");
+    expect_reject(16, 2.0, 1.0, 0.0, "invalid minimax energy range or regularization");
+    expect_reject(16, nan, 10.0, 0.0, "invalid minimax energy range or regularization");
+    expect_reject(16, 0.1, inf, 0.0, "invalid minimax energy range or regularization");
+    expect_reject(16, 0.1, 10.0, -1.0e-12, "invalid minimax energy range or regularization");
+    expect_reject(16, 0.1, 10.0, nan, "invalid minimax energy range or regularization");
+    expect_reject(16, 0.1, 10.0, inf, "invalid minimax energy range or regularization");
+    // Single-transition minimal models have emax == emin > 0 (R = 1) and must remain valid.
+    TFGrids two_level(6);
+    two_level.generate_minimax(0.5, 0.5);
+    if (two_level.get_freq_nodes().size() != 6 || !(two_level.get_freq_nodes().front() > 0.0))
+        throw std::runtime_error("equal-endpoint R=1 minimax grid was unexpectedly rejected");
+}
+
 void check_minimax_ng32_H2O()
 {
     // For large minimax grids, high precision is required to reproduce the actual results
@@ -359,6 +395,7 @@ int main (int argc, char **argv)
     check_initialize();
     check_gauss_grids();
     check_minimax_rejection();
+    check_minimax_input_domain_guard();
     check_minimax_narrow_transition_interval();
     check_minimax_ng16_erange14_monotonic_and_accurate();
     check_minimax_ng16_diamond_k222();

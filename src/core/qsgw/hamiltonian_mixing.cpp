@@ -196,7 +196,8 @@ SpinKMatrixMap FixedBasisPulayMixer::advance(
     const SpinKMatrixMap& output,
     const SpinKMatrixMap* band_input,
     const SpinKMatrixMap* band_output,
-    SpinKMatrixMap* band_mixed)
+    SpinKMatrixMap* band_mixed,
+    std::vector<int> active_window)
 {
     require_matching_hamiltonians(input, output);
     const bool has_band = band_input != nullptr && band_output != nullptr && band_mixed != nullptr;
@@ -206,6 +207,7 @@ SpinKMatrixMap FixedBasisPulayMixer::advance(
 
     Sample next;
     next.has_band = has_band;
+    next.active_window = std::move(active_window);
     for (const auto& [spin, by_kpoint] : input)
     {
         for (const auto& [kpoint, x] : by_kpoint)
@@ -233,7 +235,9 @@ SpinKMatrixMap FixedBasisPulayMixer::advance(
 
     const double norm2 = spin_k_frobenius_inner(next.residual, next.residual);
     if (!samples_.empty() &&
-        (samples_.back().has_band != has_band || norm2 > 4.0 * gram_.back().back()))
+        (samples_.back().has_band != has_band ||
+         samples_.back().active_window != next.active_window ||
+         norm2 > 4.0 * gram_.back().back()))
     {
         reset();
     }

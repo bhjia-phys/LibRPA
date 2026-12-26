@@ -625,6 +625,18 @@ struct DriverParams
     //! @since Unreleased
     double qsgw_smooth_degeneracy_ev;
 
+    //! Distinct-level off-diagonal zero-frequency staticization prescription
+    //! for QSGW Mode B: `pade` (evaluate the selected analytic continuation at
+    //! omega = 0), `minimax_tau` (invert the minimax cosine transform
+    //! C^T w = 2 w_tau onto the Hermitian part of Sigma_c(i omega)), or
+    //! `even_lagrange` (even-polynomial Lagrange evaluation at omega^2 = 0).
+    //! @par Default
+    //! pade
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    std::string qsgw_offdiag_zero_mode;
+
     //! Audit the raw assembled SCF-grid QSGW Hamiltonian against all active
     //! crystal/magnetic symmetry operations and apply the exact Reynolds group
     //! average before mixing and diagonalization. Raw covariance violations

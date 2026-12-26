@@ -636,6 +636,16 @@ mean-energy Hermitian continuation $H_{ij}(\bar{e})$ and the Mode B zero-energy
 value ($w = 0$ for $|\Delta e| \ge 6\sigma$ or $|\bar{e}| \ge 34.1\text{ eV}$,
 leaving separated pairs and deep semi-core shells identical to pure Mode B;
 set `qsgw_smooth_degeneracy_ev = 0` for exact unsmoothed Mode B).
+For distinct energy levels in Mode B, `qsgw_offdiag_zero_mode` selects how the
+zero-frequency off-diagonal static potential is evaluated: `pade` (default,
+evaluate the selected analytic continuation at $\omega = 0$), `minimax_tau`
+(solve $C^{\mathsf T}\mathbf{w} = 2\mathbf{w}_\tau$ on the minimax grid and
+apply $\mathbf{w}$ directly to the Hermitian part of $\Sigma^c(i\omega)$,
+recovering the even imaginary-time quadrature without odd-part sine ripple or
+Padé pole sensitivity), or `even_lagrange` (even-polynomial Lagrange evaluation
+at $\omega^2 = 0$). If the environment variable `LIBRPA_QSGW_OFFDIAG_ZERO_MODE`
+is non-empty on rank 0, it overrides `qsgw_offdiag_zero_mode` and logs the
+override when the two modes differ.
 
 The optional `qsgw_symmetrize_hamiltonian = true` (default `false`) enables
 an audit-then-symmetrize Reynolds projection of the assembled SCF-grid

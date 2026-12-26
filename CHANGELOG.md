@@ -157,6 +157,24 @@
 
 ### Fixed
 
+- Fixed integer-division subsampling in `AnalyContPade` when
+  `0 < n_params_anacon < nfreq`, present through v0.9.0. Previously
+  `step = n_data / (n_pars - 1)` collapsed to `1` whenever
+  `n_pars - 1 > n_data / 2`, discarding the entire upper-middle frequency band
+  (for example indices `15..22` on Bi2Se3 8x8x8 QSGW with `nfreq = 24,
+  n_params_anacon = 16`, where a `-83 eV` semi-core diagonal `V_c` jumped to
+  `+21.05 eV` instead of `+6.47 eV` with all 24 frequencies). For
+  `2 <= n_params_anacon < n_data`, `AnalyContPade` now selects
+  endpoint-anchored quasi-uniform rounded indices
+  `j_p = round(p * (n_data - 1) / (n_pars - 1))`, and retains the first node
+  when `n_params_anacon = 1`.
+
+- Validated minimax energy bounds (`emin > 0`, `emax >= emin`, finite
+  non-negative regularization, and positive grid size) before calling GreenX,
+  reset `FixedBasisPulayMixer` history if the shifted-cut active window changes
+  between outer QSGW iterations, and exposed `qsgw_offdiag_zero_mode`
+  (`pade`, `minimax_tau`, `even_lagrange`) through the C API and driver.
+
 - Matched the bare and screened optical head integrals for 3D GW with
   unnormalized Gamma weights. Builds through `539d7392` using this path
   could produce nonzero correlation even at zero response. A rectangular
