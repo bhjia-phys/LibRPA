@@ -7344,6 +7344,124 @@ void test_full_bz_wing_fast_path_matches_reference(const BlacsCtxtHandler &blacs
 
     run_case(2, 1, false);
     run_case(1, 2, true);
+
+    // Finite-temperature metallic parity check: static omega=0 + dynamic omega>0,
+    // including degenerate bands right at mu (testing both dynamic and static intraband terms).
+    const auto run_fd_case = [&](int n_spin, int n_spinor, bool root_only_cs)
+    {
+        const int n_bands = n_aos * n_spinor;
+        const double kbt = 0.06;
+        const double mu = 0.0;
+        const double max_occ = (n_spin == 1 && n_spinor == 1) ? 2.0 : 1.0;
+        MeanField mf(n_spin, nk, n_bands, n_aos, n_spinor);
+        mf.set_fermi_dirac_reference(
+            librpa_int::make_fermi_dirac_reference(kbt, mu, max_occ, 1.0e-12));
+        librpa_int::velocity_matrix_t velocity;
+        librpa_int::initialize_velocity_matrix(velocity, n_spin, nk, n_bands);
+        for (int is = 0; is != n_spin; ++is)
+        {
+            for (int ik = 0; ik != nk; ++ik)
+            {
+                for (int ib = 0; ib != n_bands; ++ib)
+                {
+                    // Make bands 0 and 1 strictly degenerate near mu to exercise
+                    // HeadwingDegenerateGroups intraband subspace terms.
+                    const double e =
+                        (ib <= 1 ? (-0.02 + 0.03 * ik + 0.01 * is)
+                                 : (0.45 + 0.35 * (ib - 2) + 0.07 * ik + 0.05 * is));
+                    mf.get_eigenvals()[is](ik, ib) = e;
+                    const double f = 1.0 / (1.0 + std::exp((e - mu) / kbt));
+                    mf.get_weight()[is](ik, ib) = max_occ * f / nk;
+                }
+                for (int sp = 0; sp != n_spinor; ++sp)
+                {
+                    auto &wfc = mf.get_eigenvectors()[is][sp][ik];
+                    wfc.create(n_bands, n_aos);
+                    for (int ib = 0; ib != n_bands; ++ib)
+                        for (int ia = 0; ia != n_aos; ++ia)
+                        {
+                            const double phase = 0.31 * (ib + 1) * (ia + 1) + 0.47 * ik +
+                                                 0.79 * sp + 0.23 * is;
+                            const double amp = 0.42 + 0.13 * ((ib + ia + sp) % 3);
+                            wfc(ib, ia) = std::polar(amp, phase);
+                        }
+                }
+                for (int alpha = 0; alpha != 3; ++alpha)
+                {
+                    auto &v = velocity[is][ik][alpha];
+                    for (int i = 0; i != n_bands; ++i)
+                    {
+                        v(i, i) = {0.25 * (alpha + 1) * (i + 1) - 0.08 * ik, 0.0};
+                        for (int j = i + 1; j != n_bands; ++j)
+                        {
+                            const std::complex<double> val(
+                                0.19 * std::cos(0.5 * i + 1.2 * j + 0.4 * alpha + 0.6 * ik + is),
+                                0.14 * std::sin(0.8 * i - 0.6 * j + 0.7 * alpha + 0.3 * ik - is));
+                            v(i, j) = val;
+                            v(j, i) = std::conj(val);
+                        }
+                    }
+                }
+            }
+        }
+        const auto cs = make_cs(root_only_cs);
+        const std::vector<double> fd_freqs{0.0, 0.08, 0.45, 1.35};
+
+        struct FdWingResult
+        {
+            std::vector<Matz> dynamic_wing;
+            std::vector<std::complex<double>> static_wing_mu;
+        };
+        auto eval_fd_wing = [&](const char *env_val)
+        {
+            ScopedFastWingEnv guard(env_val);
+            diele_func df(mf, velocity, pbc.kfrac_list, basis_wfc, basis_abf, fd_freqs,
+                          n_aos, n_bands, n_spin, n_abf, pbc,
+                          librpa_int::global::mpi_comm_global_h, blacs_h);
+            df.use_soc = (n_spinor == 2);
+            df.configure_strict_2d_coulomb_head(true, librpa_int::TWO_PI);
+            df.init(0.0, empty_vq);
+            df.cal_wing(cs, 0.0, empty_vq);
+            return FdWingResult{df.get_wing_auxiliary(), df.get_static_intraband_chi0v_wing_mu()};
+        };
+
+        const auto ref = eval_fd_wing("0");
+        const auto fast = eval_fd_wing("1");
+        require_condition(ref.dynamic_wing.size() == fd_freqs.size() &&
+                              fast.dynamic_wing.size() == fd_freqs.size(),
+                          "Unexpected finite-T wing_auxiliary frequency count");
+        require_condition(ref.static_wing_mu.size() == static_cast<std::size_t>(n_abf) &&
+                              fast.static_wing_mu.size() == static_cast<std::size_t>(n_abf),
+                          "Unexpected finite-T static_intraband_wing_mu size");
+        double max_diff = 0.0, max_val = 0.0;
+        for (std::size_t f = 0; f != fd_freqs.size(); ++f)
+            for (int mu_i = 0; mu_i != n_abf; ++mu_i)
+                for (int alpha = 0; alpha != 3; ++alpha)
+                {
+                    max_val = std::max(max_val, std::abs(ref.dynamic_wing[f](mu_i, alpha)));
+                    max_diff = std::max(
+                        max_diff, std::abs(fast.dynamic_wing[f](mu_i, alpha) -
+                                           ref.dynamic_wing[f](mu_i, alpha)));
+                }
+        double static_diff = 0.0, static_val = 0.0;
+        for (int mu_i = 0; mu_i != n_abf; ++mu_i)
+        {
+            static_val = std::max(static_val, std::abs(ref.static_wing_mu[mu_i]));
+            static_diff = std::max(
+                static_diff, std::abs(fast.static_wing_mu[mu_i] - ref.static_wing_mu[mu_i]));
+        }
+        require_condition(max_val > 1e-3 && static_val > 1e-3,
+                          "Expected non-trivial finite-T metallic dynamic and static wings");
+        require_double_close(max_diff, 0.0, 1e-13);
+        require_double_close(static_diff, 0.0, 1e-13);
+        if (blacs_h.myid == 0)
+            std::cout << "FAST_FULL_BZ_FD_WING_PASS n_spin=" << n_spin << " n_spinor=" << n_spinor
+                      << " root_only_cs=" << root_only_cs << " max_diff=" << max_diff
+                      << " static_diff=" << static_diff << '\n';
+    };
+    run_fd_case(1, 1, false);
+    run_fd_case(2, 1, false);
+    run_fd_case(1, 2, true);
 }
 #endif
 

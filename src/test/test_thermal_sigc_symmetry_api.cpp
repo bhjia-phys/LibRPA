@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -14,8 +15,31 @@ namespace
 using namespace librpa_int;
 using Z = std::complex<double>;
 
+struct ScopedEnvVar
+{
+    std::string key;
+    bool had_prev = false;
+    std::string prev;
+    ScopedEnvVar(const char *k, const char *v) : key(k)
+    {
+        if (const char *old = std::getenv(k))
+        {
+            had_prev = true;
+            prev = old;
+        }
+        setenv(k, v, 1);
+    }
+    ~ScopedEnvVar()
+    {
+        if (had_prev) setenv(key.c_str(), prev.c_str(), 1);
+        else unsetenv(key.c_str());
+    }
+};
+
 std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = false,
-                  bool irreducible_outputs = false)
+                  bool irreducible_outputs = false,
+                  LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI,
+                  bool break_tr_complex = false)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -68,8 +92,11 @@ std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = fal
     h.set_wg_ekb_efermi(1, n_loaded_kpoints, 2, occupations.data(), energies.data(), MU);
     h.set_fermi_dirac_reference(1 / BETA, MU, 2, 1e-12);
     const double a = 1 / std::sqrt(2.0);
-    const Z orbitals[]{a, a, -a, a};
-    for (int ik = 0; ik < n_loaded_kpoints; ++ik) h.set_wfc_packed(0, ik, 2, 2, orbitals);
+    const Z orbitals_real[]{a, a, -a, a};
+    const Z phase = std::polar(1.0, 0.43);
+    const Z orbitals_cplx[]{a, a * phase, -a * std::conj(phase), a};
+    for (int ik = 0; ik < n_loaded_kpoints; ++ik)
+        h.set_wfc_packed(0, ik, 2, 2, break_tr_complex ? orbitals_cplx : orbitals_real);
     int rank;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     if (rank == 0)
@@ -114,7 +141,7 @@ std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = fal
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
     opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -161,7 +188,8 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
                              bool symmetrize_hamiltonian = false,
                              const char* mixer = "none",
                              double mixing_beta = 1.0,
-                             int iterations = 2)
+                             int iterations = 2,
+                             LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -249,7 +277,7 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
     opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -430,6 +458,71 @@ int main(int argc, char **argv)
                           << '\n';
             }
         }
+        // Differential parity: real/KMS fast paths vs explicit complex/unfolded baseline
+        // on both real TR-symmetric and broken-TR complex wavefunctions.
+        for (bool broken_tr : {false, true})
+        {
+            const int flags = broken_tr ? 0 : 7;
+            const auto opt_res =
+                run(device, flags, 3, false, false, LIBRPA_ROUTING_LIBRI, broken_tr);
+            std::vector<Z> ref_res;
+            {
+                ScopedEnvVar g1("LIBRPA_THERMAL_REAL_TENSOR", "0");
+                ScopedEnvVar g2("LIBRPA_THERMAL_KMS_FOLD", "0");
+                ref_res = run(device, flags, 3, false, false, LIBRPA_ROUTING_LIBRI, broken_tr);
+            }
+            if (rank == 0)
+            {
+                double diff = 0.0;
+                if (opt_res.size() != ref_res.size() || opt_res.empty()) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < opt_res.size(); ++i)
+                        diff = std::max(diff, std::abs(opt_res[i] - ref_res[i]));
+                if (diff > 1e-10) status = 1;
+                std::cout << "THERMAL_OPT_PARITY broken_tr=" << broken_tr
+                          << " device=" << device << " max_diff=" << diff << '\n';
+            }
+        }
+#ifdef LIBRPA_USE_LIBGDLA
+        // Parity between LibGDLA and LibRI thermal GW and QSGW (real + complex + IBZ + symmetry).
+        {
+            for (bool broken_tr : {false, true})
+            {
+                const int flags = broken_tr ? 0 : 7;
+                const bool ibz_mode = !broken_tr;
+                const auto libri_res = run(device, flags, 3, ibz_mode, ibz_mode,
+                                           LIBRPA_ROUTING_LIBRI, broken_tr);
+                const auto gdla_res = run(device, flags, 3, ibz_mode, ibz_mode,
+                                          LIBRPA_ROUTING_LIBGDLA, broken_tr);
+                if (rank == 0)
+                {
+                    double diff = 0.0;
+                    if (libri_res.size() != gdla_res.size() || libri_res.empty()) status = 1;
+                    if (!status)
+                        for (std::size_t i = 0; i < libri_res.size(); ++i)
+                            diff = std::max(diff, std::abs(libri_res[i] - gdla_res[i]));
+                    if (diff > 1e-10) status = 1;
+                    std::cout << "THERMAL_GDLA_GW_PARITY broken_tr=" << broken_tr
+                              << " device=" << device << " max_diff=" << diff << '\n';
+                }
+            }
+            const auto qsgw_libri = run_qsgw(device, 7, true, "live_eigenbasis", true, "pulay",
+                                             0.5, 3, LIBRPA_ROUTING_LIBRI);
+            const auto qsgw_gdla = run_qsgw(device, 7, true, "live_eigenbasis", true, "pulay",
+                                            0.5, 3, LIBRPA_ROUTING_LIBGDLA);
+            if (rank == 0)
+            {
+                double diff = 0.0;
+                if (qsgw_libri.size() != qsgw_gdla.size() || qsgw_libri.size() != 13) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < qsgw_libri.size(); ++i)
+                        diff = std::max(diff, std::abs(qsgw_libri[i] - qsgw_gdla[i]));
+                if (diff > 1e-10) status = 1;
+                std::cout << "THERMAL_GDLA_QSGW_PARITY device=" << device
+                          << " max_state_diff=" << diff << '\n';
+            }
+        }
+#endif
     }
     catch (const std::exception &error)
     {

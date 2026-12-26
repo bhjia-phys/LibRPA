@@ -397,6 +397,92 @@ void check_stream_matches_full(const MpiCommHandler& comm)
     require(streamed_input.empty(), "stream transform retained consumed q-space matrices");
 }
 
+void check_grouped_stream_even_and_asymmetric(const MpiCommHandler& comm)
+{
+    const auto pbc = make_pbc(2, 2, 2);
+    // Case 1: symmetric time grid + even real-R Hermitian response -> grouped mirror times & real slices.
+    {
+        const double beta = 2.7;
+        const auto transform = ThermalGWTransform::from_quadrature(
+            beta, {0.35, 1.35, 2.35}, {0.9, 0.9, 0.9}, {-2, -1, 0, 1, 2}, {0, -1});
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        WcFrequency full_wc, pos_wc;
+        for (double f : freqs)
+        {
+            const double af = std::abs(f);
+            for (const auto& q : pbc.klist_full)
+            {
+                const auto qf = pbc.latvec * q;
+                Matz m(2, 3, COL);
+                for (int r = 0; r < 2; ++r)
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const double v = (0.5 + 0.13 * r - 0.09 * c) / (1.0 + af * af) *
+                                         (1.0 + 0.25 * std::cos(2.0 * PI * qf.x) +
+                                          0.15 * std::cos(2.0 * PI * qf.y));
+                        m(r, c) = Complex(v, 0.0);
+                    }
+                if (f >= 0.0) pos_wc[f].emplace(q, m.copy());
+                full_wc[f].emplace(q, std::move(m));
+            }
+        }
+        const auto ref = thermal_Wc_freq_q_to_tau_R(comm, full_wc, pbc, transform);
+        for (bool pos_only : {false, true})
+        {
+            auto input = pos_only ? pos_wc : full_wc;
+            std::size_t groups_seen = 0;
+            std::vector<int> seen(transform.get_times().size(), 0);
+            thermal_Wc_freq_q_to_tau_R_stream_grouped(
+                comm, input, pbc, transform, pbc.Rlist,
+                [&](const std::vector<std::size_t>& grp, bool all_real,
+                    std::map<Vector3_Order<int>, Matz>&& slice)
+                {
+                    require(all_real, "even real-R response was not detected as strictly real");
+                    require(!grp.empty(), "grouped callback returned an empty time group");
+                    for (const std::size_t idx : grp)
+                    {
+                        seen.at(idx) += 1;
+                        const auto& expected = ref.at(transform.get_times()[idx]);
+                        for (const auto& [r, mat] : slice)
+                            for (std::size_t k = 0; k < mat.size(); ++k)
+                                close(mat.ptr()[k], expected.at(r).ptr()[k]);
+                    }
+                    ++groups_seen;
+                },
+                pos_only);
+            require(groups_seen == 2, "symmetric 3-tau even Wc did not fold into 2 groups");
+            for (int c : seen) require(c == 1, "grouped stream missed or duplicated a tau index");
+            require(input.empty(), "grouped stream retained consumed q-space input");
+        }
+    }
+    // Case 2: asymmetric complex non-even response -> safe complex ungrouped fallback.
+    {
+        const auto transform = make_transform();
+        const auto wc = make_samples(pbc, transform, comm.myid, 2, 3, COL, true);
+        const auto ref = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc, transform);
+        auto input = wc;
+        std::vector<int> seen(transform.get_times().size(), 0);
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc, transform, pbc.Rlist,
+            [&](const std::vector<std::size_t>& grp, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&& slice)
+            {
+                require(!all_real, "complex asymmetric Wc was falsely marked real");
+                for (const std::size_t idx : grp)
+                {
+                    seen.at(idx) += 1;
+                    const auto& expected = ref.at(transform.get_times()[idx]);
+                    for (const auto& [r, mat] : slice)
+                        for (std::size_t k = 0; k < mat.size(); ++k)
+                            close(mat.ptr()[k], expected.at(r).ptr()[k]);
+                }
+            },
+            false);
+        for (int c : seen) require(c == 1, "asymmetric grouped stream missed a tau index");
+        require(input.empty(), "asymmetric grouped stream retained consumed q-space input");
+    }
+}
+
 void check_unfolded_rlist_preserves_bvk_values(const MpiCommHandler& comm)
 {
     const auto pbc = make_pbc(2, 2, 2);
@@ -636,6 +722,8 @@ int main(int argc, char** argv)
         {"all ranks zero local size", [&] { check_success(comm, COL, 0, 0); }},
         {"streaming time transform matches resident transform",
          [&] { check_stream_matches_full(comm); }},
+        {"grouped streaming even-folding and asymmetric fallback",
+         [&] { check_grouped_stream_even_and_asymmetric(comm); }},
         {"unfolded R-list preserves BvK Wc values",
          [&] { check_unfolded_rlist_preserves_bvk_values(comm); }},
         {"periodic tetra q-to-R diagnostic",
