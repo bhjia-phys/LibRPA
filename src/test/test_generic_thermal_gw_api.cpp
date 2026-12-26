@@ -356,7 +356,12 @@ std::vector<double> check_soc_public_route(bool device = false, bool spin_mix = 
         energies[2 * n] = base_energies[n] - split[n];
         energies[2 * n + 1] = base_energies[n] + split[n];
     }
-    for (int b = 0; b < 6; ++b) occupations[b] = 1.0 / (1.0 + std::exp(beta * (energies[b] - mu)));
+    double initial_count = 0.0;
+    for (int b = 0; b < 6; ++b)
+    {
+        occupations[b] = 1.0 / (1.0 + std::exp(beta * (energies[b] - mu)));
+        initial_count += occupations[b];
+    }
     h.set_wg_ekb_efermi(1, 1, 6, occupations, energies, mu);
     h.set_fermi_dirac_reference(1 / beta, mu, 1.0, 1e-12);
 
@@ -527,7 +532,7 @@ std::vector<double> check_soc_public_route(bool device = false, bool spin_mix = 
                 state.push_back(w);
                 count += w;
             }
-            require(std::abs(count - 3.0) < 1e-11, "SOC thermal QSGW lost charge");
+            require(std::abs(count - initial_count) < 1e-11, "SOC thermal QSGW lost charge");
         }
         return state;
     }
