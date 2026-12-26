@@ -37,6 +37,7 @@
 #include "correlation_potential.h"
 #include "distributed_matrix.h"
 #include "effective_hamiltonian.h"
+#include "fine_optics.h"
 #include "fixed_basis.h"
 #include "hamiltonian_cut.h"
 #include "hamiltonian_mixing.h"
@@ -804,6 +805,44 @@ void Task::set_offdiag_zero_mode(const std::string& mode)
         });
     offdiag_zero_mode_ = std::move(validated);
 }
+void Task::set_optics_k_refinement(const int base_factor, const int refine_depth,
+                                   const double refine_tol)
+{
+    collective_all_stage(
+        dataset_->comm_h, "QSGW optical k-refinement controls",
+        [&]
+        {
+            if (prepared_ || ran_)
+                throw LIBRPA_RUNTIME_ERROR(
+                    "Set QSGW optical k-refinement controls before preparation");
+            if (base_factor < 1 || base_factor > 16)
+                throw LIBRPA_INVALID_ARGUMENT("qsgw_optics_k_base_factor must be in [1, 16]");
+            if (refine_depth < 0 || refine_depth > 5)
+                throw LIBRPA_INVALID_ARGUMENT("qsgw_optics_k_refine_depth must be in [0, 5]");
+            if (!std::isfinite(refine_tol) || refine_tol < 0.0 ||
+                (refine_depth > 0 && refine_tol <= 0.0))
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "qsgw_optics_k_refine_tol must be finite and positive when "
+                    "qsgw_optics_k_refine_depth > 0");
+        });
+    int root_ints[2]{base_factor, refine_depth};
+    double root_tol = refine_tol;
+    dataset_->comm_h.bcast(root_ints, 2, 0);
+    dataset_->comm_h.bcast(&root_tol, 1, 0);
+    collective_all_stage(
+        dataset_->comm_h, "QSGW optical k-refinement consistency",
+        [&]
+        {
+            if (base_factor != root_ints[0] || refine_depth != root_ints[1] ||
+                refine_tol != root_tol)
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "QSGW optical k-refinement settings must match across all participating MPI "
+                    "ranks");
+        });
+    controls_.qsgw_optics_k_base_factor = base_factor;
+    controls_.qsgw_optics_k_refine_depth = refine_depth;
+    controls_.qsgw_optics_k_refine_tol = refine_tol;
+}
 void Task::set_symmetrize_hamiltonian(bool enabled)
 {
     if (prepared_ || ran_)
@@ -833,6 +872,22 @@ void Task::prepare()
     if (const char* error = qsgw_optics_error(opts, controls_.qsgw_headwing_velocity))
         throw LIBRPA_RUNTIME_ERROR(error);
     const bool update_head = gw_optics(opts).head;
+    const bool refine_optics =
+        controls_.qsgw_optics_k_base_factor > 1 || controls_.qsgw_optics_k_refine_depth > 0;
+    if (refine_optics)
+    {
+        if (!update_head)
+            throw LIBRPA_INVALID_ARGUMENT(
+                "QSGW fine-k optical refinement requires analytic head/wing enabled "
+                "(replace_w_head = true and option_dielect_func in {3, 4, 53})");
+        if (controls_.qsgw_headwing_velocity != "current_hr")
+            throw LIBRPA_INVALID_ARGUMENT(
+                "QSGW fine-k optical refinement requires qsgw_headwing_velocity = current_hr");
+        if (enabled(opts.use_2d_dielectric))
+            throw LIBRPA_INVALID_ARGUMENT(
+                "QSGW fine-k optical refinement requires 3D dielectric "
+                "(use_2d_dielectric = false)");
+    }
 
     const auto& dataset = dataset_;
     auto& ibz_reference = ibz_reference_;
@@ -1582,7 +1637,11 @@ void Task::run()
                                iteration, velocity.reference_metric_residual,
                                velocity.live_metric_residual, velocity.hamiltonian_frame_residual_ha,
                                velocity.fourier_roundtrip_residual_ha);
-                if (!comm.is_root() || !controls_.qsgw_write_iteration_matrices)
+                const bool keep_hr_for_fine_optics =
+                    rebuild_full_optical && (controls_.qsgw_optics_k_base_factor > 1 ||
+                                             controls_.qsgw_optics_k_refine_depth > 0);
+                if (!keep_hr_for_fine_optics &&
+                    (!comm.is_root() || !controls_.qsgw_write_iteration_matrices))
                     velocity.hamiltonian.clear();
             }
             else
@@ -1607,9 +1666,51 @@ void Task::run()
             if (!update_wing || extension_ || enabled(opts.use_2d_dielectric) ||
                 controls_.qsgw_headwing_velocity != "current_hr")
                 optical_opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+            const bool refine_optics = controls_.qsgw_optics_k_base_factor > 1 ||
+                                       controls_.qsgw_optics_k_refine_depth > 0;
+            if (refine_optics)
+            {
+                profiler.start("qsgw_fine_k_optics");
+                const auto& headwing_basis_aux = enabled(optical_opts.use_shrink_abfs)
+                                                     ? dataset->basis_aux_shrink
+                                                     : dataset->basis_aux;
+                const Cs_LRI* headwing_cs =
+                    update_wing ? &dataset->headwing_cs(optical_opts) : nullptr;
+                RefinedOpticsSettings refine_settings;
+                refine_settings.base_factor = controls_.qsgw_optics_k_base_factor;
+                refine_settings.refine_depth = controls_.qsgw_optics_k_refine_depth;
+                refine_settings.refine_tol = controls_.qsgw_optics_k_refine_tol;
+                auto refined = evaluate_refined_qsgw_headwing(
+                    dataset->mf, live_velocity->hamiltonian, *ao_operators, dataset->pbc,
+                    dataset->symmetry_context.available ? &dataset->symmetry_context : nullptr,
+                    dataset->basis_wfc, headwing_basis_aux, headwing_cs,
+                    dataset->tfg.get_freq_nodes(), dataset->comm_h, update_wing, refine_settings);
+                profiler.stop("qsgw_fine_k_optics");
+                if (dataset->comm_h.is_root())
+                {
+                    double h0_trace = 0.0;
+                    if (!refined.head.empty())
+                        h0_trace = (refined.head[0](0, 0).real() + refined.head[0](1, 1).real() +
+                                    refined.head[0](2, 2).real()) /
+                                   3.0;
+                    lib_printf(
+                        "QSGW update %d fine-k optics: base=%dx depth=%d tol=%.2e points=%zu "
+                        "levels=%d weight_sum=%.12f min_direct_gap=%.6f eV indirect_gap=%.6f eV "
+                        "Tr(H[w0])/3=%.6f\n",
+                        iteration, refine_settings.base_factor, refine_settings.refine_depth,
+                        refine_settings.refine_tol, refined.total_points, refined.levels_executed,
+                        refined.weight_sum, refined.min_direct_gap_ha * HA2EV,
+                        refined.indirect_gap_ha * HA2EV, h0_trace);
+                }
+                dataset->install_precomputed_headwing(optical_opts, std::move(refined.head),
+                                                      std::move(refined.wing_mu), update_wing);
+                if (live_velocity &&
+                    (!dataset->comm_h.is_root() || !controls_.qsgw_write_iteration_matrices))
+                    live_velocity->hamiltonian.clear();
+            }
             // Legacy option-4 head reused the first k-point occupation row.
             // Preserve it only for the unchanged reference-entries map.
-            if (controls_.qsgw_headwing_velocity == "reference")
+            else if (controls_.qsgw_headwing_velocity == "reference")
             {
                 ScopedLegacyHeadOccupations legacy_head_occupations(dataset->mf);
                 dataset->initialize_headwing(optical_opts, false);

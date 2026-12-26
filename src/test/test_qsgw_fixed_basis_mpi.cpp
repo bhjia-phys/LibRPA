@@ -9,9 +9,19 @@
 #include <utility>
 #include <vector>
 
+#include "../core/atomic_basis.h"
+#include "../core/dielecmodel.h"
+#include "../core/gamma_cell_quad.h"
+#include "../core/pbc.h"
+#include "../core/qsgw/fine_optics.h"
 #include "../core/qsgw/fixed_basis.h"
+#include "../core/qsgw/headwing_velocity.h"
+#include "../core/ri.h"
+#include "../core/symmetry_context.h"
 #include "../io/global_io.h"
+#include "../mpi/base_blacs.h"
 #include "../mpi/global_mpi.h"
+#include "../utils/constants.h"
 #include "librpa_compute.h"
 #include "librpa_handler.h"
 #include "librpa_options.h"
@@ -208,8 +218,250 @@ void test_collective_offdiag_zero_mode_setter()
     // Subsequent collective valid update still works cleanly without deadlock.
     librpa_set_qsgw_offdiag_zero_mode(task, "pade");
 
+    // Collective optical k-refinement setter validation.
+    librpa_set_qsgw_optics_k_refinement(task, 2, 2, 1.0e-3);
+    bool threw_opt_invalid = false;
+    try
+    {
+        librpa_set_qsgw_optics_k_refinement(task, myid_global == 1 ? 0 : 2, 1, 1.0e-3);
+    }
+    catch (const std::exception&)
+    {
+        threw_opt_invalid = true;
+    }
+    assert(threw_opt_invalid);
+
+    bool threw_opt_mismatch = false;
+    try
+    {
+        librpa_set_qsgw_optics_k_refinement(task, myid_global == 3 ? 3 : 2, 1, 1.0e-3);
+    }
+    catch (const std::exception&)
+    {
+        threw_opt_mismatch = true;
+    }
+    assert(threw_opt_mismatch);
+
+    librpa_set_qsgw_optics_k_refinement(task, 1, 0, 1.0e-3);
+
     librpa_delete_qsgw_task(task);
     librpa_destroy_handler(handler);
+}
+
+void test_refined_hr_optics_equivalence_convergence_and_voronoi()
+{
+    using librpa_int::AtomicBasis;
+    using librpa_int::BlacsCtxtHandler;
+    using librpa_int::Cs_LRI;
+    using librpa_int::diele_func;
+    using librpa_int::HeadwingAoOperators;
+    using librpa_int::LocalizedMatrix;
+    using librpa_int::Matz;
+    using librpa_int::PeriodicBoundaryData;
+    using librpa_int::SpaceGroupSymOp;
+    using librpa_int::SymmetryContext;
+    using librpa_int::Vector3_Order;
+    using librpa_int::qsgw::evaluate_refined_qsgw_headwing;
+    using librpa_int::qsgw::RefinedOpticsSettings;
+    using librpa_int::qsgw::solve_localized_velocity;
+
+    assert(size_global == 4);
+
+    // 1-atom orthorhombic 3D narrow-gap 2-band localized model (elongated along z):
+    //   H(k) = m(k) sigma_z + v_x sin(2pi kx) sigma_x + v_y sin(2pi ky) sigma_y
+    //   m(k) = Delta0 + t0 * ((1 - cos 2pi kx) + (1 - cos 2pi ky) + 0.3 * (1 - cos 2pi kz))
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 6.0});
+    std::vector<double> kvecs;
+    const int n1 = 2, n2 = 2, n3 = 2;
+    const int nk = n1 * n2 * n3;
+    for (int ix = 0; ix < n1; ++ix)
+        for (int iy = 0; iy < n2; ++iy)
+            for (int iz = 0; iz < n3; ++iz)
+            {
+                const Vector3_Order<double> kf(static_cast<double>(ix) / n1,
+                                               static_cast<double>(iy) / n2,
+                                               static_cast<double>(iz) / n3);
+                const auto kc = kf * pbc.G;
+                kvecs.push_back(kc.x * librpa_int::TWO_PI);
+                kvecs.push_back(kc.y * librpa_int::TWO_PI);
+                kvecs.push_back(kc.z * librpa_int::TWO_PI);
+            }
+    pbc.set_kgrids_kvec(n1, n2, n3, kvecs);
+
+    const double delta0 = 0.02;
+    const double t0 = 0.25;
+    const double vx = 0.30;
+    const double vy = 0.22;
+
+    LocalizedMatrix hr;
+    auto make_mat = [](cplxdb a00, cplxdb a01, cplxdb a10, cplxdb a11)
+    {
+        Matz m(2, 2, librpa_int::MAJOR::ROW);
+        m(0, 0) = a00;
+        m(0, 1) = a01;
+        m(1, 0) = a10;
+        m(1, 1) = a11;
+        return m;
+    };
+    const double diag0 = delta0 + 2.3 * t0;
+    hr[{0, 0, 0}] = make_mat(diag0, 0.0, 0.0, -diag0);
+    hr[{1, 0, 0}] = make_mat(-0.5 * t0, cplxdb(0.0, -0.5 * vx), cplxdb(0.0, -0.5 * vx), 0.5 * t0);
+    hr[{-1, 0, 0}] = make_mat(-0.5 * t0, cplxdb(0.0, 0.5 * vx), cplxdb(0.0, 0.5 * vx), 0.5 * t0);
+    hr[{0, 1, 0}] = make_mat(-0.5 * t0, -0.5 * vy, 0.5 * vy, 0.5 * t0);
+    hr[{0, -1, 0}] = make_mat(-0.5 * t0, 0.5 * vy, -0.5 * vy, 0.5 * t0);
+    hr[{0, 0, 1}] = make_mat(-0.15 * t0, 0.0, 0.0, 0.15 * t0);
+    hr[{0, 0, -1}] = make_mat(-0.15 * t0, 0.0, 0.0, 0.15 * t0);
+
+    HeadwingAoOperators ao_ops;
+    ao_ops.dimension = 2;
+    ao_ops.overlap[{0, 0, 0}] = make_mat(1.0, 0.0, 0.0, 1.0);
+    for (int a = 0; a < 3; ++a)
+        ao_ops.position[a][{0, 0, 0}] = make_mat(0.0, 0.0, 0.0, 0.0);
+
+    // Orthorhombic spatial point group (inversion + coordinate mirrors).
+    SymmetryContext sym;
+    std::vector<SpaceGroupSymOp> ops;
+    for (int sx : {-1, 1})
+        for (int sy : {-1, 1})
+            for (int sz : {-1, 1})
+            {
+                SpaceGroupSymOp op;
+                op.rotation = librpa_int::Matrix3(sx, 0, 0, 0, sy, 0, 0, 0, sz);
+                op.use_row_convention = true;
+                ops.push_back(op);
+            }
+    sym.set_rspace_operations(ops);
+    sym.set_available();
+
+    // Build native 2x2x2 MeanField + VelocityMatrix from solve_localized_velocity.
+    MeanField mf(1, nk, 2, 2, 1);
+    VelocityMatrix vel;
+    initialize_velocity(vel, nk, 2);
+    for (int ik = 0; ik < nk; ++ik)
+    {
+        const auto solved = solve_localized_velocity(hr, ao_ops, pbc.kfrac_list[ik], pbc.latvec);
+        mf.get_eigenvals()[0](ik, 0) = solved.eigenvalues_ha[0];
+        mf.get_eigenvals()[0](ik, 1) = solved.eigenvalues_ha[1];
+        mf.get_weight()[0](ik, 0) = 2.0 / static_cast<double>(nk);
+        mf.get_weight()[0](ik, 1) = 0.0;
+        ComplexMatrix wfc(2, 2);
+        for (int band = 0; band < 2; ++band)
+            for (int ao = 0; ao < 2; ++ao) wfc(band, ao) = solved.ket_coefficients(ao, band);
+        mf.get_eigenvectors()[0][0][ik] = std::move(wfc);
+        for (int a = 0; a < 3; ++a)
+            for (int r = 0; r < 2; ++r)
+                for (int c = 0; c < 2; ++c)
+                    vel[0][ik][a](r, c) = solved.velocity_ha_bohr[a](r, c);
+    }
+
+    AtomicBasis basis_wfc;
+    basis_wfc.set({2});
+    AtomicBasis basis_aux;
+    basis_aux.set({3});
+
+    // Distribute Cs_LRI blocks across ranks 0 and 1 to exercise multi-rank ownership.
+    Cs_LRI cs_data;
+#ifdef LIBRPA_USE_LIBRI
+    constexpr bool test_wing = true;
+    cs_data.use_libri = true;
+    if (myid_global == 0)
+    {
+        RI::Tensor<double> t0_blk({3, 2, 2});
+        const double vals[12]{0.40, 0.15, -0.05, 0.12, -0.30, 0.22,
+                              0.18, 0.25, -0.10, -0.20, 0.08, 0.35};
+        std::copy(vals, vals + 12, t0_blk.ptr());
+        cs_data.data_libri[0][{0, {0, 0, 0}}] = std::move(t0_blk);
+    }
+    if (myid_global == 1)
+    {
+        RI::Tensor<double> t1_blk({3, 2, 2});
+        const double vals[12]{0.07, -0.04, 0.09, -0.03, 0.11, -0.06,
+                              0.05, 0.02, -0.08, 0.06, -0.05, 0.04};
+        std::copy(vals, vals + 12, t1_blk.ptr());
+        cs_data.data_libri[0][{0, {1, 0, 0}}] = std::move(t1_blk);
+    }
+#else
+    constexpr bool test_wing = false;
+    cs_data.use_libri = false;
+#endif
+    const Cs_LRI* cs_ptr = test_wing ? &cs_data : nullptr;
+
+    const std::vector<double> freqs{0.01, 0.05, 0.20};
+    BlacsCtxtHandler blacs_h(mpi_comm_global_h.comm);
+    blacs_h.init();
+    blacs_h.set_square_grid();
+
+    // 1. Exact equivalence control: base=1, depth=0 matches native diele_func head & wing.
+    librpa_int::atpair_k_cplx_mat_t dummy_vq;
+    diele_func native_df(mf, vel, pbc.kfrac_list, basis_wfc, basis_aux, freqs, 2, 2, 1, 3, pbc,
+                         mpi_comm_global_h, blacs_h, false, nullptr, nullptr);
+    native_df.init(1.0e-4, dummy_vq);
+    native_df.cal_head();
+    if (test_wing) native_df.cal_wing(cs_data, 1.0e-4, dummy_vq);
+
+    const std::vector<LocalizedMatrix> hr_vec{hr};
+    RefinedOpticsSettings s_native;
+    s_native.base_factor = 1;
+    s_native.refine_depth = 0;
+    const auto r_native = evaluate_refined_qsgw_headwing(
+        mf, hr_vec, ao_ops, pbc, &sym, basis_wfc, basis_aux, cs_ptr, freqs, mpi_comm_global_h,
+        test_wing, s_native);
+    assert(r_native.total_points == static_cast<std::size_t>(nk));
+    assert(std::abs(r_native.weight_sum - 1.0) < 1.0e-14);
+    assert(std::abs(r_native.min_direct_gap_ha - 2.0 * delta0) < 1.0e-12);
+    for (std::size_t iw = 0; iw < freqs.size(); ++iw)
+    {
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                assert_close(r_native.head[iw](a, b), native_df.get_head_tensors()[iw](a, b),
+                             1.0e-11);
+        if (test_wing)
+            for (int mu = 0; mu < 3; ++mu)
+                for (int a = 0; a < 3; ++a)
+                    assert_close(r_native.wing_mu[iw](mu, a),
+                                 native_df.get_wing_auxiliary()[iw](mu, a), 1.0e-11);
+    }
+
+    // 2. Convergence and symmetry preservation on adaptive fine quadrature vs dense 18^3 reference.
+    RefinedOpticsSettings s_dense;
+    s_dense.base_factor = 9;
+    s_dense.refine_depth = 0;
+    const auto r_dense = evaluate_refined_qsgw_headwing(
+        mf, hr_vec, ao_ops, pbc, &sym, basis_wfc, basis_aux, cs_ptr, freqs, mpi_comm_global_h,
+        false, s_dense);
+
+    RefinedOpticsSettings s_adapt;
+    s_adapt.base_factor = 2;
+    s_adapt.refine_depth = 2;
+    s_adapt.refine_tol = 1.0e-3;
+    const auto r_adapt = evaluate_refined_qsgw_headwing(
+        mf, hr_vec, ao_ops, pbc, &sym, basis_wfc, basis_aux, cs_ptr, freqs, mpi_comm_global_h,
+        test_wing, s_adapt);
+
+    assert(std::abs(r_adapt.weight_sum - 1.0) < 1.0e-13);
+    assert(r_adapt.levels_executed >= 1);
+    assert(r_adapt.total_points < r_dense.total_points);
+    for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 3; ++b)
+            if (a != b) assert(std::abs(r_adapt.head[0](a, b)) < 1.0e-12);
+
+    auto trace3 = [](const Matz& h)
+    { return (h(0, 0).real() + h(1, 1).real() + h(2, 2).real()) / 3.0; };
+    const double h_coarse = trace3(r_native.head[0]);
+    const double h_adapt = trace3(r_adapt.head[0]);
+    const double h_dense = trace3(r_dense.head[0]);
+    assert(std::abs(h_adapt - h_dense) < 0.05 * std::abs(h_coarse - h_dense));
+
+    // 3. Install refined head/wing into diele_func with Voronoi Gamma-cell quadrature.
+    diele_func pre_df(mf, vel, pbc.kfrac_list, basis_wfc, basis_aux, freqs, 2, 2, 1, 3, pbc,
+                      mpi_comm_global_h, blacs_h, false, nullptr, nullptr);
+    if (librpa_int::has_voronoi_gamma_cell_quadrature())
+        pre_df.set_gamma_cell_quad(LIBRPA_GAMMA_QUAD_VORONOI);
+    pre_df.set_precomputed_headwing(r_adapt.head, r_adapt.wing_mu, test_wing);
+    assert(pre_df.has_wing() == test_wing);
+    assert(std::abs(pre_df.get_head_vec()[0] - h_adapt) < 1.0e-12);
+    blacs_h.exit();
 }
 
 }  // namespace
@@ -223,6 +475,7 @@ int main(int argc, char* argv[])
 
     test_distributed_velocity_basis_alignment();
     test_collective_offdiag_zero_mode_setter();
+    test_refined_hr_optics_equivalence_convergence_and_voronoi();
 
     finalize_global_io();
     finalize_global_mpi();

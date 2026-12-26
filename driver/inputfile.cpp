@@ -468,6 +468,29 @@ static void validate_input_parameters()
             params.qsgw_offdiag_zero_mode != "even_lagrange")
             throw std::runtime_error(
                 "qsgw_offdiag_zero_mode must be pade, minimax_tau, or even_lagrange");
+        if (params.qsgw_optics_k_base_factor < 1 || params.qsgw_optics_k_base_factor > 16)
+            throw std::runtime_error("qsgw_optics_k_base_factor must be in [1, 16]");
+        if (params.qsgw_optics_k_refine_depth < 0 || params.qsgw_optics_k_refine_depth > 5)
+            throw std::runtime_error("qsgw_optics_k_refine_depth must be in [0, 5]");
+        if (!std::isfinite(params.qsgw_optics_k_refine_tol) ||
+            params.qsgw_optics_k_refine_tol < 0.0 ||
+            (params.qsgw_optics_k_refine_depth > 0 && params.qsgw_optics_k_refine_tol <= 0.0))
+            throw std::runtime_error(
+                "qsgw_optics_k_refine_tol must be finite and positive when "
+                "qsgw_optics_k_refine_depth > 0");
+        if (params.qsgw_optics_k_base_factor > 1 || params.qsgw_optics_k_refine_depth > 0)
+        {
+            if (!librpa_int::gw_optics(driver::opts).head)
+                throw std::runtime_error(
+                    "QSGW fine-k optical refinement requires replace_w_head = true and "
+                    "option_dielect_func in {3, 4, 53}");
+            if (params.qsgw_headwing_velocity != "current_hr")
+                throw std::runtime_error(
+                    "QSGW fine-k optical refinement requires qsgw_headwing_velocity = current_hr");
+            if (driver::opts.use_2d_dielectric == LIBRPA_SWITCH_ON)
+                throw std::runtime_error(
+                    "QSGW fine-k optical refinement requires use_2d_dielectric = false");
+        }
         if (!(params.qsgw_mixing_beta > 0.0 &&
               params.qsgw_mixing_beta <= 1.0) ||
             !std::isfinite(params.qsgw_mixing_beta))
@@ -693,6 +716,12 @@ void parse_inputfile_to_params(const std::string &fn)
                        });
         if (driver_params.qsgw_offdiag_zero_mode == "default")
             driver_params.qsgw_offdiag_zero_mode = "pade";
+        parse_qsgw_int(parser, "qsgw_optics_k_base_factor",
+                       driver_params.qsgw_optics_k_base_factor);
+        parse_qsgw_int(parser, "qsgw_optics_k_refine_depth",
+                       driver_params.qsgw_optics_k_refine_depth);
+        parse_qsgw_double(parser, "qsgw_optics_k_refine_tol",
+                          driver_params.qsgw_optics_k_refine_tol);
         parse_qsgw_bool(parser, "qsgw_symmetrize_hamiltonian",
                         driver_params.qsgw_symmetrize_hamiltonian);
         parse_qsgw_bool(parser, "qsgw_export_hamiltonian_for_pyatb",

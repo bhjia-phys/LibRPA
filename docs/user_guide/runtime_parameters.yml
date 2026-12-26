@@ -441,6 +441,9 @@ blocks:
       - driver.qsgw_static_basis
       - driver.qsgw_smooth_degeneracy_ev
       - driver.qsgw_offdiag_zero_mode
+      - driver.qsgw_optics_k_base_factor
+      - driver.qsgw_optics_k_refine_depth
+      - driver.qsgw_optics_k_refine_tol
       - driver.qsgw_symmetrize_hamiltonian
       - driver.qsgw_export_hamiltonian_for_pyatb
       - driver.qsgw_headwing_velocity

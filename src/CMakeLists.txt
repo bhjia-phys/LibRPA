@@ -120,6 +120,7 @@ list(APPEND lib_sources
         api/compute_qsgw.cpp
         core/qsgw/task.cpp
         core/qsgw/checkpoint.cpp
+        core/qsgw/fine_optics.cpp
         core/qsgw/iteration_trace.cpp
         core/qsgw/band_output.cpp
         core/qsgw/band_remap.cpp

@@ -93,6 +93,9 @@ DriverParams::DriverParams():
     qsgw_static_basis("live_eigenbasis"),
     qsgw_smooth_degeneracy_ev(0.3),
     qsgw_offdiag_zero_mode("pade"),
+    qsgw_optics_k_base_factor(1),
+    qsgw_optics_k_refine_depth(0),
+    qsgw_optics_k_refine_tol(1.0e-3),
     qsgw_symmetrize_hamiltonian(false),
     qsgw_export_hamiltonian_for_pyatb(true),
     qsgw_headwing_velocity("reference"),
@@ -279,6 +282,9 @@ std::string DriverParams::format()
         ss << "qsgw_static_basis = " << qsgw_static_basis << std::endl;
         ss << "qsgw_smooth_degeneracy_ev = " << qsgw_smooth_degeneracy_ev << std::endl;
         ss << "qsgw_offdiag_zero_mode = " << qsgw_offdiag_zero_mode << std::endl;
+        ss << "qsgw_optics_k_base_factor = " << qsgw_optics_k_base_factor << std::endl;
+        ss << "qsgw_optics_k_refine_depth = " << qsgw_optics_k_refine_depth << std::endl;
+        ss << "qsgw_optics_k_refine_tol = " << qsgw_optics_k_refine_tol << std::endl;
         ss << "qsgw_symmetrize_hamiltonian = " << std::boolalpha << qsgw_symmetrize_hamiltonian
            << std::endl;
         ss << "qsgw_export_hamiltonian_for_pyatb = " << std::boolalpha

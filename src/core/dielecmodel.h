@@ -396,6 +396,9 @@ public:
     ~diele_func(){};
     void init(double coulomb_eigen_threshold, const atpair_k_cplx_mat_t &Vq);
     void init_wing(double coulomb_eigen_threshold, const atpair_k_cplx_mat_t &Vq);
+    void set_precomputed_headwing(std::vector<Matz> head_tensors,
+                                  std::vector<Matz> wing_mu_tensors,
+                                  bool prepare_wing_geometry);
 
     void cal_head();
 

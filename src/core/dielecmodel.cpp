@@ -1610,7 +1610,7 @@ double diele_func::get_strict_2d_pw_to_auxiliary_scale() const
 void diele_func::normalize_ibz_star_weighted_occupations()
 {
     const auto n_ibz = meanfield_df.get_n_kpoints();
-    if (!use_soc || n_ibz == pbc_.get_n_cells_bvk()) return;
+    if (!use_soc || n_ibz >= pbc_.get_n_cells_bvk()) return;
     if (!use_symmetry || symmetry_context_ == nullptr || n_ibz <= 0 ||
         symmetry_context_->count_kstar_members() !=
             static_cast<std::size_t>(pbc_.get_n_cells_bvk()))
@@ -1784,6 +1784,60 @@ const GammaCellQuadrature &diele_func::get_voronoi_quadrature() const
         voronoi_quad_ready_ = true;
     }
     return voronoi_quad_;
+}
+
+void diele_func::set_precomputed_headwing(std::vector<Matz> head_tensors,
+                                          std::vector<Matz> wing_mu_tensors,
+                                          const bool prepare_wing_geometry)
+{
+    const std::size_t n_omega = this->omega.size();
+    this->n_abf = atomic_basis_abf_.nb_total;
+    this->nk = static_cast<int>(this->kfrac_band.size());
+    if (head_tensors.size() != n_omega)
+        throw LIBRPA_INVALID_ARGUMENT(
+            "precomputed optical head frequency count does not match diele_func");
+    this->head.clear();
+    this->head.resize(n_omega);
+    for (std::size_t iomega = 0; iomega != n_omega; ++iomega)
+    {
+        const auto &src = head_tensors[iomega];
+        if (src.nr() != 3 || src.nc() != 3)
+            throw LIBRPA_INVALID_ARGUMENT("precomputed optical head tensor must be 3x3");
+        this->head[iomega] = src.copy();
+        this->head[iomega].swap_to_col_major();
+    }
+    this->wing.clear();
+    this->wing_mu.clear();
+    if (prepare_wing_geometry)
+    {
+        if (wing_mu_tensors.size() != n_omega)
+            throw LIBRPA_INVALID_ARGUMENT(
+                "precomputed optical wing frequency count does not match diele_func");
+        this->wing_mu.resize(n_omega);
+        for (std::size_t iomega = 0; iomega != n_omega; ++iomega)
+        {
+            const auto &src = wing_mu_tensors[iomega];
+            if (src.nr() != this->n_abf || src.nc() != 3)
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "precomputed optical wing tensor must have shape n_abf x 3");
+            this->wing_mu[iomega] = src.copy();
+            this->wing_mu[iomega].swap_to_col_major();
+        }
+        this->n_nonsingular = this->n_abf;
+        this->Lind.resize(3, 3, MAJOR::COL);
+        get_Leb_points();
+        this->vol_gamma = rpa_headwing_gamma_cell_volume(pbc_, use_2d_dielectric);
+        if (!(vol_gamma > 0.0) || !std::isfinite(vol_gamma))
+            throw std::logic_error("head/wing Gamma-cell measure is invalid");
+        calculate_q_gamma();
+        voronoi_quad_ready_ = false;
+        if (!use_2d_dielectric && effective_gamma_cell_quad() == LIBRPA_GAMMA_QUAD_VORONOI)
+        {
+            (void)get_voronoi_quadrature();
+        }
+    }
+    test_head();
+    if (prepare_wing_geometry) test_wing();
 }
 
 void diele_func::set_excluded_band_pairs(const HeadwingBandSelection &selection)

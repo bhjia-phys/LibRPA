@@ -637,6 +637,36 @@ struct DriverParams
     //! @since Unreleased
     std::string qsgw_offdiag_zero_mode;
 
+    //! Uniform base subdivision factor per active periodic k-mesh axis for
+    //! symmetry-closed H(R)/S(R)/r(R) fine-k optical head and wing quadrature
+    //! in 3D `current_hr` QSGW (1..16). Setting 1 with
+    //! `qsgw_optics_k_refine_depth = 0` keeps the native SCF mesh.
+    //! @par Default
+    //! 1
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    int qsgw_optics_k_base_factor;
+
+    //! Number of adaptive 3^d center-preserving subdivision levels (0..5)
+    //! applied to symmetry orbits with large lowest-frequency scalar optical
+    //! head contribution in 3D `current_hr` QSGW.
+    //! @par Default
+    //! 0
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    int qsgw_optics_k_refine_depth;
+
+    //! Relative per-cell lowest-frequency scalar optical head threshold for
+    //! adaptive symmetry-orbit subdivision when `qsgw_optics_k_refine_depth > 0`.
+    //! @par Default
+    //! 1e-3
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double qsgw_optics_k_refine_tol;
+
     //! Audit the raw assembled SCF-grid QSGW Hamiltonian against all active
     //! crystal/magnetic symmetry operations and apply the exact Reynolds group
     //! average before mixing and diagonalization. Raw covariance violations

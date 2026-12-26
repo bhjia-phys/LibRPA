@@ -54,6 +54,14 @@
   preparation, `VORO_SOURCE_DIR`, `VORO_PATH`, and parent targets `VORO::voro++` /
   `voro::voro`) for exact Voronoi polyhedron face quadrature.
 
+- Added opt-in symmetry-closed `H(R)/S(R)/r(R)` fine-k optical head and wing
+  quadrature refinement for 3D `current_hr` QSGW via
+  `librpa_set_qsgw_optics_k_refinement` and driver parameters
+  `qsgw_optics_k_base_factor` (default `1`), `qsgw_optics_k_refine_depth`
+  (default `0`), and `qsgw_optics_k_refine_tol` (default `1e-3`), streaming
+  both head and real-space `Cs` wing contractions consistently while preserving
+  the native GW q-mesh Gamma cell.
+
 - An opt-in magnetic projection for periodic SOC EXX and GW uses the
   spinor block operations below before the band transformation. QSGW
   checks the projection setting on restart. See the developer options.

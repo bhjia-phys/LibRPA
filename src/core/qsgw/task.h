@@ -33,6 +33,9 @@ struct TaskControls
     std::string qsgw_headwing_velocity = "reference";
     std::string qsgw_restart_file = "none", qsgw_checkpoint_file = "qsgw_checkpoint.bin";
     double qsgw_convergence_tolerance_ev = 1.0e-4;
+    int qsgw_optics_k_base_factor = 1;
+    int qsgw_optics_k_refine_depth = 0;
+    double qsgw_optics_k_refine_tol = 1.0e-3;
     int i_state_low = 0, i_state_high = 2147483647;
     bool interband_velocity = false, expand_ibz = false;
 };
@@ -78,6 +81,7 @@ public:
     void set_static_basis(const std::string& basis);
     void set_smooth_degeneracy_ev(double width_ev);
     void set_offdiag_zero_mode(const std::string& mode);
+    void set_optics_k_refinement(int base_factor, int refine_depth, double refine_tol);
     void set_symmetrize_hamiltonian(bool enabled);
     void set_input(TaskInput input);
     void set_output(std::function<void(const TaskOutput&)> sink);

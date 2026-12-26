@@ -418,6 +418,29 @@ energies in Ha and Cartesian derivatives/position in Bohr. It checks the
 reference and live S metrics, current eigenpair frame and Fourier round trip.
 The AO basis and S/r operators remain fixed throughout QSGW.
 
+For narrow-gap 3D insulators where the uniform SCF k-mesh oversamples the
+Gamma-neighborhood optical dielectric head and wings, `current_hr` QSGW can
+evaluate both the analytic head and auxiliary-basis wing on a symmetry-closed
+adaptive fine k-quadrature derived from the reconstructed `H(R)`, `S(R)`,
+`r(R)`, and real-space `Cs(R)` operators while preserving the native GW q-mesh
+Gamma cell (`gamma_cell_quad = lebedev_norm` or `voronoi`):
+
+```ini
+qsgw_optics_k_base_factor = 2
+qsgw_optics_k_refine_depth = 3
+qsgw_optics_k_refine_tol = 1e-3
+```
+
+`qsgw_optics_k_base_factor` (`1..16`, default `1`) uniformly subdivides each
+active periodic axis before up to `qsgw_optics_k_refine_depth` (`0..5`, default
+`0`) levels of center-preserving $3^d$ subdivision on symmetry orbits whose
+lowest-frequency scalar head trace exceeds `qsgw_optics_k_refine_tol` (default
+`1e-3`) times the total trace. The default `(1, 0, 1e-3)` uses the native SCF
+mesh unchanged. Refinement requires `replace_w_head = true`,
+`option_dielect_func` in `{3, 4, 53}`, `qsgw_headwing_velocity = current_hr`,
+`use_2d_dielectric = false`, and an insulating entering state with uniform
+integer band filling across k-points.
+
 The AO embedding uses the dual reference frame
 `D = S C (C-dagger S C)^-1`, giving `H_AO = D h D-dagger`.
 This preserves `C-dagger H_AO C = h` at finite export precision. The former

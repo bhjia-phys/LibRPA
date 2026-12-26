@@ -327,6 +327,31 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
             if (!local) optical.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
             initialize_ds_headwing(*ds, optical, wing);
         },
+        [ds](const LibrpaOptions& opts) -> const Cs_LRI&
+        {
+            return opts.use_shrink_abfs == LIBRPA_SWITCH_ON ? ds->cs_data_shrink : ds->cs_data;
+        },
+        [ds](const LibrpaOptions& opts, std::vector<Matz> head_tensors,
+             std::vector<Matz> wing_mu_tensors, bool need_wing)
+        {
+            const auto& headwing_basis_aux =
+                opts.use_shrink_abfs == LIBRPA_SWITCH_ON ? ds->basis_aux_shrink : ds->basis_aux;
+            const auto& freqs = ds->tfg.get_freq_nodes();
+            auto optical = std::make_unique<diele_func>(
+                ds->mf, ds->velocity_matrix, ds->pbc.kfrac_list, ds->basis_wfc, headwing_basis_aux,
+                freqs, ds->mf.get_n_aos(), ds->mf.get_n_states(), ds->mf.get_n_spins(),
+                headwing_basis_aux.nb_total, ds->pbc, ds->comm_h, ds->blacs_h, false, nullptr,
+                nullptr);
+            optical->use_2d_dielectric = opts.use_2d_dielectric == LIBRPA_SWITCH_ON;
+            optical->set_gamma_cell_quad(opts.gamma_cell_quad);
+            optical->use_soc = ds->mf.get_n_spinor() > 1;
+            optical->debug = global::should_output(LIBRPA_VERBOSE_DEBUG);
+            optical->set_precomputed_headwing(std::move(head_tensors), std::move(wing_mu_tensors),
+                                              need_wing);
+            ds->p_headwing = std::move(optical);
+            ds->epsmacs_imagfreq = ds->p_headwing->get_head_vec();
+            ds->omegas_imagfreq = freqs;
+        },
         [ds](bool rotations)
         {
             reject_spinor_symmetry_speedup(*ds, "QSGW state");
@@ -365,6 +390,12 @@ void librpa_set_qsgw_offdiag_zero_mode(LibrpaQsgwTask* task, const char* mode)
 {
     librpa_int::api::qsgw_task_instance(task).set_offdiag_zero_mode(
         mode ? std::string(mode) : std::string("pade"));
+}
+void librpa_set_qsgw_optics_k_refinement(LibrpaQsgwTask* task, int base_factor, int refine_depth,
+                                         double refine_tol)
+{
+    librpa_int::api::qsgw_task_instance(task).set_optics_k_refinement(base_factor, refine_depth,
+                                                                      refine_tol);
 }
 void librpa_set_qsgw_symmetrize_hamiltonian(LibrpaQsgwTask* task, int enabled)
 {

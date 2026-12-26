@@ -407,6 +407,14 @@ void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask *, double width_ev);
  * "even_lagrange" (even-polynomial Lagrange evaluation at omega^2 = 0).
  * Call collectively before preparation. */
 void librpa_set_qsgw_offdiag_zero_mode(LibrpaQsgwTask *, const char *mode);
+/** Configure symmetry-closed H(R)/S(R)/r(R) fine k-quadrature optical head
+ * and wing refinement in 3D current_hr QSGW. base_factor >= 1 multiplies each
+ * active periodic mesh axis before adaptive 3^d subdivision up to refine_depth
+ * (0..5) of symmetry orbits whose lowest-frequency scalar head contribution
+ * exceeds refine_tol times the total trace. Default (1, 0, 1e-3) preserves the
+ * native mesh. Call collectively before preparation. */
+void librpa_set_qsgw_optics_k_refinement(LibrpaQsgwTask *, int base_factor, int refine_depth,
+                                         double refine_tol);
 /** Audit the raw assembled QSGW SCF-grid Hamiltonian against every active
  * space-group and magnetic operation, then apply the exact Reynolds group
  * average before mixing/diagonalization. Rejects raw covariance errors above

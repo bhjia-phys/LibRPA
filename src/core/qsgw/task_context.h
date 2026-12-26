@@ -49,6 +49,9 @@ struct TaskContext
     std::function<void(int, int, int, int, int)> initialize_scf_dimension;
     std::function<void(const LibrpaOptions&)> initialize_tfgrids;
     std::function<void(const LibrpaOptions&, bool)> initialize_headwing;
+    std::function<const Cs_LRI&(const LibrpaOptions&)> headwing_cs;
+    std::function<void(const LibrpaOptions&, std::vector<Matz>, std::vector<Matz>, bool)>
+        install_precomputed_headwing;
     std::function<void(bool)> initialize_symmetry;
     std::function<void(const LibrpaOptions&, const ResponseObserver&)> build_sigma;
 };

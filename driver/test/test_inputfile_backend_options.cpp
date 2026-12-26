@@ -233,6 +233,69 @@ int main(int argc, char **argv)
             rejected_mixer = std::string(error.what()).find("qsgw_mixer") != std::string::npos;
         }
         require(rejected_mixer, "invalid qsgw_mixer must be rejected explicitly");
+
+        // gamma_cell_quad parsing & validation
+        parse(path, "gamma_cell_quad = voronoi\n", true, "g0w0");
+        require(driver::opts.gamma_cell_quad == LIBRPA_GAMMA_QUAD_VORONOI,
+                "gamma_cell_quad = voronoi was not preserved");
+        parse(path, "gamma_cell_quad = lebedev_raw\n", true, "g0w0");
+        require(driver::opts.gamma_cell_quad == LIBRPA_GAMMA_QUAD_LEBEDEV_RAW,
+                "gamma_cell_quad = lebedev_raw was not preserved");
+        bool rejected_quad = false;
+        try { parse(path, "gamma_cell_quad = bogus\n", true, "g0w0"); }
+        catch (const std::runtime_error &error)
+        {
+            rejected_quad =
+                std::string(error.what()).find("gamma_cell_quad") != std::string::npos;
+        }
+        require(rejected_quad, "invalid gamma_cell_quad must be rejected explicitly");
+
+        // qsgw_optics_k_* parsing & validation
+        parse(path,
+              "qsgw_update_hartree = false\n"
+              "replace_w_head = true\n"
+              "option_dielect_func = 3\n"
+              "qsgw_headwing_velocity = current_hr\n"
+              "qsgw_optics_k_base_factor = 2\n"
+              "qsgw_optics_k_refine_depth = 3\n"
+              "qsgw_optics_k_refine_tol = 5e-4\n",
+              true, "qsgw");
+        require(driver::driver_params.qsgw_optics_k_base_factor == 2 &&
+                    driver::driver_params.qsgw_optics_k_refine_depth == 3 &&
+                    driver::driver_params.qsgw_optics_k_refine_tol == 5.0e-4,
+                "valid qsgw_optics_k_* parameters were not preserved");
+        bool rejected_optics_k_vel = false;
+        try
+        {
+            parse(path,
+                  "qsgw_update_hartree = false\n"
+                  "replace_w_head = true\n"
+                  "option_dielect_func = 3\n"
+                  "qsgw_headwing_velocity = rotate_reference\n"
+                  "qsgw_optics_k_base_factor = 2\n",
+                  true, "qsgw");
+        }
+        catch (const std::runtime_error &error)
+        {
+            rejected_optics_k_vel =
+                std::string(error.what()).find("current_hr") != std::string::npos;
+        }
+        require(rejected_optics_k_vel,
+                "qsgw_optics_k_base_factor > 1 must require qsgw_headwing_velocity = current_hr");
+        bool rejected_optics_k_range = false;
+        try
+        {
+            parse(path, "qsgw_update_hartree = false\nqsgw_optics_k_refine_depth = 6\n", true,
+                  "qsgw");
+        }
+        catch (const std::runtime_error &error)
+        {
+            rejected_optics_k_range =
+                std::string(error.what()).find("qsgw_optics_k_refine_depth") != std::string::npos;
+        }
+        require(rejected_optics_k_range,
+                "out-of-range qsgw_optics_k_refine_depth must be rejected explicitly");
+
         std::cout << "BACKEND_INPUT_TEST_PASS\n";
         return 0;
     }
