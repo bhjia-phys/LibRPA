@@ -11,6 +11,10 @@
 
 namespace librpa_int {
 
+//! One SCF-grid entry per q-star, shared by the bare and screened Coulomb FFTs.
+std::vector<const SymmetryKStarGridMappingEntry*> select_symmetry_qstar_entries(
+    const SymmetryContext& ctx, const PeriodicBoundaryData& pbc);
+
 /*!
  * @brief perform Fourier transform of q/k-space Coulomb matrix to R-space
  * @param comm_h communicator used for distributed symmetry collection

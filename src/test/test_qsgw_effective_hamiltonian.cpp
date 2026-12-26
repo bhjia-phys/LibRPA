@@ -401,6 +401,82 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
             assert(exception_message(restore).find("velocity convention") != std::string::npos);
             std::filesystem::remove(path);
         }
+
+    // A thermal restart must restore the live mu on both channels, while
+    // retaining the input temperature and immutable reference on each grid.
+    reference.set_fermi_dirac_reference(
+        make_fermi_dirac_reference(0.025, reference.get_efermi(), 2.0, 1.0e-10));
+    live.get_efermi() = 0.1;
+    live.set_fermi_dirac_reference(
+        make_fermi_dirac_reference(0.025, live.get_efermi(), 2.0, 1.0e-10));
+    MeanField band_reference = reference, band_live = live, band_restored = band_reference;
+    band_live.get_weight()[0](0, 0) = 1.1;
+    CheckpointContext thermal{reference, &band_reference, points, points, weights,
+                              vxc, vxc, 0, 2, 0.0, 1.0, 2, 0};
+    const auto transform = ThermalGWTransform::from_quadrature(
+        40.0, {10.0, 30.0}, {20.0, 20.0}, {0, 1}, {-1, 0, 1});
+    thermal.thermal_transform = &transform;
+    TFGrids response(2);
+    response.generate_finite_beta_matsubara(4, 40.0);
+    thermal.thermal_response = &response;
+    write_qsgw_checkpoint(path.string(), thermal, summary, live, &band_live, entering, entering);
+    auto restore = [&]()
+    {
+        return read_qsgw_checkpoint(path.string(), thermal, restored, &band_restored, restored_h,
+                                     unused);
+    };
+    assert(restore().iteration == 2);
+    assert_close(restored.get_fermi_dirac_reference().chemical_potential_ha, live.get_efermi());
+    assert_close(band_restored.get_fermi_dirac_reference().chemical_potential_ha, live.get_efermi());
+    assert_close(band_restored.get_fermi_dirac_reference().kbt_ha, 0.025);
+    assert_close(band_restored.get_weight()[0](0, 0), 1.1);
+    // Same nfreq/ntau and beta, distinct Matsubara modes or coefficients.
+    const auto changed_grid = ThermalGWTransform::from_quadrature(
+        40.0, {10.0, 30.0}, {20.0, 20.0}, {0, 1}, {-1, 0, 2});
+    const auto changed_weights = ThermalGWTransform::from_quadrature(
+        40.0, {10.0, 30.0}, {19.0, 21.0}, {0, 1}, {-1, 0, 1});
+    for (const auto* changed : {&changed_grid, &changed_weights})
+    {
+        thermal.thermal_transform = changed;
+        assert(exception_message(restore).find("GW transform") != std::string::npos);
+    }
+    thermal.thermal_transform = &transform;
+
+    // The response and GW transforms are independent. Reject a change of
+    // default ntau, or just one custom time, coefficient or sparse weight.
+    const auto reject_response = [&]()
+    {
+        assert(exception_message(restore).find("response grid") != std::string::npos);
+    };
+    TFGrids custom(2);
+    custom.generate_finite_beta_matsubara(6, 40.0);
+    thermal.thermal_response = &custom;
+    reject_response();
+    auto times = response.get_time_nodes();
+    auto matrix = response.get_fourier_t2f();
+    custom.set_finite_beta_time_grid(times, 40.0, matrix);
+    assert(restore().iteration == 2);
+    times[0] += 0.1;
+    custom.set_finite_beta_time_grid(times, 40.0, matrix);
+    reject_response();
+    times = response.get_time_nodes();
+    matrix(1, 2) += cplxdb(0.0, 0.01);
+    custom.set_finite_beta_time_grid(times, 40.0, matrix);
+    reject_response();
+    custom.set_finite_beta_rpa_grid(times, 40.0, {0, 1}, {0.0125, 0.025}, matrix);
+    write_qsgw_checkpoint(path.string(), thermal, summary, live, &band_live, entering, entering);
+    assert(restore().iteration == 2);
+    custom.set_finite_beta_rpa_grid(times, 40.0, {0, 1}, {0.0125, 0.026}, matrix);
+    reject_response();
+    custom.set_finite_beta_rpa_grid(times, 40.0, {0, 2}, {0.0125, 0.025}, matrix);
+    reject_response();
+    custom.set_finite_beta_rpa_grid(times, 40.0, {0, 1}, {0.0125, 0.025}, matrix);
+    reference.set_fermi_dirac_reference(
+        make_fermi_dirac_reference(0.05, reference.get_efermi(), 2.0, 1.0e-10));
+    assert(!exception_message(restore).empty());
+    reference.clear_fermi_dirac_reference();
+    assert(exception_message(restore).find("occupation model") != std::string::npos);
+    std::filesystem::remove(path);
 #endif
 }
 

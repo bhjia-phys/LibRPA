@@ -1,6 +1,7 @@
 #pragma once
 #include <complex>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -15,8 +16,21 @@
 #include "qpoint_view.h"
 #include "ri.h"
 #include "symmetry_context.h"
+#include "thermal_gw_transform.h"
 
 namespace librpa_int {
+
+// Transform the complete Gamma dielectric/Wc matrices to and from the fixed Coulomb basis.
+void project_blacs_matrix_in_basis(
+    const matrix_m<std::complex<double>> &matrix_local,
+    const matrix_m<std::complex<double>> &basis_local, const ArrayDesc &matrix_desc,
+    int active_size, matrix_m<std::complex<double>> &work_local,
+    matrix_m<std::complex<double>> &projected_local);
+void restore_blacs_matrix_from_basis(
+    const matrix_m<std::complex<double>> &projected_local,
+    const matrix_m<std::complex<double>> &basis_local, const ArrayDesc &matrix_desc,
+    int active_size, matrix_m<std::complex<double>> &work_local,
+    matrix_m<std::complex<double>> &matrix_local);
 
 bool strict_2d_complete_wc_requested(bool replace_w_head, int option_dielect_func,
                                      bool use_2d_dielectric);
@@ -31,6 +45,10 @@ bool use_strict_2d_complete_wc_gamma_route(bool replace_w_head, int option_diele
 std::vector<double> compute_gamma_s_head_vector(
     const AtomicBasis &basis, const matrix_m<std::complex<double>> &coulomb,
     const ArrayDesc *desc = nullptr);
+bool use_metallic_static_complete_wc_gamma_route(bool replace_w_head, int option_dielect_func,
+                                                bool gamma_point,
+                                                bool headwing_data_available,
+                                                bool finite_temperature_static);
 
 struct CorrEnergy
 {
@@ -144,6 +162,7 @@ struct WcCoulombSqrtCache
         std::size_t n_singular = 0;
         bool has_external_wc = false;
         bool is_gamma = false;
+        bool has_sqrtveig = false;
     };
 
     Key key;
@@ -195,6 +214,41 @@ std::map<Vector3_Order<double>, Matz> restore_symmetry_dense_wq_map(
     const std::map<Vector3_Order<double>, Matz> &Wq_rep_map, const PeriodicBoundaryData &pbc,
     const SymmetryQPointView &qpoint_view, const SymmetryContext &symmetry_context,
     const AtomicBasis &atbasis_Wc, const ArrayDesc &ad_Wc);
+
+//! Internal thermal transform of FULL ordered complex local matrices. Every rank supplies every
+//! signed physical frequency from transform and every pbc.klist_full q, including zero-size ranks.
+//! Applies exp(-i*2*pi*q*(R*latvec))/Nq then B (already normalized); no symmetry completion or
+//! real projection. Preserves inputs and local shape/storage order; failures are collective.
+std::map<double, std::map<Vector3_Order<int>, Matz>> thermal_Wc_freq_q_to_tau_R(
+    const MpiCommHandler &comm_h,
+    const std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
+    const PeriodicBoundaryData &pbc, const ThermalGWTransform &transform);
+
+//! As above, but evaluates the same q-space quadrature on an explicit real-space image list.
+std::map<double, std::map<Vector3_Order<int>, Matz>> thermal_Wc_freq_q_to_tau_R(
+    const MpiCommHandler &comm_h,
+    const std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
+    const PeriodicBoundaryData &pbc, const ThermalGWTransform &transform,
+    const std::vector<Vector3_Order<int>> &rlist);
+
+using ThermalWcTimeConsumer =
+    std::function<void(std::size_t, double, std::map<Vector3_Order<int>, Matz> &&)>;
+
+//! Convert q to R once per frequency, then emit and release one complete time slice at a time.
+//! Wc_freq_q is consumed to keep the resident numerical storage bounded by one frequency-space
+//! representation plus one time slice.
+void thermal_Wc_freq_q_to_tau_R_stream(
+    const MpiCommHandler &comm_h,
+    std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
+    const PeriodicBoundaryData &pbc, const ThermalGWTransform &transform,
+    const ThermalWcTimeConsumer &consume);
+
+//! Streaming variant evaluated on an explicit real-space image list.
+void thermal_Wc_freq_q_to_tau_R_stream(
+    const MpiCommHandler &comm_h,
+    std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
+    const PeriodicBoundaryData &pbc, const ThermalGWTransform &transform,
+    const std::vector<Vector3_Order<int>> &rlist, const ThermalWcTimeConsumer &consume);
 
 //! Fourier transform screened Coulomb in q-space to R-space, but still in frequency domain
 std::map<double, std::map<Vector3_Order<int>, Matz>> FT_Wc_freq_q(
@@ -275,9 +329,12 @@ atom_mapping<std::map<Vector3_Order<int>, matrix_m<std::complex<double>>>>::pair
 
 
 
+//! Destructive LU log determinant, with permutation parity and principal scalar
+//! phase. Requires ipiv storage m_loc()+mb(). This does not certify positive
+//! dielectric eigenvalues or select a matrix-log branch for unstable systems.
 cplxdb compute_pi_det_blacs_2d(Matz &loc_piT, const librpa_int::ArrayDesc &arrdesc_pi,
-                              int *ipiv, int &info, Matz* solve_rhs = nullptr,
-                              const ArrayDesc* rhs_desc = nullptr);
+                               int *ipiv, int &info, Matz *solve_rhs = nullptr,
+                               const ArrayDesc *rhs_desc = nullptr);
 cplxdb compute_rpa_response_trace_logdet_blacs_2d(
     const Matz &response, const librpa_int::ArrayDesc &response_desc);
 

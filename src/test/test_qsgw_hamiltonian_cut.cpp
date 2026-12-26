@@ -147,6 +147,97 @@ void test_keep_covering_all_bands_is_uncut()
             assert_close(result.at(0).at(0)(row, column), raw.at(0).at(0)(row, column));
 }
 
+void test_cut_does_not_split_degenerate_shell()
+{
+    MeanField live(1, 1, 5, 1, 1);
+    live.get_efermi() = 0.0;
+    live.get_eigenvals()[0](0, 0) = -2.0;
+    live.get_eigenvals()[0](0, 1) = -0.5;
+    live.get_eigenvals()[0](0, 2) = 0.40000;
+    live.get_eigenvals()[0](0, 3) = 0.40002;
+    live.get_eigenvals()[0](0, 4) = 0.90000;
+
+    SpinKMatrixMap raw;
+    SpinKMatrixMap reference;
+    raw[0][0] = make_matrix(5, 10.0);
+    reference[0][0] = make_matrix(5, -3.0);
+
+    HamiltonianCutOptions options;
+    options.mode = HamiltonianCutMode::ShiftedReferenceDiagonal;
+    options.unoccupied_keep = 1;
+    options.shift_ha = 0.05;
+    // Preserve the original zero-temperature cutoff at the same spectrum.
+    assert(librpa_int::qsgw::active_band_count(live, 0, 0, options) == 3);
+    live.set_fermi_dirac_reference(librpa_int::make_fermi_dirac_reference(0.01, 0.0, 2.0, 1e-10));
+    assert(librpa_int::qsgw::active_band_count(live, 0, 0, options) == 4);
+    const auto result = apply_hamiltonian_cut(raw, reference, live, options);
+    const Matz& cut = result.at(0).at(0);
+
+    // Band 2 and 3 form a degenerate doublet; both must remain in the active block.
+    assert_close(cut(2, 2), raw.at(0).at(0)(2, 2));
+    assert_close(cut(3, 3), raw.at(0).at(0)(3, 3));
+    assert_close(cut(2, 3), raw.at(0).at(0)(2, 3));
+    assert_close(cut(3, 2), raw.at(0).at(0)(3, 2));
+    // Band 4 is well separated and must be cut.
+    assert_close(cut(4, 4), reference.at(0).at(0)(4, 4) + options.shift_ha);
+    assert_close(cut(3, 4), 0.0);
+    assert_close(cut(4, 3), 0.0);
+}
+
+void test_thermal_cut_closes_both_live_and_reference_multiplets()
+{
+    // Reproduces the metallic second-update pattern: live shell expansion lands
+    // inside a degenerate initial reference pair, whose upper partner in turn
+    // forms a live shell with the next band.
+    MeanField live(1, 1, 7, 1, 1);
+    live.get_efermi() = 0.0;
+    live.get_eigenvals()[0](0, 0) = -2.0;
+    live.get_eigenvals()[0](0, 1) = -0.5;
+    live.get_eigenvals()[0](0, 2) = 0.20000;
+    live.get_eigenvals()[0](0, 3) = 0.20004;  // live shell with band 2
+    live.get_eigenvals()[0](0, 4) = 0.50000;
+    live.get_eigenvals()[0](0, 5) = 0.50005;  // live shell with band 4
+    live.get_eigenvals()[0](0, 6) = 1.20000;
+
+    SpinKMatrixMap raw;
+    SpinKMatrixMap reference;
+    raw[0][0] = make_matrix(7, 10.0);
+    reference[0][0] = make_matrix(7, -3.0);
+    // Reference levels 3 and 4 are degenerate in the initial KS frame.
+    reference[0][0](4, 4) = reference[0][0](3, 3);
+
+    HamiltonianCutOptions options;
+    options.mode = HamiltonianCutMode::ShiftedReferenceDiagonal;
+    options.unoccupied_keep = 1;
+    options.shift_ha = 0.0;
+
+    // Zero-temperature cut keeps 2+1=3 states, which does not split (3,4);
+    // with keep=2 it requests 4 states and must still reject splitting (3,4).
+    options.unoccupied_keep = 2;
+    bool zero_t_rejected = false;
+    try { apply_hamiltonian_cut(raw, reference, live, options); }
+    catch (const std::invalid_argument&) { zero_t_rejected = true; }
+    assert(zero_t_rejected);
+
+    // Thermal mode with keep=1: 2+1=3 -> live shell (2,3) -> 4 -> ref pair (3,4)
+    // -> 5 -> live shell (4,5) -> 6. Band 6 remains cut.
+    options.unoccupied_keep = 1;
+    live.set_fermi_dirac_reference(librpa_int::make_fermi_dirac_reference(0.01, 0.0, 2.0, 1e-10));
+    assert(librpa_int::qsgw::active_band_count(live, 0, 0, options) == 4);
+    assert(librpa_int::qsgw::active_band_count(live, 0, 0, options, &reference[0][0]) == 6);
+    const auto result = apply_hamiltonian_cut(raw, reference, live, options);
+    const Matz& cut = result.at(0).at(0);
+    for (int row = 0; row < 6; ++row)
+        for (int col = 0; col < 6; ++col)
+            assert_close(cut(row, col), raw.at(0).at(0)(row, col));
+    assert_close(cut(6, 6), reference.at(0).at(0)(6, 6));
+    for (int i = 0; i < 6; ++i)
+    {
+        assert_close(cut(i, 6), 0.0);
+        assert_close(cut(6, i), 0.0);
+    }
+}
+
 }  // namespace
 
 int main()
@@ -174,6 +265,8 @@ int main()
     test_default_cut_retains_ten_empty_states();
     test_mode_one_adds_hartree_shift_to_reference_diagonal();
     test_keep_covering_all_bands_is_uncut();
+    test_cut_does_not_split_degenerate_shell();
+    test_thermal_cut_closes_both_live_and_reference_multiplets();
     std::cout << "test_qsgw_hamiltonian_cut: all tests passed\n";
     return 0;
 }

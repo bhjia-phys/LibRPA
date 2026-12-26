@@ -5,6 +5,7 @@
 #include "analycont.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -619,6 +620,235 @@ AnalyContPade::get_derivative(const cplxdb &x) const
 
 namespace
 {
+template <int N>
+bool solve_complex_lstsq(const std::vector<std::array<cplxdb, N>> &rows,
+                         const std::vector<cplxdb> &rhs,
+                         std::array<cplxdb, N> &sol,
+                         double pivot_tol)
+{
+    const int m = static_cast<int>(rows.size());
+    if (m < N) return false;
+
+    std::array<double, N> col_scale{};
+    for (int j = 0; j < N; ++j)
+    {
+        double max_abs = 0.0;
+        for (int i = 0; i < m; ++i) max_abs = std::max(max_abs, std::abs(rows[i][j]));
+        if (!std::isfinite(max_abs) || max_abs <= std::numeric_limits<double>::min())
+            return false;
+        double norm2 = 0.0;
+        for (int i = 0; i < m; ++i) norm2 += std::norm(rows[i][j] / max_abs);
+        col_scale[j] = max_abs * std::sqrt(norm2);
+        if (!std::isfinite(col_scale[j]) || col_scale[j] <= std::numeric_limits<double>::min())
+            return false;
+    }
+
+    std::vector<std::array<cplxdb, N>> R(m);
+    std::vector<cplxdb> b = rhs;
+    for (int i = 0; i < m; ++i)
+    {
+        for (int j = 0; j < N; ++j) R[i][j] = rows[i][j] / col_scale[j];
+    }
+
+    for (int k = 0; k < N; ++k)
+    {
+        double norm2 = 0.0;
+        for (int i = k; i < m; ++i) norm2 += std::norm(R[i][k]);
+        const double norm = std::sqrt(norm2);
+        if (!std::isfinite(norm) || norm < pivot_tol) return false;
+
+        const cplxdb x0 = R[k][k];
+        const double abs_x0 = std::abs(x0);
+        const cplxdb phase = abs_x0 > 0.0 ? (x0 / abs_x0) : cplxdb{1.0, 0.0};
+        const cplxdb alpha = -phase * norm;
+
+        std::vector<cplxdb> v(m - k);
+        v[0] = x0 - alpha;
+        double v_norm2 = std::norm(v[0]);
+        for (int i = k + 1; i < m; ++i)
+        {
+            v[i - k] = R[i][k];
+            v_norm2 += std::norm(v[i - k]);
+        }
+        if (!std::isfinite(v_norm2) || v_norm2 < 1.0e-30) continue;
+
+        const double beta = 2.0 / v_norm2;
+        R[k][k] = alpha;
+        for (int i = k + 1; i < m; ++i) R[i][k] = {0.0, 0.0};
+
+        for (int j = k + 1; j < N; ++j)
+        {
+            cplxdb dot{0.0, 0.0};
+            for (int i = k; i < m; ++i) dot += std::conj(v[i - k]) * R[i][j];
+            for (int i = k; i < m; ++i) R[i][j] -= beta * v[i - k] * dot;
+        }
+        cplxdb dot_b{0.0, 0.0};
+        for (int i = k; i < m; ++i) dot_b += std::conj(v[i - k]) * b[i];
+        for (int i = k; i < m; ++i) b[i] -= beta * v[i - k] * dot_b;
+    }
+
+    for (int i = N - 1; i >= 0; --i)
+    {
+        cplxdb sum = b[i];
+        for (int j = i + 1; j < N; ++j) sum -= R[i][j] * sol[j];
+        if (std::abs(R[i][i]) < pivot_tol || !finite_complex(R[i][i])) return false;
+        sol[i] = sum / R[i][i];
+        if (!finite_complex(sol[i])) return false;
+    }
+
+    for (int j = 0; j < N; ++j)
+    {
+        sol[j] /= col_scale[j];
+        if (!finite_complex(sol[j])) return false;
+    }
+    return true;
+}
+}  // namespace
+
+AnalyContTwoPole::AnalyContTwoPole(const std::vector<cplxdb> &xs,
+                                   const std::vector<cplxdb> &data,
+                                   int n_iter, double weight_scale)
+{
+    const int n_data = static_cast<int>(xs.size());
+    if (n_data < 4 || xs.size() != data.size())
+        throw std::invalid_argument("Two-pole rational fit requires at least 4 matching data points");
+    for (int i = 0; i < n_data; ++i)
+    {
+        if (!finite_complex(xs[i]) || !finite_complex(data[i]))
+            throw std::invalid_argument("Two-pole source data must be finite");
+    }
+    source_xs = xs;
+    source_data = data;
+
+    double data_scale = 0.0;
+    for (const auto &v : data) data_scale = std::max(data_scale, std::abs(v));
+    if (data_scale <= std::numeric_limits<double>::min())
+    {
+        p0 = p1 = q1 = q2 = {0.0, 0.0};
+        return;
+    }
+
+    std::vector<cplxdb> f_hat(n_data);
+    std::vector<double> wt(n_data);
+    for (int i = 0; i < n_data; ++i)
+    {
+        f_hat[i] = data[i] / data_scale;
+        wt[i] = 1.0 / (1.0 + weight_scale * std::abs(xs[i].imag()));
+    }
+
+    std::vector<cplxdb> q_val(n_data, {1.0, 0.0});
+    std::vector<std::array<cplxdb, 4>> rows(n_data);
+    std::vector<cplxdb> rhs(n_data);
+    std::array<cplxdb, 4> best_sol{{f_hat[0], {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}};
+    bool has_valid = false;
+
+    const int iters = std::max(1, n_iter);
+    for (int it = 0; it < iters; ++it)
+    {
+        for (int i = 0; i < n_data; ++i)
+        {
+            const double scale = wt[i] / std::max(std::abs(q_val[i]), 1.0e-6);
+            const cplxdb z = xs[i];
+            const cplxdb f = f_hat[i];
+            const cplxdb z2 = z * z;
+            rows[i][0] = {scale, 0.0};
+            rows[i][1] = scale * z;
+            rows[i][2] = -scale * f * z;
+            rows[i][3] = -scale * f * z2;
+            rhs[i] = scale * f;
+        }
+        std::array<cplxdb, 4> sol{};
+        if (!solve_complex_lstsq<4>(rows, rhs, sol, 1.0e-14)) break;
+        best_sol = sol;
+        has_valid = true;
+        for (int i = 0; i < n_data; ++i)
+        {
+            const cplxdb z = xs[i];
+            q_val[i] = cplxdb{1.0, 0.0} + sol[2] * z + sol[3] * (z * z);
+        }
+    }
+
+    // Exact 1-pole or constant channels have rank < 4 in the 2-pole basis;
+    // fall back to a 1-pole Sanathanan-Koerner fit and then a weighted constant.
+    if (!has_valid)
+    {
+        std::fill(q_val.begin(), q_val.end(), cplxdb{1.0, 0.0});
+        std::vector<std::array<cplxdb, 2>> rows_1p(n_data);
+        std::array<cplxdb, 2> best_1p{{f_hat[0], {0.0, 0.0}}};
+        bool has_1p = false;
+        for (int it = 0; it < iters; ++it)
+        {
+            for (int i = 0; i < n_data; ++i)
+            {
+                const double scale = wt[i] / std::max(std::abs(q_val[i]), 1.0e-6);
+                const cplxdb z = xs[i];
+                const cplxdb f = f_hat[i];
+                rows_1p[i][0] = {scale, 0.0};
+                rows_1p[i][1] = -scale * f * z;
+                rhs[i] = scale * f;
+            }
+            std::array<cplxdb, 2> sol{};
+            if (!solve_complex_lstsq<2>(rows_1p, rhs, sol, 1.0e-14)) break;
+            best_1p = sol;
+            has_1p = true;
+            for (int i = 0; i < n_data; ++i)
+                q_val[i] = cplxdb{1.0, 0.0} + sol[1] * xs[i];
+        }
+        if (has_1p)
+        {
+            best_sol = {best_1p[0], {0.0, 0.0}, best_1p[1], {0.0, 0.0}};
+            has_valid = true;
+        }
+        else
+        {
+            double wsum = 0.0;
+            cplxdb fsum{0.0, 0.0};
+            for (int i = 0; i < n_data; ++i)
+            {
+                const double w2 = wt[i] * wt[i];
+                wsum += w2;
+                fsum += w2 * f_hat[i];
+            }
+            best_sol = {wsum > 0.0 ? (fsum / wsum) : cplxdb{0.0, 0.0},
+                        {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+            has_valid = true;
+        }
+    }
+
+    p0 = data_scale * best_sol[0];
+    p1 = data_scale * best_sol[1];
+    q1 = best_sol[2];
+    q2 = best_sol[3];
+}
+
+cplxdb AnalyContTwoPole::get(const cplxdb &x) const
+{
+    const cplxdb num = p0 + p1 * x;
+    const cplxdb den = cplxdb{1.0, 0.0} + q1 * x + q2 * (x * x);
+    if (!finite_complex(den) || std::abs(den) < 1.0e-30)
+        throw AnalyContError("Two-pole rational denominator is numerically singular");
+    const cplxdb val = num / den;
+    if (!finite_complex(val))
+        throw AnalyContError("Two-pole rational evaluation produced non-finite value");
+    return val;
+}
+
+cplxdb AnalyContTwoPole::get_derivative(const cplxdb &x) const
+{
+    const cplxdb num = p0 + p1 * x;
+    const cplxdb den = cplxdb{1.0, 0.0} + q1 * x + q2 * (x * x);
+    if (!finite_complex(den) || std::abs(den) < 1.0e-30)
+        throw AnalyContError("Two-pole rational denominator is numerically singular");
+    const cplxdb dnum = p1;
+    const cplxdb dden = q1 + 2.0 * q2 * x;
+    const cplxdb deriv = (dnum * den - num * dden) / (den * den);
+    if (!finite_complex(deriv))
+        throw AnalyContError("Two-pole rational derivative produced non-finite value");
+    return deriv;
+}
+
+namespace
+{
 bool solve_linear_system(std::vector<std::vector<cplxdb>> a, std::vector<cplxdb> b,
                          std::vector<cplxdb> &x)
 {
@@ -1043,6 +1273,30 @@ void report_analycont_failure(const char *context, int spin, int kpoint, int sta
                     << " for spin " << spin + 1 << " kpoint " << kpoint + 1
                     << " state " << state + 1 << ": " << error.what() << std::endl;
     dump_analycont_source_data(global::ofs_myid, xs, data, context, spin, kpoint, state);
+}
+
+std::unique_ptr<AnalyCont> make_matsubara_analycont(
+    LibrpaAnalyContMethod method, int n_params, const std::vector<cplxdb> &xs,
+    const std::vector<cplxdb> &data, double energy_offset_ha, double ridge_lambda,
+    double ridge_denominator_weight, double aaa_tolerance)
+{
+    if (xs.size() != data.size() || xs.empty() || !std::isfinite(energy_offset_ha))
+        throw std::invalid_argument("Invalid Matsubara continuation data");
+    if (method == LIBRPA_ANACON_PADE && n_params < 0 && xs.size() >= 4)
+        return std::make_unique<AnalyContTwoPole>(xs, data);
+
+    // Keep the low-frequency samples and trim only the far Matsubara tail.
+    // The grid supplier guarantees increasing positive frequencies.
+    const double cutoff = std::max(20.0, 10.0 * std::abs(energy_offset_ha));
+    std::size_t keep = xs.size();
+    const std::size_t minimum = std::max(16, n_params);
+    while (keep > minimum && std::abs(xs[keep - 1].imag()) > cutoff) --keep;
+    if (keep < xs.size())
+        return make_analycont(method, n_params, {xs.begin(), xs.begin() + keep},
+                              {data.begin(), data.begin() + keep}, ridge_lambda,
+                              ridge_denominator_weight, aaa_tolerance);
+    return make_analycont(method, n_params, xs, data, ridge_lambda,
+                          ridge_denominator_weight, aaa_tolerance);
 }
 
 std::unique_ptr<AnalyCont> make_analycont(LibrpaAnalyContMethod method, int n_params,

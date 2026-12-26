@@ -68,7 +68,8 @@ HamiltonianCutMode hamiltonian_cut_mode_from_int(const int mode)
 }
 
 int active_band_count(const MeanField& live, int spin, int kpoint,
-                      const HamiltonianCutOptions& options)
+                      const HamiltonianCutOptions& options,
+                      const Matz* reference_hamiltonian)
 {
     validate_options(options);
     const int dimension = live.get_n_bands();
@@ -77,6 +78,8 @@ int active_band_count(const MeanField& live, int spin, int kpoint,
     if (options.mode == HamiltonianCutMode::Uncut) return dimension;
     if (!std::isfinite(live.get_efermi()))
         throw std::invalid_argument("QSGW Hamiltonian cut Fermi energy is non-finite");
+    if (reference_hamiltonian != nullptr)
+        validate_matrix(*reference_hamiltonian, dimension, "reference");
     int occupied = 0;
     for (int band = 0; band < dimension; ++band)
     {
@@ -85,7 +88,31 @@ int active_band_count(const MeanField& live, int spin, int kpoint,
             throw std::invalid_argument("QSGW Hamiltonian cut eigenvalue is non-finite");
         if (energy < live.get_efermi()) ++occupied;
     }
-    const int active = occupied + std::min(dimension - occupied, options.unoccupied_keep);
+    int active = occupied + std::min(dimension - occupied, options.unoccupied_keep);
+    if (live.get_fermi_dirac_reference().enabled)
+    {
+        // Close the thermal window over both near-degenerate live shells and
+        // initial reference multiplets so the fixed-frame cut preserves symmetry
+        // across outer iterations when live and reference level orderings shift.
+        const auto& levels = live.get_eigenvals()[spin];
+        constexpr double shell_tolerance_ha = 1.0e-4;
+        while (active > 0 && active < dimension)
+        {
+            while (active < dimension &&
+                   std::abs(levels(kpoint, active) - levels(kpoint, active - 1)) <=
+                       shell_tolerance_ha)
+                ++active;
+            if (reference_hamiltonian == nullptr || active >= dimension) break;
+            int extended = active;
+            for (int i = 0; i < active; ++i)
+                for (int j = active; j < dimension; ++j)
+                    if (same_level((*reference_hamiltonian)(i, i).real(),
+                                   (*reference_hamiltonian)(j, j).real()))
+                        extended = std::max(extended, j + 1);
+            if (extended <= active) break;
+            active = extended;
+        }
+    }
     if (options.spinor_pt && active % 2)
         throw std::invalid_argument("QSGW Hamiltonian cut would leave an unpaired PT state");
     return active;
@@ -138,10 +165,11 @@ SpinKMatrixMap apply_hamiltonian_cut(
             Matz cut = matrix.copy();
             if (options.mode != HamiltonianCutMode::Uncut)
             {
-                const int active_limit = active_band_count(live_meanfield, spin, kpoint, options);
+                const auto& h0 = reference_kpoint->second;
+                const int active_limit =
+                    active_band_count(live_meanfield, spin, kpoint, options, &h0);
                 // The cut is a projector in the initial KS frame. Its rank is
                 // determined by live occupations, its multiplets by the reference.
-                const auto& h0 = reference_kpoint->second;
                 for (int i = 0; i < active_limit; ++i)
                     for (int j = active_limit; j < dimension; ++j)
                         if (same_level(h0(i, i).real(), h0(j, j).real()))

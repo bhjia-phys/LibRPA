@@ -30,6 +30,7 @@ struct CorrelationPotentialSettings
     int n_params_anacon_resample = -1;
     std::vector<cplxdb> resample_imagfreqs;
     bool spinor_pt = false;
+    bool is_fd_matsubara = false;
     // Optional real scalar weights applied to the Hermitian part
     //   H(i omega_f) = 0.5 * (Sigma(i omega_f) + Sigma(i omega_f)^dagger)
     // for distinct-level off-diagonal blocks (a != b) in Mode B:

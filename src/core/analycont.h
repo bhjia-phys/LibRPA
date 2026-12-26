@@ -101,6 +101,25 @@ public:
     cplxdb get_derivative(const cplxdb &x) const override;
 };
 
+// Finite-temperature Matsubara two-pole rational least-squares continuation
+// using Sanathanan-Koerner iterations on all supplied frequency nodes:
+//   Sigma_c(z) = (p0 + p1 * z) / (1 + q1 * z + q2 * z^2)
+class AnalyContTwoPole : public AnalyCont
+{
+private:
+    cplxdb p0{0.0, 0.0};
+    cplxdb p1{0.0, 0.0};
+    cplxdb q1{0.0, 0.0};
+    cplxdb q2{0.0, 0.0};
+
+public:
+    AnalyContTwoPole(const std::vector<cplxdb> &xs, const std::vector<cplxdb> &data,
+                     int n_iter = 10, double weight_scale = 2.0);
+
+    cplxdb get(const cplxdb &x) const override;
+    cplxdb get_derivative(const cplxdb &x) const override;
+};
+
 class AnalyContAAA : public AnalyCont
 {
 private:
@@ -156,6 +175,12 @@ std::unique_ptr<AnalyCont> make_analycont(LibrpaAnalyContMethod method, int n_pa
                                           double ridge_lambda = 1.0e-12,
                                           double ridge_denominator_weight = 10.0,
                                           double aaa_tolerance = 1.0e-13);
+
+// Shared thermal continuation for diagonal QP equations and static matrix channels.
+std::unique_ptr<AnalyCont> make_matsubara_analycont(
+    LibrpaAnalyContMethod method, int n_params, const std::vector<cplxdb> &xs,
+    const std::vector<cplxdb> &data, double energy_offset_ha, double ridge_lambda,
+    double ridge_denominator_weight, double aaa_tolerance);
 
 /*!
  * @brief get the spectral function from Pade approximant, based on diagonal approximation

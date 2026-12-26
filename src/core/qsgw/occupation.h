@@ -14,6 +14,7 @@ struct OccupationSettings
     double temperature_kelvin = 0.0;
     double degeneracy_tolerance_ha = 1.0e-10;
     double electron_tolerance = 1.0e-12;
+    double kbt_ha = 0.0;
 };
 
 struct OccupationResult
@@ -25,6 +26,9 @@ struct OccupationResult
     double gap = 0.0;
     bool metallic = false;
 };
+
+// The path borrows the mesh chemical potential and contributes no charge.
+void update_qsgw_band_occupations(MeanField& band, const MeanField& mesh);
 
 double physical_electron_count(
     const MeanField& meanfield,

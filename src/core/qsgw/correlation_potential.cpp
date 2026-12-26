@@ -112,6 +112,8 @@ void validate_contract(
                              "n_params_anacon");
     if (!settings.resample_imagfreqs.empty())
     {
+        if (settings.is_fd_matsubara)
+            throw std::invalid_argument("Thermal QSGW requires the supplied fermionic grid");
         validate_parameter_count(settings.n_params_anacon_resample,
                                  source_frequencies.size(),
                                  "n_params_anacon_resample");
@@ -202,10 +204,16 @@ double smooth_mode_b_weight(const double row_energy, const double column_energy,
 
 std::unique_ptr<AnalyCont> fit_channel(const std::vector<cplxdb>& source_points,
                                        const std::vector<cplxdb>& source_data,
-                                       const CorrelationPotentialSettings& settings)
+                                       const CorrelationPotentialSettings& settings,
+                                       const double target_energy_offset_ha)
 {
     if (settings.resample_imagfreqs.empty())
     {
+        if (settings.is_fd_matsubara)
+            return make_matsubara_analycont(
+                settings.anacon_method, settings.n_params_anacon, source_points, source_data,
+                target_energy_offset_ha, settings.anacon_ridge_lambda,
+                settings.anacon_ridge_den_weight, settings.anacon_aaa_tolerance);
         return make_analycont(settings.anacon_method, settings.n_params_anacon, source_points,
                               source_data, settings.anacon_ridge_lambda,
                               settings.anacon_ridge_den_weight, settings.anacon_aaa_tolerance);
@@ -235,7 +243,8 @@ std::unique_ptr<AnalyCont> fit_channel(const std::vector<cplxdb>& source_points,
 std::unique_ptr<AnalyCont> fit_element(const std::vector<cplxdb>& source_points,
                                        const std::vector<const Matz*>& source_matrices,
                                        const int row, const int column,
-                                       const CorrelationPotentialSettings& settings)
+                                       const CorrelationPotentialSettings& settings,
+                                       const double target_energy_offset_ha)
 {
     std::vector<cplxdb> source_data;
     source_data.reserve(source_matrices.size());
@@ -244,7 +253,7 @@ std::unique_ptr<AnalyCont> fit_element(const std::vector<cplxdb>& source_points,
         source_data.push_back((*matrix)(row, column));
     }
 
-    return fit_channel(source_points, source_data, settings);
+    return fit_channel(source_points, source_data, settings, target_energy_offset_ha);
 }
 
 cplxdb evaluate_element(const AnalyCont& pade, const double target_energy)
@@ -270,7 +279,8 @@ cplxdb inner(const Channel& left, const Channel& right)
 // Under an independent unitary change of each level, every sample transforms
 // by the same isometry X -> U^dagger X V. Orthogonalize the samples themselves
 // so scalar continuation only sees invariant Frobenius coordinates.
-std::vector<Channel> block_basis(const std::vector<Channel>& samples)
+std::vector<Channel> block_basis(const std::vector<Channel>& samples,
+                                 const double noise_floor = 0.0)
 {
     double scale = 0;
     for (const auto& x : samples)
@@ -280,6 +290,7 @@ std::vector<Channel> block_basis(const std::vector<Channel>& samples)
             throw std::runtime_error("QSGW block norm overflow");
         scale = std::max(scale, norm);
     }
+    const double cutoff = std::max(64 * std::numeric_limits<double>::epsilon() * scale, noise_floor);
     std::vector<Channel> basis;
     for (auto x : samples)
     {
@@ -290,7 +301,7 @@ std::vector<Channel> block_basis(const std::vector<Channel>& samples)
                 for (std::size_t i = 0; i < x.size(); ++i) x[i] -= q[i] * alpha;
             }
         const double norm = std::sqrt(inner(x, x).real());
-        if (norm <= 64 * std::numeric_limits<double>::epsilon() * scale) continue;
+        if (norm <= cutoff) continue;
         for (auto& value : x) value /= norm;
         basis.push_back(std::move(x));
         if (basis.size() == samples.front().size()) break;
@@ -314,7 +325,8 @@ std::vector<Channel> block_basis(const std::vector<Channel>& samples)
 
 Channel continue_block(const Level& rows, const Level& cols,
                        const std::vector<cplxdb>& points, const std::vector<const Matz*>& matrices,
-                       double left, double right, const CorrelationPotentialSettings& settings)
+                       double left, double right, const CorrelationPotentialSettings& settings,
+                       double noise_floor = 0.0)
 {
     const auto size = rows.size() * cols.size();
     std::vector<Channel> samples(matrices.size(), Channel(size));
@@ -325,10 +337,10 @@ Channel continue_block(const Level& rows, const Level& cols,
             for (int col : cols) samples[f][index++] = (*matrices[f])(row, col);
     }
     Channel result(size), data(points.size());
-    for (const auto& q : block_basis(samples))
+    for (const auto& q : block_basis(samples, noise_floor))
     {
         for (std::size_t f = 0; f < points.size(); ++f) data[f] = inner(q, samples[f]);
-        const auto fit = fit_channel(points, data, settings);
+        const auto fit = fit_channel(points, data, settings, std::max(std::abs(left), std::abs(right)));
         auto value = evaluate_element(*fit, left);
         if (left != right) value = 0.5 * (value + evaluate_element(*fit, right));
         for (std::size_t i = 0; i < size; ++i) result[i] += value * q[i];
@@ -342,7 +354,8 @@ Channel continue_block(const Level& rows, const Level& cols,
 void fill_multiplets(Matz& result, const std::vector<Level>& levels,
                      const std::vector<double>& energies, const std::vector<cplxdb>& points,
                      const std::vector<const Matz*>& matrices,
-                     const CorrelationPotentialSettings& settings)
+                     const CorrelationPotentialSettings& settings,
+                     const double offdiag_noise_floor)
 {
     const bool use_linear_zero =
         settings.mode == CorrelationPotentialMode::ModeB &&
@@ -402,9 +415,11 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
             const bool at_zero = a != b && settings.mode == CorrelationPotentialMode::ModeB;
             const double left = at_zero ? 0.0 : energies[rows.front()];
             const double right = at_zero ? 0.0 : energies[cols.front()];
-            const auto forward = continue_block(rows, cols, points, matrices, left, right, settings);
+            const double floor = a == b ? 0.0 : offdiag_noise_floor;
+            const auto forward =
+                continue_block(rows, cols, points, matrices, left, right, settings, floor);
             const auto reverse = a == b ? forward :
-                continue_block(cols, rows, points, matrices, left, right, settings);
+                continue_block(cols, rows, points, matrices, left, right, settings, floor);
             const double blend =
                 at_zero ? smooth_mode_b_weight(energies[rows.front()], energies[cols.front()],
                                                settings)
@@ -415,9 +430,9 @@ void fill_multiplets(Matz& result, const std::vector<Level>& levels,
             {
                 const double mean_e = 0.5 * (energies[rows.front()] + energies[cols.front()]);
                 forward_mean =
-                    continue_block(rows, cols, points, matrices, mean_e, mean_e, settings);
+                    continue_block(rows, cols, points, matrices, mean_e, mean_e, settings, floor);
                 reverse_mean =
-                    continue_block(cols, rows, points, matrices, mean_e, mean_e, settings);
+                    continue_block(cols, rows, points, matrices, mean_e, mean_e, settings, floor);
             }
             for (std::size_t i = 0; i < rows.size(); ++i)
                 for (std::size_t j = 0; j < cols.size(); ++j)
@@ -582,14 +597,17 @@ void staticize_active_block(Matz& result, int active, const std::vector<Level>& 
     }
     const double offdiag_noise_floor =
         64.0 * std::numeric_limits<double>::epsilon() * active_matrix_scale;
+
     if (levels.size() < static_cast<std::size_t>(active))
-        fill_multiplets(result, levels, energies, source_points, source_matrices, settings);
+        fill_multiplets(result, levels, energies, source_points, source_matrices, settings,
+                        offdiag_noise_floor);
 
     for (int row = 0; row < active; ++row)
     {
         if (multiple[row]) continue;
         const double row_energy = energies[row];
-        const auto diagonal_pade = fit_element(source_points, source_matrices, row, row, settings);
+        const auto diagonal_pade =
+            fit_element(source_points, source_matrices, row, row, settings, std::abs(row_energy));
         const cplxdb diagonal = evaluate_element(*diagonal_pade, row_energy);
         result(row, row) = 0.5 * (diagonal + std::conj(diagonal));
 
@@ -624,11 +642,13 @@ void staticize_active_block(Matz& result, int active, const std::vector<Level>& 
                 cplxdb value = v_zero;
                 if (blend > 0.0)
                 {
-                    const auto forward_pade =
-                        fit_element(source_points, source_matrices, row, column, settings);
-                    const auto reverse_pade =
-                        fit_element(source_points, source_matrices, column, row, settings);
                     const double mean_energy = 0.5 * (row_energy + column_energy);
+                    const auto forward_pade = fit_element(
+                        source_points, source_matrices, row, column, settings,
+                        std::abs(mean_energy));
+                    const auto reverse_pade = fit_element(
+                        source_points, source_matrices, column, row, settings,
+                        std::abs(mean_energy));
                     const cplxdb v_mean =
                         0.5 * (evaluate_element(*forward_pade, mean_energy) +
                                std::conj(evaluate_element(*reverse_pade, mean_energy)));
@@ -641,12 +661,16 @@ void staticize_active_block(Matz& result, int active, const std::vector<Level>& 
                 result(column, row) = std::conj(value);
                 continue;
             }
+            const double offdiag_offset =
+                settings.mode == CorrelationPotentialMode::ModeB
+                    ? 0.0
+                    : std::max(std::abs(row_energy), std::abs(column_energy));
             // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
             // Reuse each fit only at the energies required by the static potential.
             const auto forward_pade =
-                fit_element(source_points, source_matrices, row, column, settings);
+                fit_element(source_points, source_matrices, row, column, settings, offdiag_offset);
             const auto reverse_pade =
-                fit_element(source_points, source_matrices, column, row, settings);
+                fit_element(source_points, source_matrices, column, row, settings, offdiag_offset);
             if (settings.mode == CorrelationPotentialMode::ModeB)
             {
                 const cplxdb v_zero = 0.5 * (evaluate_element(*forward_pade, 0.0) +
@@ -654,9 +678,23 @@ void staticize_active_block(Matz& result, int active, const std::vector<Level>& 
                 if (blend > 0.0)
                 {
                     const double mean_energy = 0.5 * (row_energy + column_energy);
-                    const cplxdb v_mean =
-                        0.5 * (evaluate_element(*forward_pade, mean_energy) +
-                               std::conj(evaluate_element(*reverse_pade, mean_energy)));
+                    cplxdb v_mean;
+                    if (settings.is_fd_matsubara)
+                    {
+                        const auto forward_mean_pade = fit_element(
+                            source_points, source_matrices, row, column, settings,
+                            std::abs(mean_energy));
+                        const auto reverse_mean_pade = fit_element(
+                            source_points, source_matrices, column, row, settings,
+                            std::abs(mean_energy));
+                        v_mean = 0.5 * (evaluate_element(*forward_mean_pade, mean_energy) +
+                                        std::conj(evaluate_element(*reverse_mean_pade, mean_energy)));
+                    }
+                    else
+                    {
+                        v_mean = 0.5 * (evaluate_element(*forward_pade, mean_energy) +
+                                        std::conj(evaluate_element(*reverse_pade, mean_energy)));
+                    }
                     result(row, column) = blend * v_mean + (1.0 - blend) * v_zero;
                 }
                 else

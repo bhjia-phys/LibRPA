@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 #include "../utils/constants.h"
+#include "../utils/error.h"
 #include "../io/global_io.h"
 #include "../math/utils_matrix_mpi.h"
 #include "../mpi/collective_stage.h"
@@ -82,7 +83,7 @@ static bool has_complete_symmetry_abf_ibz_coverage(
             const auto& q_blocks =
                 has_upper ? upper_iter->second.at(static_cast<atom_t>(atom_j))
                           : lower_iter->second.at(static_cast<atom_t>(atom_i));
-            for (const auto& q_ibz : pbc.klist)
+            for (const auto& q_ibz : pbc.klist_coul)
             {
                 if (find_matching_symmetry_qpoint(q_blocks, q_ibz) == q_blocks.end())
                 {
@@ -234,6 +235,55 @@ static std::set<std::pair<atom_t, atom_t>> build_symmetry_full_target_atom_pairs
     return target_atom_pairs;
 }
 
+/// @brief Select the grid-mapping entry that carries each k-star's representative q-point.
+///
+/// Both k-point forms reduce to the same output: one entry per k-star.  A reduced
+/// list already has that layout, so its mapping is used as it stands.  A full list
+/// repeats each star once per member, so the recorded representative is selected
+/// from the same builder that the chi0 and EXX restores use.
+std::vector<const librpa_int::SymmetryKStarGridMappingEntry*>
+select_symmetry_qstar_entries(
+    const librpa_int::SymmetryContext& ctx,
+    const PeriodicBoundaryData& pbc)
+{
+    std::vector<const librpa_int::SymmetryKStarGridMappingEntry*> star_entries;
+    if (librpa_int::classify_kpoint_input_form(ctx, pbc)
+        == librpa_int::KPointInputForm::Reduced)
+    {
+        star_entries.reserve(ctx.kstar_grid_mapping.size());
+        for (const auto& entry : ctx.kstar_grid_mapping)
+        {
+            star_entries.push_back(&entry);
+        }
+        return star_entries;
+    }
+
+    const auto representative_indices =
+        librpa_int::build_symmetry_full_grid_kstar_representative_indices(ctx, pbc.kfrac_list);
+    if (representative_indices.size() != ctx.kstars.size())
+    {
+        throw LIBRPA_RUNTIME_ERROR(
+            "Full-grid k-point input has no usable k-star representatives");
+    }
+    star_entries.reserve(ctx.kstars.size());
+    for (std::size_t istar = 0; istar != ctx.kstars.size(); ++istar)
+    {
+        const int iq_rep = representative_indices[istar];
+        const auto entry_iter = std::find_if(
+            ctx.kstar_grid_mapping.cbegin(), ctx.kstar_grid_mapping.cend(),
+            [istar, iq_rep](const librpa_int::SymmetryKStarGridMappingEntry& entry) {
+                return entry.star_list_index == static_cast<int>(istar) && entry.iq_ibz == iq_rep;
+            });
+        if (entry_iter == ctx.kstar_grid_mapping.cend())
+        {
+            throw LIBRPA_RUNTIME_ERROR(
+                "Full-grid k-point input is missing a representative in the k-star grid mapping");
+        }
+        star_entries.push_back(&(*entry_iter));
+    }
+    return star_entries;
+}
+
 static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
     const MpiCommHandler& comm_h,
     const SymmetryContext& ctx,
@@ -254,8 +304,10 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
         build_symmetry_full_target_atom_pairs(atom_nabf, return_ordered_atom_pair);
     SymmetryFFT restored(ctx, pbc, abf_layouts, atom_nabf, target_atom_pairs);
 
-    for (const auto& star_mapping : ctx.kstar_grid_mapping)
+    // A full SCF mesh can supply several k points per Coulomb representative.
+    for (const auto* entry : select_symmetry_qstar_entries(ctx, pbc))
     {
+        const auto& star_mapping = *entry;
         const auto q_ibz_internal = pbc.klist.at(static_cast<std::size_t>(star_mapping.iq_ibz));
         const auto q_ibz_frac = pbc.kfrac_list.at(static_cast<std::size_t>(star_mapping.iq_ibz));
         auto blocks_ibz = gather_symmetry_ibz_blocks_collective(
@@ -293,12 +345,13 @@ static bool can_use_symmetry_qstar_ft_vq(const SymmetryContext& ctx,
         || has_complete_symmetry_abf_ibz_coverage(coulmat_k, atom_nabf, pbc);
     return ctx.available
            && !ctx.kstars.empty()
-           && ctx.kstars.size() == pbc.kfrac_list.size()
-           && ctx.kstar_grid_mapping.size() == ctx.kstars.size()
+           && ctx.kstars.size() == pbc.klist_coul.size()
+           && ctx.kstar_grid_mapping.size() == pbc.kfrac_list.size()
            && ctx.count_kstar_members() == static_cast<std::size_t>(pbc.get_n_cells_bvk())
            && atom_nabf.size() == ctx.atom_to_type.size()
            && ctx.input_coord_frac.size() == atom_nabf.size()
-           && pbc.klist.size() < static_cast<std::size_t>(pbc.get_n_cells_bvk())
+           // SCF can cover the full grid while Coulomb matrices use only q representatives.
+           && pbc.klist_coul.size() < static_cast<std::size_t>(pbc.get_n_cells_bvk())
            && has_complete_or_distributed_coverage
            && !ctx.rspace_operations.empty();
 }

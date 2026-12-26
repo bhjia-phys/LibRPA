@@ -2,8 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Enabled HIP for scalar 3D finite-temperature G0W0 and QSGW with replicated
+  SCF states, LibRI GPU contractions and DDLA. In finite-temperature QSGW mode,
+  the optional Hamiltonian cut now closes both near-degenerate live shells and
+  initial reference multiplets.
+
 ### Breaking changes
 
+- Added `ntau` to `LibrpaOptions` for finite-temperature response grids.
+  Rebuild C, C++ and Fortran clients together. The new `fd_matsubara` mode
+  requires an explicit Fermi–Dirac reference. Thermal GW and QSGW also need
+  external GW transforms. Existing zero-temperature QSGW checkpoints keep
+  their layout.
 - QSGW Mode B staticization now defaults to `qsgw_static_basis = live_eigenbasis`
   (rotating imaginary-axis $\Sigma^c(i\omega)$ into the entering eigenstates
   before Mode B and rotating $V^c$ back to the reference basis) with smooth

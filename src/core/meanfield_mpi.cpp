@@ -54,6 +54,8 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
     SymmetryExpandedMeanField result{MeanField(spins, nk, bands, naos, components),
                                      std::vector<int>(nk, -1), std::vector<bool>(nk)};
     result.meanfield.get_efermi() = source.get_efermi();
+    if (source.get_fermi_dirac_reference().enabled)
+        result.meanfield.set_fermi_dirac_reference(source.get_fermi_dirac_reference());
     for (int ik = 0; ik < loaded; ++ik)
     {
         const auto &star = find_symmetry_kstar_for_ibz_kpoint(context, pbc.kfrac_list[ik]);
@@ -104,6 +106,8 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
                     // to physical f/N_full exactly once, retaining source f.
                     result.meanfield.get_weight()[spin](target, band) =
                         source.get_weight()[spin](ik, band) / (weight * nk);
+                    result.meanfield.get_unweighted_weight()[spin](target, band) =
+                        source.get_weight()[spin](ik, band) / weight;
                 }
             }
         }
@@ -897,7 +901,8 @@ static std::optional<std::array<int, 3>> local_mesh(
 // sum beat GEMM at 1, 4 and 7 threads, whereas 64x64 did not consistently.
 static void project_k_slice(const std::vector<Vector3_Order<double>> &ks,
                             const std::vector<int> &iks, const int *coordinates, int nr,
-                            const Matz &kmat, Matz &rmat, MAJOR layout)
+                            const Matz &kmat, Matz &rmat, MAJOR layout,
+                            const std::map<Vector3_Order<int>, std::vector<cplxdb>> &tetra_weights = {})
 {
     const int nk = static_cast<int>(iks.size());
     const bool interleaved = layout == MAJOR::ROW;
@@ -908,7 +913,7 @@ static void project_k_slice(const std::vector<Vector3_Order<double>> &ks,
         return;
     }
     const std::size_t pairs = iks.size() * nr;
-    if (pairs >= 32 * ks.size())
+    if (tetra_weights.empty() && pairs >= 32 * ks.size())
     {
         if (const std::optional<std::array<int, 3>> period = SpatialFFT::mesh_period(ks))
         {
@@ -945,6 +950,13 @@ static void project_k_slice(const std::vector<Vector3_Order<double>> &ks,
     for (int ir = 0; ir < nr; ++ir)
     {
         const int *r = coordinates + 3 * ir;
+        if (!tetra_weights.empty())
+        {
+            const auto &weights = tetra_weights.at({r[0], r[1], r[2]});
+            for (int ik = 0; ik < nk; ++ik)
+                phases(ik, ir) = weights[iks[ik]] * static_cast<double>(ks.size());
+            continue;
+        }
         for (int ik = 0; ik < nk; ++ik)
         {
             const Vector3_Order<double> &k = ks[iks[ik]];
@@ -1077,6 +1089,18 @@ std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> get_gf_cplx_imagti
         return mf.get_gf_cplx_imagtimes_Rs(ispin, ispinor_bra, ispinor_ket, kfrac_list,
                                            imagtimes, Rs, band_mask);
 
+    // Each rank projects its local k slice for every destination rank.
+    std::map<Vector3_Order<int>, std::vector<cplxdb>> tetra_weights;
+    if (mf.get_fermi_dirac_reference().enabled && tetrahedron_source_g_requested())
+        for (int pid = 0; pid < comm_h.nprocs; ++pid)
+            for (int iR = 0; iR < n_Rs_all[pid]; ++iR)
+            {
+                const auto r = Rs_all.data() + (pid * nR_max + iR) * 3;
+                const Vector3_Order<int> R{r[0], r[1], r[2]};
+                if (!tetra_weights.count(R))
+                    tetra_weights.emplace(R, build_tetrahedron_fourier_weights(kfrac_list, R));
+            }
+
     Matz kmat(size, nk_local, MAJOR::COL);
     Matz rmat(size, nR_max, MAJOR::COL);
 
@@ -1099,7 +1123,7 @@ std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> get_gf_cplx_imagti
 
             if (nR_this < 1) continue;
             project_k_slice(kfrac_list, iks_local, Rs_all.data() + pid * nR_max * 3,
-                            nR_this, kmat, rmat, MAJOR::COL);
+                            nR_this, kmat, rmat, MAJOR::COL, tetra_weights);
             if (comm_h.myid == pid)
             {
                 MPI_Reduce(MPI_IN_PLACE, rmat.ptr(), count, mpi_datatype<cplxdb>::value, MPI_SUM, pid, comm_h.comm);
@@ -1215,7 +1239,7 @@ std::map<Vector3_Order<int>, Matz> get_dmat_cplx_Rs_kblacs_para(
     Matz kmat;
     if (!fft) kmat.resize(nk_local, n_elem, MAJOR::COL);
 
-    const double occ_thres = 1e-4 / n_kpoints;
+    const double occ_thres = mf.density_weight_cutoff();
     const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     for (int ik_local = 0; ik_local != nk_local; ++ik_local)
     {
@@ -1426,7 +1450,7 @@ std::map<Vector3_Order<int>, Matz> get_symmetry_restored_dmat_cplx_Rs_kblacs_par
     if (nk_sum != n_kpoints)
         throw LIBRPA_RUNTIME_ERROR("k-point BLACS context has inconsistent k-point distribution");
 
-    const double occ_thres = 1e-4 / n_kpoints;
+    const double occ_thres = mf.density_weight_cutoff();
     const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     const auto member_kfrac_targets =
         build_symmetry_kstar_member_kfrac_targets(symmetry_context, pbc);
@@ -2033,7 +2057,6 @@ static std::map<double, std::map<Vector3_Order<int>, matrix_m<TOut>>> gf_kblacs_
     };
     global::profiler.stop("gf_workspace_init");
 
-    const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     std::vector<double> scales(n_states);
     std::vector<double> wfc_col_scale(desc_wfc.n_loc(), 0.0);
     for (const auto tau: imagtimes)
@@ -2070,11 +2093,10 @@ static std::map<double, std::map<Vector3_Order<int>, matrix_m<TOut>>> gf_kblacs_
 #pragma omp parallel for schedule(static) if (n_states > 64)
             for (int ib = 0; ib != n_states; ++ib)
             {
-                const double wg_occ = mf.get_weight()[ispin](ik, ib) * scale_spin;
-                const double prefac = gf_imagtime_weight(tau, wg_occ, 1.0 / n_kpoints);
-                double scale = -tau * (mf.get_eigenvals()[ispin](ik, ib) - mf.get_efermi());
-                if (scale > 0.0) scale = 0.0;
-                scales[ib] = !band_mask.empty() && !band_mask[ib] ? 0.0 : std::exp(scale) * prefac;
+                scales[ib] = !band_mask.empty() && !band_mask[ib]
+                    ? 0.0
+                    : mf.green_spectral_amplitude(
+                          ispin, ik, ib, tau, 1.0 / static_cast<double>(n_kpoints));
             }
 
             const int wfc_m_loc = desc_wfc.m_loc();
@@ -2504,7 +2526,6 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
     if (nk_sum != n_kpoints)
         throw LIBRPA_RUNTIME_ERROR("k-point BLACS context has inconsistent k-point distribution");
 
-    const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     const double full_k_count =
         static_cast<double>(symmetry_context.count_kstar_members());
     if (full_k_count <= 0.0)
@@ -2554,11 +2575,9 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
 #pragma omp parallel for schedule(static) if (n_states > 64)
                 for (int ib = 0; ib != n_states; ++ib)
                 {
-                    const double wg_occ = mf.get_weight()[ispin](ik, ib) * scale_spin;
-                    const double prefac = gf_imagtime_weight(tau, wg_occ, kpoint_weight);
-                    double scale = -tau * (mf.get_eigenvals()[ispin](ik, ib) - mf.get_efermi());
-                    if (scale > 0.0) scale = 0.0;
-                    scales[ib] = !band_mask.empty() && !band_mask[ib] ? 0.0 : std::exp(scale) * prefac;
+                    scales[ib] = !band_mask.empty() && !band_mask[ib]
+                        ? 0.0
+                        : mf.green_spectral_amplitude(ispin, ik, ib, tau, kpoint_weight);
                 }
 
                 scaled_wfc_ket = C_ZERO;
@@ -2924,7 +2943,6 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
     if (nk_sum != n_kpoints)
         throw LIBRPA_RUNTIME_ERROR("k-point BLACS context has inconsistent k-point distribution");
 
-    const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     const double full_k_count =
         static_cast<double>(symmetry_context.count_kstar_members());
     if (full_k_count <= 0.0)
@@ -2972,11 +2990,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
 #pragma omp parallel for schedule(static) if (n_states > 64)
                 for (int ib = 0; ib != n_states; ++ib)
                 {
-                    const double wg_occ = mf.get_weight()[ispin](ik, ib) * scale_spin;
-                    const double prefac = gf_imagtime_weight(tau, wg_occ, kpoint_weight);
-                    double scale = -tau * (mf.get_eigenvals()[ispin](ik, ib) - mf.get_efermi());
-                    if (scale > 0.0) scale = 0.0;
-                    scales[ib] = std::exp(scale) * prefac;
+                    scales[ib] = mf.green_spectral_amplitude(ispin, ik, ib, tau, kpoint_weight);
                 }
 
                 // Four source blocks G^{ab}(k_ibz, tau), zero-filled when a
@@ -3303,7 +3317,7 @@ get_symmetry_restored_dmat_cplx_Rs_kblacs_para_spinor(
     if (nk_sum != n_kpoints)
         throw LIBRPA_RUNTIME_ERROR("k-point BLACS context has inconsistent k-point distribution");
 
-    const double occ_thres = 1e-4 / n_kpoints;
+    const double occ_thres = mf.density_weight_cutoff();
     const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     const auto member_kfrac_targets =
         build_symmetry_kstar_member_kfrac_targets(symmetry_context, pbc);

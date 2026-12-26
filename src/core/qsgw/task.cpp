@@ -410,6 +410,7 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
                                      const LibrpaOptions& options,
                                      const librpa_int::qsgw::HamiltonianCutOptions* cut,
                                      bool spinor_pt,
+                                     const SpinKMatrixMap* reference_hamiltonian = nullptr,
                                      const std::vector<double>& offdiag_zero_weights = {},
                                      const SpinKMatrixMap* live_rotation = nullptr,
                                      double smooth_degeneracy_width_ha = 0.0)
@@ -426,6 +427,7 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
     settings.n_params_anacon_resample = options.n_params_anacon_resample < 0
                                             ? options.n_params_anacon
                                             : options.n_params_anacon_resample;
+    settings.is_fd_matsubara = options.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA;
     settings.offdiag_zero_weights = offdiag_zero_weights;
     settings.smooth_degeneracy_width_ha = smooth_degeneracy_width_ha;
     if (options.use_symmetry_exx == LIBRPA_SWITCH_ON ||
@@ -447,7 +449,9 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
         {
             try
             {
-                const int active = cut ? active_band_count(live, spin, kpoint, *cut)
+                const Matz* ref_block =
+                    reference_hamiltonian ? &reference_hamiltonian->at(spin).at(kpoint) : nullptr;
+                const int active = cut ? active_band_count(live, spin, kpoint, *cut, ref_block)
                                        : live.get_n_bands();
                 blocks[kpoint] =
                     live_rotation
@@ -479,7 +483,8 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
                          const SpinKMatrixMap& rotation, const SpinKMatrixMap& entering_hamiltonian,
                          const SpinKMatrixMap& reference_hamiltonian, const SpinKMatrixMap& dft_vxc,
                          const SpinKMatrixMap* delta_hartree, const SpinKMatrixMap& exchange,
-                         const SigmaMatrixMap& sigma, const librpa_int::TFGrids& tfg,
+                         const SigmaMatrixMap& sigma, const std::vector<double>& frequencies,
+                         const librpa_int::TFGrids& tfg,
                          const std::vector<double>& kpoint_weights, const LibrpaOptions& options,
                          const TaskControls& controls,
                          const std::function<void(OutputKind, const std::string&, int, int)>& emit)
@@ -488,7 +493,6 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
     const int high = std::min(live.get_n_states(), controls.i_state_high);
     const int n = high - low, nk = live.get_n_kpoints(), ns = live.get_n_spins();
     if (n <= 0) return;
-    const auto frequencies = tfg.get_freq_nodes();
     std::vector<int> iks(nk);
     std::iota(iks.begin(), iks.end(), 0);
     std::vector<double> potential(ns * nk * n), exx(potential.size());
@@ -526,8 +530,8 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
     std::vector<double> real(potential.size()), imag(potential.size()), eqp(potential.size());
     std::vector<int> info(potential.size());
     gw_qp::solve_diagonal(live, tfg, options, diagonal, iks, nk, iks.data(), low, n,
-                                        potential.data(), exx.data(), real.data(), imag.data(),
-                                        eqp.data(), "QSGW entering-state G0W0", info.data());
+                          potential.data(), exx.data(), real.data(), imag.data(), eqp.data(),
+                          "QSGW entering-state G0W0", info.data(), &frequencies);
     for (int spin = 0; spin < ns; ++spin)
         for (int kpoint = 0; kpoint < nk; ++kpoint)
             for (int band = low; band < high; ++band)
@@ -908,6 +912,10 @@ void Task::prepare()
             throw LIBRPA_INVALID_ARGUMENT(
                 "QSGW fine-k optical refinement requires 3D dielectric "
                 "(use_2d_dielectric = false)");
+        if (dataset_->mf.get_fermi_dirac_reference().enabled)
+            throw LIBRPA_INVALID_ARGUMENT(
+                "QSGW fine-k optical refinement is only supported for zero-temperature gapped "
+                "states (finite-temperature metallic runs use the analytic intraband head/wing)");
     }
 
     const auto& dataset = dataset_;
@@ -1048,6 +1056,15 @@ void Task::run()
                           {
                               prepare_qsgw_symmetry_context(*dataset, opts);
                               validate_qsgw_reference(*dataset, compute_band, opts);
+                              const bool thermal = opts.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA;
+                              if (thermal != dataset->mf.get_fermi_dirac_reference().enabled)
+                                  throw LIBRPA_INVALID_ARGUMENT(
+                                      "QSGW requires fd_matsubara and an FD reference together");
+                              if (thermal && update_head && controls_.interband_velocity &&
+                                  controls_.qsgw_headwing_velocity != "current_hr")
+                                  throw LIBRPA_INVALID_ARGUMENT(
+                                      "Thermal QSGW requires intraband velocities; "
+                                      "use current_hr with matching native operators");
                               if (symmetrize_hamiltonian_)
                               {
                                   const bool any_symmetry = enabled(opts.use_symmetry_exx) ||
@@ -1144,7 +1161,7 @@ void Task::run()
     SpinKMatrixMap band_reference_hamiltonian;
     if (compute_band)
     {
-        dataset->mf_band.get_efermi() = reference.get_efermi();
+        update_qsgw_band_occupations(dataset->mf_band, reference);
         band_reference = dataset->mf_band;
         band_reference_hamiltonian = build_reference_hamiltonian(*band_reference);
     }
@@ -1200,6 +1217,20 @@ void Task::run()
     const auto hartree_remap = controls_.qsgw_update_hartree
         ? build_qsgw_band_bvk_remap(dataset->atoms, dataset->pbc, opts.option_bvk_remap)
         : AtomPairBvKRemap<atom_t>{};
+    const ThermalGWTransform* thermal_transform = nullptr;
+    if (reference.get_fermi_dirac_reference().enabled &&
+        (controls_.qsgw_checkpoint_file != "none" || controls_.qsgw_restart_file != "none"))
+    {
+        // Restart precedes build_sigma. Resolve the actual response grid here
+        // so both generated and externally supplied transforms can be checked.
+        collective_all_stage(dataset->comm_h, "QSGW thermal checkpoint grids", [&]
+        {
+            if (!dataset->thermal_transform)
+                throw LIBRPA_INVALID_ARGUMENT("Missing QSGW thermal GW transform");
+            thermal_transform = &dataset->thermal_transform();
+            dataset->initialize_tfgrids(opts);
+        });
+    }
     const CheckpointContext checkpoint_context{
         reference,
         band_reference ? &*band_reference : nullptr,
@@ -1225,6 +1256,7 @@ void Task::run()
         controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner,
         ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional,
         soc_sector_projection_requested(dataset->comm_h.comm),
+        thermal_transform, thermal_transform ? &dataset->tfg : nullptr,
         live_eigenbasis_staticization_,
         symmetrize_hamiltonian_,
         static_cast<int>(opts.gamma_cell_quad),
@@ -1744,8 +1776,9 @@ void Task::run()
                     live_velocity->hamiltonian.clear();
             }
             // Legacy option-4 head reused the first k-point occupation row.
-            // Preserve it only for the unchanged reference-entries map.
-            else if (controls_.qsgw_headwing_velocity == "reference")
+            // Preserve it only for the unchanged zero-temperature reference-entries map.
+            else if (controls_.qsgw_headwing_velocity == "reference" &&
+                     !dataset->mf.get_fermi_dirac_reference().enabled)
             {
                 ScopedLegacyHeadOccupations legacy_head_occupations(dataset->mf);
                 dataset->initialize_headwing(optical_opts, false);
@@ -1854,7 +1887,10 @@ void Task::run()
             dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
                 dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON, SigmaRetention::Full);
         }
-        const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
+        const std::vector<double> frequencies = dataset->p_g0w0->get_sigc_frequency_nodes();
+        // Apply the same thermal-grid checks even when QP diagnostics are off.
+        if (opts.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA)
+            gw_qp::make_gw_anacon_grid(opts, dataset->mf, dataset->tfg, frequencies);
         const SigmaMatrixMap sigma =
             collect_sigma_root(*dataset->p_g0w0, reference, frequencies, dataset->comm_h);
 
@@ -1896,7 +1932,7 @@ void Task::run()
                         entering_state == 0 ? reference_hamiltonian : current_hamiltonian,
                         reference_hamiltonian, dft_vxc,
                         controls_.qsgw_update_hartree ? &delta_hartree : nullptr, exchange, sigma,
-                        dataset->tfg, dataset->pbc.weight_k, opts, controls_, emit);
+                        frequencies, dataset->tfg, dataset->pbc.weight_k, opts, controls_, emit);
                     if (compute_band)
                         write_qsgw_qp_state(
                             qp_output, entering_state, iteration, "band", dataset->mf_band,
@@ -1905,7 +1941,8 @@ void Task::run()
                                                 : current_band_hamiltonian,
                             band_reference_hamiltonian, dft_vxc_band,
                             controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr,
-                            exchange_band, sigma_band, dataset->tfg, {}, opts, controls_, emit);
+                            exchange_band, sigma_band, frequencies, dataset->tfg, {}, opts,
+                            controls_, emit);
                     output_text(OutputKind::Quasiparticles, qp_output.str(), 0, 0, true);
                     qp_output.str("");
                 });
@@ -1945,7 +1982,8 @@ void Task::run()
                     apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
                 correlation =
                     build_correlation_map(
-                        dataset->mf, sigma, frequencies, opts, window, spinor_pt, offdiag_weights,
+                        dataset->mf, sigma, frequencies, opts, window, spinor_pt,
+                        &reference_hamiltonian, offdiag_weights,
                         live_eigenbasis_staticization_ ? &qp_rotation : nullptr,
                         smooth_degeneracy_ha);
                 if (!dump_kpair.empty())
@@ -1967,7 +2005,7 @@ void Task::run()
                     correlation_band =
                         build_correlation_map(
                             dataset->mf_band, sigma_band, frequencies, opts, window, spinor_pt,
-                            offdiag_weights,
+                            &band_reference_hamiltonian, offdiag_weights,
                             live_eigenbasis_staticization_ ? &qp_band_rotation : nullptr,
                             smooth_degeneracy_ha);
                 }
@@ -2281,7 +2319,7 @@ void Task::run()
             band_diagonalization = diagonalize_in_reference_basis(dataset->mf_band, *band_reference,
                                                                   mixed_band_hamiltonian,
                                                                   &dataset->comm_h);
-            dataset->mf_band.get_efermi() = occupations.chemical_potential;
+            update_qsgw_band_occupations(dataset->mf_band, dataset->mf);
             dataset->is_band_calc_done = true;
         }
         // Optional pre-check diagnostic dump for targeted k-points (root only, before check throws).

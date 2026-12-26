@@ -454,6 +454,107 @@ void test_selected_methods_against_rational_matrix()
             }
 }
 
+void test_matsubara_two_pole_staticization()
+{
+    MeanField mf(1, 1, 2, 2);
+    mf.get_efermi() = 0.02;
+    mf.get_eigenvals()[0](0, 0) = -0.08;
+    mf.get_eigenvals()[0](0, 1) = 0.22;
+    const auto exact = [](cplxdb z) { return 0.05 / (z + 0.7) + 0.04 / (z - 1.1); };
+    const cplxdb offdiag(0.2, 0.3);
+    std::vector<double> freqs;
+    std::map<double, Matz> sigma;
+    for (int n = 0; n < 6; ++n)
+    {
+        const double w = (2 * n + 1) * std::acos(-1.0) / 8.0;
+        freqs.push_back(w);
+        const auto value = exact({0, w});
+        Matz matrix(2, 2);
+        matrix(0, 0) = value;
+        matrix(0, 1) = offdiag * value;
+        matrix(1, 0) = std::conj(offdiag) * value;
+        matrix(1, 1) = 2.0 * value;
+        sigma.emplace(w, matrix);
+    }
+    CorrelationPotentialSettings settings;
+    settings.is_fd_matsubara = true;
+    for (const auto mode : {CorrelationPotentialMode::ModeA, CorrelationPotentialMode::ModeB})
+    {
+        settings.mode = mode;
+        const auto vc = build_qsgw_correlation_potential(mf, freqs, sigma, 0, 0, settings);
+        const auto offdiag_value = mode == CorrelationPotentialMode::ModeB
+                                       ? exact(0.0)
+                                       : 0.5 * (exact(-0.1) + exact(0.2));
+        assert_close(vc(0, 0), exact(-0.1), 1.0e-10);
+        assert_close(vc(1, 1), 2.0 * exact(0.2), 1.0e-10);
+        assert_close(vc(0, 1), offdiag * offdiag_value, 1.0e-10);
+        assert_close(vc(1, 0), std::conj(vc(0, 1)));
+    }
+
+    // In a degenerate block Mode B uses the common energy for all entries.
+    mf.get_eigenvals()[0](0, 1) = -0.08;
+    const auto block = build_qsgw_correlation_potential(mf, freqs, sigma, 0, 0, settings);
+    assert_close(block(0, 1), offdiag * exact(-0.1), 1.0e-10);
+
+    // Exact 1-pole, exact constant, and sparse roundoff channels must stay finite and accurate.
+    const auto points = make_imagfreqs(freqs);
+    const auto one_pole = [](cplxdb z) { return 0.05 / (z + 0.7); };
+    std::vector<cplxdb> d_one_pole, d_const, d_sparse;
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        d_one_pole.push_back(one_pole(points[i]));
+        d_const.push_back(cplxdb(0.03, -0.01));
+        d_sparse.push_back(i == 0 ? cplxdb(1.0e-19, -2.0e-19) : cplxdb(0.0, 0.0));
+    }
+    const librpa_int::AnalyContTwoPole fit_1p(points, d_one_pole);
+    assert_close(fit_1p.get(cplxdb(-0.1, 0.0)), one_pole(cplxdb(-0.1, 0.0)), 1.0e-12);
+    assert_close(fit_1p.get(cplxdb(0.0, 0.0)), one_pole(cplxdb(0.0, 0.0)), 1.0e-12);
+    const librpa_int::AnalyContTwoPole fit_const(points, d_const);
+    assert_close(fit_const.get(cplxdb(0.25, 0.0)), cplxdb(0.03, -0.01), 1.0e-12);
+    const librpa_int::AnalyContTwoPole fit_sparse(points, d_sparse);
+    assert(std::isfinite(fit_sparse.get(cplxdb(0.0, 0.0)).real()));
+    assert(std::isfinite(fit_sparse.get(cplxdb(0.0, 0.0)).imag()));
+
+    // Symmetry-forbidden off-diagonal elements with machine-epsilon roundoff (both singleton
+    // and degenerate-multiplet blocks) must evaluate to exact zero instead of fitting noise.
+    MeanField mf3(1, 1, 3, 3);
+    mf3.get_efermi() = 0.02;
+    mf3.get_eigenvals()[0](0, 0) = -0.08;
+    mf3.get_eigenvals()[0](0, 1) = 0.22;
+    mf3.get_eigenvals()[0](0, 2) = 0.22;
+    std::map<double, Matz> sigma3;
+    for (std::size_t idx = 0; idx < freqs.size(); ++idx)
+    {
+        const double w = freqs[idx];
+        const auto value = exact({0, w});
+        Matz m(3, 3);
+        m.zero_out();
+        m(0, 0) = value;
+        m(1, 1) = 2.0 * value;
+        m(2, 2) = 2.0 * value;
+        if (idx == 0)
+        {
+            m(0, 1) = cplxdb(1.0e-18, -0.5e-18);
+            m(1, 0) = cplxdb(1.0e-18, 0.5e-18);
+            m(0, 2) = cplxdb(-0.7e-18, 0.3e-18);
+            m(2, 0) = cplxdb(-0.7e-18, -0.3e-18);
+        }
+        sigma3.emplace(w, m);
+    }
+    const auto vc3 = build_qsgw_correlation_potential(mf3, freqs, sigma3, 0, 0, settings);
+    assert_close(vc3(0, 0), exact(-0.1), 1.0e-10);
+    assert_close(vc3(1, 1), 2.0 * exact(0.2), 1.0e-10);
+    assert_close(vc3(2, 2), 2.0 * exact(0.2), 1.0e-10);
+    assert(vc3(0, 1) == cplxdb(0.0, 0.0) && vc3(1, 0) == cplxdb(0.0, 0.0));
+    assert(vc3(0, 2) == cplxdb(0.0, 0.0) && vc3(2, 0) == cplxdb(0.0, 0.0));
+
+    // Singleton off-diagonal pair with sparse machine-epsilon roundoff also yields exact zero.
+    mf3.get_eigenvals()[0](0, 2) = 0.55;
+    const auto vc3_single = build_qsgw_correlation_potential(mf3, freqs, sigma3, 0, 0, settings);
+    assert(vc3_single(0, 1) == cplxdb(0.0, 0.0) && vc3_single(1, 0) == cplxdb(0.0, 0.0));
+    assert(vc3_single(0, 2) == cplxdb(0.0, 0.0) && vc3_single(2, 0) == cplxdb(0.0, 0.0));
+}
+
 void test_cut_avoids_unused_continuations()
 {
     MeanField mf(1, 1, 2, 1, 1);
@@ -794,6 +895,7 @@ void test_symmetry_multiplet_roundoff_covariance()
 
     CorrelationPotentialSettings sym_settings;
     sym_settings.mode = CorrelationPotentialMode::ModeB;
+    sym_settings.is_fd_matsubara = true;
     sym_settings.symmetry_degeneracy_tol_ha = 1.0e-8;
     const auto h = build_qsgw_correlation_potential(mf, w, sigma, 0, 0, sym_settings);
     const auto g = build_qsgw_correlation_potential(mf, w, rotated, 0, 0, sym_settings);
@@ -895,6 +997,7 @@ void test_live_eigenbasis_band_crossing_covariance()
 
     CorrelationPotentialSettings settings;
     settings.mode = CorrelationPotentialMode::ModeB;
+    settings.is_fd_matsubara = true;
     settings.symmetry_degeneracy_tol_ha = 1.0e-8;
 
     // Verify fixed-reference Mode B breaks E-doublet degeneracy under the crossing:
@@ -1201,6 +1304,7 @@ int main()
     test_smooth_mode_b_accidental_crossing_and_far_band_identity();
     test_cut_avoids_unused_continuations();
     test_selected_methods_against_rational_matrix();
+    test_matsubara_two_pole_staticization();
     test_ridge_selection_with_noisy_samples();
     test_mode_a_and_b_match_upstream_pade_without_qsgw_rounding();
     test_optional_resampling_matches_the_upstream_two_stage_pade();
