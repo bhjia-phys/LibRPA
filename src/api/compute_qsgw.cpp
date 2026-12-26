@@ -36,7 +36,7 @@ void validate_thermal_reference(const Dataset& ds)
     const auto& mf = ds.mf;
     const auto& fd = mf.get_fermi_dirac_reference();
     validate_fermi_dirac_chemical_potential(fd, mf.get_efermi());
-    if (fd.max_occupation_per_band != 2.0 / mf.get_n_spins() ||
+    if (fd.max_occupation_per_band != 2.0 / (mf.get_n_spins() * mf.get_n_spinor()) ||
         ds.pbc.weight_k.size() != static_cast<std::size_t>(mf.get_n_kpoints()))
         throw LIBRPA_INVALID_ARGUMENT("Thermal QSGW spin capacity or k-point count mismatch");
     for (int k = 0; k < mf.get_n_kpoints(); ++k)
@@ -274,11 +274,13 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                         "Thermal QSGW requires FD occupations and an external GW transform");
                 if (options->use_2d_dielectric == LIBRPA_SWITCH_ON ||
                     options->use_kpara_scf_eigvec == LIBRPA_SWITCH_ON ||
-                    ds->mf.get_n_spinor() != 1 ||
+                    (ds->mf.get_n_spinor() != 1 &&
+                     !(ds->mf.get_n_spinor() == 2 && ds->mf.get_n_spins() == 1)) ||
                     (options->parallel_routing != LIBRPA_ROUTING_AUTO &&
                      options->parallel_routing != LIBRPA_ROUTING_LIBRI))
                     throw LIBRPA_INVALID_ARGUMENT(
-                        "Thermal QSGW requires 3D, scalar spin, LibRI and replicated SCF states");
+                        "Thermal QSGW requires 3D, scalar or SOC (n_spins=1, n_spinor=2), LibRI "
+                        "and replicated SCF states");
                 if (options->use_gpu == LIBRPA_SWITCH_ON)
                 {
 #if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)

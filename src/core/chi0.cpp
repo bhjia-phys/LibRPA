@@ -2723,16 +2723,17 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     // omp_init_lock(&lock_chi0_fourier_cosine);
     // int count_gf = 0;
 #ifdef LIBRPA_USE_LIBGDLA
-    const bool check_soc_pair = n_soc == 2 && soc_tr::requested(comm_h.comm,
+    const bool check_soc_pair = n_soc == 2 && !finite_temperature && soc_tr::requested(comm_h.comm,
         !ordered && gdla_periodic_rpa && this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
         chi0_band_space_complete && band_mask.empty() && libri_threshold_G == 0);
 #ifdef LIBRPA_HAS_SOC_X_STARS
     soc_x::Reuse soc_x_plan;
     if constexpr (std::is_same_v<Tdata, std::complex<double>>)
-        soc_x_plan.prepare(comm_h.comm, n_soc == 2 && !ordered && gdla_periodic_rpa &&
-                          use_chi0_rspace_symmetry && this->is_mf_eigvec_k_distributed_ &&
-                          mf.get_n_spins() == 1 && chi0_band_space_complete &&
-                          band_mask.empty() && band_selection_.empty() && libri_threshold_G == 0,
+        soc_x_plan.prepare(comm_h.comm, n_soc == 2 && !ordered && !finite_temperature &&
+                          gdla_periodic_rpa && use_chi0_rspace_symmetry &&
+                          this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+                          chi0_band_space_complete && band_mask.empty() &&
+                          band_selection_.empty() && libri_threshold_G == 0,
                           symmetry_context, abf_Cs, atbasis_wfc, period_array, Cs.data_libri,
                           libri_threshold_C, global::ofs_myid);
 #endif
