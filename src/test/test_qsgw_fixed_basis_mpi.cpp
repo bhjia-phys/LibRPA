@@ -476,7 +476,7 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
     RefinedOpticsSettings s_adapt;
     s_adapt.base_factor = 2;
     s_adapt.refine_depth = 2;
-    s_adapt.refine_tol = 1.0e-3;
+    s_adapt.refine_tol = 1.0e-2;
     const auto r_adapt = evaluate_refined_qsgw_headwing(
         mf, hr_vec, ao_ops, pbc, &sym, basis_wfc, basis_aux, cs_dist_ptr, freqs, mpi_comm_global_h,
         test_wing, s_adapt);
