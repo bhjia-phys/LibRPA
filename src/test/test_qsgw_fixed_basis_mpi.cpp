@@ -299,38 +299,59 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
         return pbc;
     };
 
-    // 1-atom orthorhombic D2h + time-reversal symmetric 3D narrow-gap 2-band model:
-    //   H(k) = m(k) sigma_z + Delta_x(k) sigma_x
-    //   m(k) = delta0 + t0 * ((1 - cos 2pi kx) + (1 - cos 2pi ky) + 0.3*(1 - cos 2pi kz))
-    //   Delta_x(k) = w0 + wx*(1 - cos 2pi kx) + wy*(1 - cos 2pi ky) + wz*(1 - cos 2pi kz)
-    // Purely real symmetric & even in (kx, ky, kz) => H_{ab}(i omega) = 0 for a != b,
-    // and nontrivial v_a(k) ~ sin(2pi k_a) on a 3x3x3 native mesh.
+    // 1-atom orthorhombic D2h + time-reversal symmetric 4-band (s, px, py, pz) Kane model:
+    //   H_{ss}(k) = +delta0 + ts * ((1 - cos 2pi kx) + (1 - cos 2pi ky) + 0.5*(1 - cos 2pi kz))
+    //   H_{p_a p_a}(k) = -delta0 - tp * ((1 - cos 2pi kx) + (1 - cos 2pi ky) + 0.5*(1 - cos 2pi kz))
+    //   H_{s, p_a}(k) = i * tsp_a * sin(2pi k_a),  H_{p_a, s}(k) = -i * tsp_a * sin(2pi k_a)
+    // Exact D2h + T symmetry (purely diagonal head H_{ab} = 0 for a != b) with dipole-allowed
+    // nonzero interband velocity v_a(Gamma) != 0 and sharp narrow-gap optical peak at Gamma.
     const auto pbc = make_pbc({4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 6.0}, 3, 3, 3);
     const int nk = static_cast<int>(pbc.kfrac_list.size());
 
-    const double delta0 = 0.018;
-    const double t0 = 0.25;
-    const double w0 = 0.006;
-    const double wx = 0.14;
-    const double wy = 0.09;
-    const double wz = 0.05;
+    const double delta0 = 0.020;
+    const double ts = 0.30;
+    const double tp = 0.15;
+    const double tsp[3]{0.18, 0.15, 0.12};
 
+    auto make_zero4 = []()
+    {
+        Matz m(4, 4, MAJOR::ROW);
+        m.zero_out();
+        return m;
+    };
     LocalizedMatrix hr;
-    const double m0 = delta0 + 2.3 * t0;
-    const double dx0 = w0 + wx + wy + wz;
-    hr[{0, 0, 0}] = make_mat(m0, dx0, dx0, -m0);
-    hr[{1, 0, 0}] = make_mat(-0.5 * t0, -0.5 * wx, -0.5 * wx, 0.5 * t0);
-    hr[{-1, 0, 0}] = make_mat(-0.5 * t0, -0.5 * wx, -0.5 * wx, 0.5 * t0);
-    hr[{0, 1, 0}] = make_mat(-0.5 * t0, -0.5 * wy, -0.5 * wy, 0.5 * t0);
-    hr[{0, -1, 0}] = make_mat(-0.5 * t0, -0.5 * wy, -0.5 * wy, 0.5 * t0);
-    hr[{0, 0, 1}] = make_mat(-0.15 * t0, -0.5 * wz, -0.5 * wz, 0.15 * t0);
-    hr[{0, 0, -1}] = make_mat(-0.15 * t0, -0.5 * wz, -0.5 * wz, 0.15 * t0);
+    {
+        auto h0 = make_zero4();
+        h0(0, 0) = delta0 + 2.5 * ts;
+        for (int a = 0; a < 3; ++a) h0(1 + a, 1 + a) = -delta0 - 2.5 * tp;
+        hr[{0, 0, 0}] = std::move(h0);
+        const double axis_fac[3]{1.0, 1.0, 0.5};
+        const Vector3_Order<int> pos_r[3]{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        const Vector3_Order<int> neg_r[3]{{-1, 0, 0}, {0, -1, 0}, {0, 0, -1}};
+        for (int a = 0; a < 3; ++a)
+        {
+            auto hp = make_zero4();
+            auto hm = make_zero4();
+            hp(0, 0) = hm(0, 0) = -0.5 * ts * axis_fac[a];
+            for (int b = 0; b < 3; ++b) hp(1 + b, 1 + b) = hm(1 + b, 1 + b) = 0.5 * tp * axis_fac[a];
+            // i * tsp_a * sin(2pi k_a) = +0.5 * tsp_a * (e^{+i 2pi k_a} - e^{-i 2pi k_a})
+            hp(0, 1 + a) = 0.5 * tsp[a];
+            hm(0, 1 + a) = -0.5 * tsp[a];
+            hp(1 + a, 0) = -0.5 * tsp[a];
+            hm(1 + a, 0) = 0.5 * tsp[a];
+            hr[pos_r[a]] = std::move(hp);
+            hr[neg_r[a]] = std::move(hm);
+        }
+    }
 
     HeadwingAoOperators ao_ops;
-    ao_ops.dimension = 2;
-    ao_ops.overlap[{0, 0, 0}] = make_mat(1.0, 0.0, 0.0, 1.0);
-    for (int a = 0; a < 3; ++a)
-        ao_ops.position[a][{0, 0, 0}] = make_mat(0.0, 0.0, 0.0, 0.0);
+    ao_ops.dimension = 4;
+    {
+        auto s0 = make_zero4();
+        for (int i = 0; i < 4; ++i) s0(i, i) = 1.0;
+        ao_ops.overlap[{0, 0, 0}] = std::move(s0);
+        for (int a = 0; a < 3; ++a) ao_ops.position[a][{0, 0, 0}] = make_zero4();
+    }
 
     // Orthorhombic spatial point group (inversion + coordinate mirrors).
     SymmetryContext sym;
@@ -347,28 +368,29 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
     sym.set_rspace_operations(ops);
     sym.set_available();
 
-    MeanField mf(1, nk, 2, 2, 1);
+    MeanField mf(1, nk, 4, 4, 1);
     VelocityMatrix vel;
-    initialize_velocity(vel, nk, 2);
+    initialize_velocity(vel, nk, 4);
     for (int ik = 0; ik < nk; ++ik)
     {
         const auto solved = solve_localized_velocity(hr, ao_ops, pbc.kfrac_list[ik], pbc.latvec);
-        mf.get_eigenvals()[0](ik, 0) = solved.eigenvalues_ha[0];
-        mf.get_eigenvals()[0](ik, 1) = solved.eigenvalues_ha[1];
-        mf.get_weight()[0](ik, 0) = 2.0 / static_cast<double>(nk);
-        mf.get_weight()[0](ik, 1) = 0.0;
-        ComplexMatrix wfc(2, 2);
-        for (int band = 0; band < 2; ++band)
-            for (int ao = 0; ao < 2; ++ao) wfc(band, ao) = solved.ket_coefficients(ao, band);
+        for (int b = 0; b < 4; ++b)
+        {
+            mf.get_eigenvals()[0](ik, b) = solved.eigenvalues_ha[b];
+            mf.get_weight()[0](ik, b) = (b < 3) ? (2.0 / static_cast<double>(nk)) : 0.0;
+        }
+        ComplexMatrix wfc(4, 4);
+        for (int band = 0; band < 4; ++band)
+            for (int ao = 0; ao < 4; ++ao) wfc(band, ao) = solved.ket_coefficients(ao, band);
         mf.get_eigenvectors()[0][0][ik] = std::move(wfc);
         for (int a = 0; a < 3; ++a)
-            for (int r = 0; r < 2; ++r)
-                for (int c = 0; c < 2; ++c)
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
                     vel[0][ik][a](r, c) = solved.velocity_ha_bohr[a](r, c);
     }
 
     AtomicBasis basis_wfc;
-    basis_wfc.set({2});
+    basis_wfc.set({4});
     AtomicBasis basis_aux;
     basis_aux.set({3});
 
@@ -378,33 +400,37 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
     Cs_LRI cs_rep;
 #ifdef LIBRPA_USE_LIBRI
     constexpr bool test_wing = true;
-    auto make_blk = [](const double (&vals)[12])
+    auto make_blk4 = [](const double scale, const double shift)
     {
-        RI::Tensor<double> blk({3, 2, 2});
-        std::copy(vals, vals + 12, blk.ptr());
+        RI::Tensor<double> blk({3, 4, 4});
+        for (std::size_t mu = 0; mu < 3; ++mu)
+            for (std::size_t i = 0; i < 4; ++i)
+                for (std::size_t j = 0; j < 4; ++j)
+                {
+                    const double v = scale * std::sin(0.7 * static_cast<double>(mu + 1) +
+                                                      1.1 * static_cast<double>(i + 1) -
+                                                      0.5 * static_cast<double>(j + 1) + shift);
+                    blk(mu, i, j) = v;
+                }
         return blk;
     };
-    const double vals0[12]{0.40, 0.15, -0.05, 0.12, -0.30, 0.22,
-                           0.18, 0.25, -0.10, -0.20, 0.08, 0.35};
-    const double vals1[12]{0.07, -0.04, 0.09, -0.03, 0.11, -0.06,
-                           0.05, 0.02, -0.08, 0.06, -0.05, 0.04};
     if (myid_global == 0)
     {
         cs_dist.use_libri = true;
-        cs_dist.data_libri[0][{0, {0, 0, 0}}] = make_blk(vals0);
+        cs_dist.data_libri[0][{0, {0, 0, 0}}] = make_blk4(0.35, 0.1);
     }
     else if (myid_global == 1)
     {
         cs_dist.use_libri = true;
-        cs_dist.data_libri[0][{0, {1, 0, 0}}] = make_blk(vals1);
+        cs_dist.data_libri[0][{0, {1, 0, 0}}] = make_blk4(0.09, 1.3);
     }
     else
     {
         cs_dist.use_libri = false;
     }
     cs_rep.use_libri = true;
-    cs_rep.data_libri[0][{0, {0, 0, 0}}] = make_blk(vals0);
-    cs_rep.data_libri[0][{0, {1, 0, 0}}] = make_blk(vals1);
+    cs_rep.data_libri[0][{0, {0, 0, 0}}] = make_blk4(0.35, 0.1);
+    cs_rep.data_libri[0][{0, {1, 0, 0}}] = make_blk4(0.09, 1.3);
 #else
     constexpr bool test_wing = false;
     cs_dist.use_libri = false;
@@ -421,7 +447,7 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
     // 1. Exact equivalence control: base=1, depth=0 matches native diele_func head & wing,
     //    and replicated Cs ownership matches additive distributed ownership.
     librpa_int::atpair_k_cplx_mat_t dummy_vq;
-    diele_func native_df(mf, vel, pbc.kfrac_list, basis_wfc, basis_aux, freqs, 2, 2, 1, 3, pbc,
+    diele_func native_df(mf, vel, pbc.kfrac_list, basis_wfc, basis_aux, freqs, 4, 4, 1, 3, pbc,
                          mpi_comm_global_h, blacs_h, false, nullptr, nullptr);
     native_df.init(1.0e-4, dummy_vq);
     native_df.cal_head();
@@ -440,7 +466,7 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
         mf, hr_vec, ao_ops, pbc, &sym, basis_wfc, basis_aux, cs_rep_ptr, freqs, mpi_comm_global_h,
         test_wing, s_native_rep);
 
-    const double expected_gap = 2.0 * std::hypot(delta0, w0);
+    const double expected_gap = 2.0 * delta0;
     assert(r_native.total_points == static_cast<std::size_t>(nk));
     assert(std::abs(r_native.weight_sum - 1.0) < 1.0e-14);
     assert(std::abs(r_native.min_direct_gap_ha - expected_gap) < 1.0e-12);
@@ -502,37 +528,61 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
     {
         const auto pbc2 = make_pbc({4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 4.0}, 2, 2, 2);
         const int nk2 = static_cast<int>(pbc2.kfrac_list.size());
-        HeadwingAoOperators ao2 = ao_ops;
+        LocalizedMatrix hr2;
+        hr2[{0, 0, 0}] = make_mat(0.02 + 0.50, 0.01 + 0.25, 0.01 + 0.25, -0.02 - 0.50);
+        for (const auto& R : std::vector<Vector3_Order<int>>{
+                 {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}})
+            hr2[R] = make_mat(-0.08, -0.04, -0.04, 0.08);
+        HeadwingAoOperators ao2;
+        ao2.dimension = 2;
+        ao2.overlap[{0, 0, 0}] = make_mat(1.0, 0.0, 0.0, 1.0);
         ao2.position[0][{0, 0, 0}] = make_mat(0.0, 0.35, 0.35, 0.0);
+        ao2.position[1][{0, 0, 0}] = make_mat(0.0, 0.0, 0.0, 0.0);
+        ao2.position[2][{0, 0, 0}] = make_mat(0.0, 0.0, 0.0, 0.0);
+        AtomicBasis basis_wfc2;
+        basis_wfc2.set({2});
         MeanField mf2(1, nk2, 2, 2, 1);
         for (int ik = 0; ik < nk2; ++ik)
         {
             const auto solved =
-                solve_localized_velocity(hr, ao2, pbc2.kfrac_list[ik], pbc2.latvec);
+                solve_localized_velocity(hr2, ao2, pbc2.kfrac_list[ik], pbc2.latvec);
             mf2.get_eigenvals()[0](ik, 0) = solved.eigenvalues_ha[0];
             mf2.get_eigenvals()[0](ik, 1) = solved.eigenvalues_ha[1];
             mf2.get_weight()[0](ik, 0) = 2.0 / static_cast<double>(nk2);
             mf2.get_weight()[0](ik, 1) = 0.0;
         }
+        auto make_blk2 = [](const double (&vals)[12])
+        {
+            RI::Tensor<double> blk({3, 2, 2});
+            for (std::size_t mu = 0; mu < 3; ++mu)
+                for (std::size_t i = 0; i < 2; ++i)
+                    for (std::size_t j = 0; j < 2; ++j) blk(mu, i, j) = vals[(mu * 2 + i) * 2 + j];
+            return blk;
+        };
+        const double vals0[12]{0.40, 0.15, 0.15, -0.25, -0.10, 0.30,
+                               0.30, 0.20, 0.05, -0.12, -0.12, 0.35};
+        const double vals1[12]{0.08, -0.05, -0.05, 0.06, 0.04, 0.09,
+                               0.09, -0.03, -0.07, 0.02, 0.02, 0.05};
         Cs_LRI cs_unwrapped;
         Cs_LRI cs_folded;
         cs_unwrapped.use_libri = true;
         cs_folded.use_libri = true;
         double vals_sum[12];
         for (int i = 0; i < 12; ++i) vals_sum[i] = vals0[i] + vals1[i];
-        cs_unwrapped.data_libri[0][{0, {0, 0, 0}}] = make_blk(vals0);
-        cs_unwrapped.data_libri[0][{0, {2, 0, 0}}] = make_blk(vals1);
-        cs_folded.data_libri[0][{0, {0, 0, 0}}] = make_blk(vals_sum);
+        cs_unwrapped.data_libri[0][{0, {0, 0, 0}}] = make_blk2(vals0);
+        cs_unwrapped.data_libri[0][{0, {2, 0, 0}}] = make_blk2(vals1);
+        cs_folded.data_libri[0][{0, {0, 0, 0}}] = make_blk2(vals_sum);
 
         RefinedOpticsSettings s2_nat;
         s2_nat.base_factor = 1;
         s2_nat.refine_depth = 0;
         s2_nat.cs_is_replicated = true;
+        const std::vector<LocalizedMatrix> hr2_vec{hr2};
         const auto w_unw_nat = evaluate_refined_qsgw_headwing(
-            mf2, hr_vec, ao2, pbc2, nullptr, basis_wfc, basis_aux, &cs_unwrapped, freqs,
+            mf2, hr2_vec, ao2, pbc2, nullptr, basis_wfc2, basis_aux, &cs_unwrapped, freqs,
             mpi_comm_global_h, true, s2_nat);
         const auto w_fld_nat = evaluate_refined_qsgw_headwing(
-            mf2, hr_vec, ao2, pbc2, nullptr, basis_wfc, basis_aux, &cs_folded, freqs,
+            mf2, hr2_vec, ao2, pbc2, nullptr, basis_wfc2, basis_aux, &cs_folded, freqs,
             mpi_comm_global_h, true, s2_nat);
         for (int mu = 0; mu < 3; ++mu)
             for (int a = 0; a < 3; ++a)
@@ -541,10 +591,10 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
         RefinedOpticsSettings s2_fine = s2_nat;
         s2_fine.base_factor = 2;
         const auto w_unw_fine = evaluate_refined_qsgw_headwing(
-            mf2, hr_vec, ao2, pbc2, nullptr, basis_wfc, basis_aux, &cs_unwrapped, freqs,
+            mf2, hr2_vec, ao2, pbc2, nullptr, basis_wfc2, basis_aux, &cs_unwrapped, freqs,
             mpi_comm_global_h, true, s2_fine);
         const auto w_fld_fine = evaluate_refined_qsgw_headwing(
-            mf2, hr_vec, ao2, pbc2, nullptr, basis_wfc, basis_aux, &cs_folded, freqs,
+            mf2, hr2_vec, ao2, pbc2, nullptr, basis_wfc2, basis_aux, &cs_folded, freqs,
             mpi_comm_global_h, true, s2_fine);
         double max_wing_diff = 0.0;
         for (int mu = 0; mu < 3; ++mu)
@@ -556,19 +606,22 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
     }
 #endif
 
-    // 4. Spin-polarized insulator with empty minority channel (n_occ = {1, 0}) succeeds,
+    // 4. Spin-polarized insulator with empty minority channel (n_occ = {3, 0}) succeeds,
     //    while a fine-mesh indirect gap closure is rejected collectively.
     {
-        MeanField mf_sp(2, nk, 2, 2, 1);
+        MeanField mf_sp(2, nk, 4, 4, 1);
         for (int ik = 0; ik < nk; ++ik)
         {
-            mf_sp.get_weight()[0](ik, 0) = 1.0 / static_cast<double>(nk);
-            mf_sp.get_weight()[0](ik, 1) = 0.0;
-            mf_sp.get_weight()[1](ik, 0) = 0.0;
-            mf_sp.get_weight()[1](ik, 1) = 0.0;
+            for (int b = 0; b < 4; ++b)
+            {
+                mf_sp.get_weight()[0](ik, b) = (b < 3) ? (1.0 / static_cast<double>(nk)) : 0.0;
+                mf_sp.get_weight()[1](ik, b) = 0.0;
+            }
         }
         LocalizedMatrix hr_empty_min;
-        hr_empty_min[{0, 0, 0}] = make_mat(0.8, 0.0, 0.0, 1.2);
+        auto h_min = make_zero4();
+        for (int i = 0; i < 4; ++i) h_min(i, i) = 0.8 + 0.2 * static_cast<double>(i);
+        hr_empty_min[{0, 0, 0}] = std::move(h_min);
         const auto r_sp = evaluate_refined_qsgw_headwing(
             mf_sp, {hr, hr_empty_min}, ao_ops, pbc, &sym, basis_wfc, basis_aux, nullptr, freqs,
             mpi_comm_global_h, false, s_native);
@@ -577,12 +630,17 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
             assert_close(r_sp.head[0](a, a) - cplxdb{1.0, 0.0},
                          0.5 * (r_native.head[0](a, a) - cplxdb{1.0, 0.0}), 1.0e-11);
 
-        // Construct a model with positive direct gap everywhere but negative indirect gap:
-        // H(k) = (0.5 * cos(2pi kx)) I + 0.05 sigma_z => VBM(0) = +0.45 > CBM(1/2) = -0.45.
+        // Construct a 4-band model with positive direct gap everywhere but negative indirect gap:
+        // H(k) = (0.5 * cos(2pi kx)) I + diag(-0.05, -0.05, -0.05, +0.05) => VBM(0) = +0.45 > CBM(1/2) = -0.45.
         LocalizedMatrix hr_overlap;
-        hr_overlap[{0, 0, 0}] = make_mat(0.05, 0.0, 0.0, -0.05);
-        hr_overlap[{1, 0, 0}] = make_mat(0.25, 0.0, 0.0, 0.25);
-        hr_overlap[{-1, 0, 0}] = make_mat(0.25, 0.0, 0.0, 0.25);
+        auto ho0 = make_zero4();
+        ho0(0, 0) = ho0(1, 1) = ho0(2, 2) = -0.05;
+        ho0(3, 3) = 0.05;
+        auto ho1 = make_zero4();
+        for (int i = 0; i < 4; ++i) ho1(i, i) = 0.25;
+        hr_overlap[{0, 0, 0}] = std::move(ho0);
+        hr_overlap[{1, 0, 0}] = ho1.copy();
+        hr_overlap[{-1, 0, 0}] = std::move(ho1);
         bool rejected_indirect = false;
         try
         {
@@ -601,6 +659,13 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
     // 5. Sheared hexagonal C3 + antiunitary T orbit closure preserves H_xx == H_yy and H_xy == 0,
     //    and non-bijective axis swaps on singleton axes are rejected by exact integer arithmetic.
     {
+        HeadwingAoOperators ao_ops2;
+        ao_ops2.dimension = 2;
+        ao_ops2.overlap[{0, 0, 0}] = make_mat(1.0, 0.0, 0.0, 1.0);
+        for (int a = 0; a < 3; ++a) ao_ops2.position[a][{0, 0, 0}] = make_mat(0.0, 0.0, 0.0, 0.0);
+        AtomicBasis basis_wfc2;
+        basis_wfc2.set({2});
+
         const double a_hex = 4.0;
         const auto pbc_hex = make_pbc(
             {a_hex, 0.0, 0.0, -0.5 * a_hex, 0.5 * std::sqrt(3.0) * a_hex, 0.0, 0.0, 0.0, 6.0},
@@ -655,7 +720,7 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
         s_hex.refine_depth = 1;
         s_hex.refine_tol = 1.0e-3;
         const auto r_hex = evaluate_refined_qsgw_headwing(
-            mf_hex, {hr_hex}, ao_ops, pbc_hex, &sym_hex, basis_wfc, basis_aux, nullptr, freqs,
+            mf_hex, {hr_hex}, ao_ops2, pbc_hex, &sym_hex, basis_wfc2, basis_aux, nullptr, freqs,
             mpi_comm_global_h, false, s_hex);
         assert(std::abs(r_hex.weight_sum - 1.0) < 1.0e-13);
         assert_close(r_hex.head[0](0, 0), r_hex.head[0](1, 1), 1.0e-11);
@@ -669,11 +734,11 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
         swap_op.use_row_convention = true;
         sym_swap.set_rspace_operations({id_op, swap_op});
         sym_swap.set_available();
-        MeanField mf_1d(1, 4, 2, 2, 1);
+        MeanField mf_1d(1, 4, 4, 4, 1);
         for (int ik = 0; ik < 4; ++ik)
         {
-            mf_1d.get_weight()[0](ik, 0) = 2.0 / 4.0;
-            mf_1d.get_weight()[0](ik, 1) = 0.0;
+            for (int b = 0; b < 4; ++b)
+                mf_1d.get_weight()[0](ik, b) = (b < 3) ? (2.0 / 4.0) : 0.0;
         }
         RefinedOpticsSettings s_1d;
         s_1d.base_factor = 2;
@@ -690,7 +755,7 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
 
     // 6. Install refined head/wing into diele_func with Voronoi Gamma-cell quadrature
     //    and verify dynamic gamma_cell_quad switching on the same instance.
-    diele_func pre_df(mf, vel, pbc.kfrac_list, basis_wfc, basis_aux, freqs, 2, 2, 1, 3, pbc,
+    diele_func pre_df(mf, vel, pbc.kfrac_list, basis_wfc, basis_aux, freqs, 4, 4, 1, 3, pbc,
                       mpi_comm_global_h, blacs_h, false, nullptr, nullptr);
     if (librpa_int::has_voronoi_gamma_cell_quadrature())
         pre_df.set_gamma_cell_quad(LIBRPA_GAMMA_QUAD_VORONOI);
