@@ -276,15 +276,33 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                     options->use_kpara_scf_eigvec == LIBRPA_SWITCH_ON ||
                     ds->mf.get_n_spinor() != 1 ||
                     (options->parallel_routing != LIBRPA_ROUTING_AUTO &&
-                     options->parallel_routing != LIBRPA_ROUTING_LIBRI))
+                     !uses_libri_layout(options->parallel_routing)))
                     throw LIBRPA_INVALID_ARGUMENT(
-                        "Thermal QSGW requires 3D, scalar spin, LibRI and replicated SCF states");
+                        "Thermal QSGW requires 3D, scalar spin, LibRI/LibGDLA and replicated SCF states");
+                if (options->parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+                {
+#ifndef LIBRPA_USE_LIBGDLA
+                    throw LIBRPA_INVALID_ARGUMENT(
+                        "Thermal QSGW with parallel_routing=libgdla requires LIBRPA_USE_LIBGDLA=ON");
+#endif
+                }
                 if (options->use_gpu == LIBRPA_SWITCH_ON)
                 {
-#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)
-                    throw LIBRPA_INVALID_ARGUMENT(
-                        "Thermal GPU QSGW requires HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
+                    if (options->parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+                    {
+#if !(defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)) || !defined(LIBRPA_USE_DDLA) || \
+    !defined(LIBRPA_USE_LIBGDLA)
+                        throw LIBRPA_INVALID_ARGUMENT(
+                            "Thermal LibGDLA GPU QSGW requires CUDA/HIP, DDLA and LibGDLA");
 #endif
+                    }
+                    else
+                    {
+#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)
+                        throw LIBRPA_INVALID_ARGUMENT(
+                            "Thermal GPU QSGW requires HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
+#endif
+                    }
                 }
                 if (tetrahedron_source_g_requested())
                     throw LIBRPA_INVALID_ARGUMENT("Thermal QSGW requires direct mesh summation");

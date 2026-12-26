@@ -1224,8 +1224,8 @@ void Chi0::build_impl(LibrpaParallelRouting routing, LibrpaMethod method, const 
     else if (method != LIBRPA_METHOD_AUTO && method != LIBRPA_METHOD_UNSET)
         method_error = "Unknown chi0_method";
     if (tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA &&
-        (!use_space_time || routing != LIBRPA_ROUTING_LIBRI))
-        method_error = "finite-temperature chi0 requires the LibRI space-time method";
+        (!use_space_time || !uses_libri_layout(routing)))
+        method_error = "finite-temperature chi0 requires the LibRI or LibGDLA space-time method";
     check_chi0_collective_error(comm_h, method_error);
 
     // Selected responses use the same replicated scalar/spinor LIBRI kernel as P0.
