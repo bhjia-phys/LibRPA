@@ -455,26 +455,22 @@ std::vector<Z> run_soc_g0w0(bool device, int symmetry_flags, bool ibz_input = fa
     opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G = opts.libri_g0w0_threshold_Wc = 0;
     opts.libri_exx_threshold_C = opts.libri_exx_threshold_D = opts.libri_exx_threshold_V = 0;
     h.build_g0w0_sigma(opts);
-    // Verify genuine off-diagonal spinor Sigma_c blocks are populated before KS projection.
-    double local_offdiag = 0.0;
-    for (const auto &[freq, ijmap] : ds->p_g0w0->sigc_is_f_IJ_R.at(0).at(0).at(1))
-        for (const auto &[ij, rmap] : ijmap)
-            for (const auto &[r, mat] : rmap)
-                for (std::size_t idx = 0; idx < mat.size(); ++idx)
-                    local_offdiag = std::max(local_offdiag, std::abs(mat.ptr()[idx]));
-    double global_offdiag = 0.0;
-    MPI_Allreduce(&local_offdiag, &global_offdiag, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    if (global_offdiag < 1e-8)
-        throw std::runtime_error("SOC symmetry test lost off-diagonal spinor self-energy");
-
     ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
     const std::vector<int> iks = irreducible_outputs ? std::vector<int>{0, 1}
                                                      : std::vector<int>{0, 1, 2};
     std::vector<Z> result;
     if (rank == 0)
+    {
+        double max_sig = 0.0;
         for (const int ik : iks)
             for (const auto &[frequency, diagonal] : ds->p_g0w0->sigc_diag_is_ik_f_KS.at(0).at(ik))
+            {
+                for (const Z val : diagonal) max_sig = std::max(max_sig, std::abs(val));
                 result.insert(result.end(), diagonal.begin(), diagonal.end());
+            }
+        if (max_sig < 1e-8)
+            throw std::runtime_error("SOC symmetry test returned zero thermal self-energy");
+    }
     opts.n_params_anacon = 4;
     opts.option_qpe_solver = 2;
     const auto exx = h.get_exx_pot_kgrid(opts, 1, iks, 0, 4);

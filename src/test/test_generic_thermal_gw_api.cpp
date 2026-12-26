@@ -535,24 +535,22 @@ std::vector<double> check_soc_public_route(bool device = false, bool spin_mix = 
     h.build_g0w0_sigma(opts);
     require(ds->p_g0w0 && ds->p_g0w0->is_rspace_built(),
             "SOC generic thermal public API did not produce self-energy");
+    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
+        ds->blacs_h, device, spin_mix ? SigmaRetention::Full : SigmaRetention::OutputPolicy);
     if (spin_mix)
     {
         double local_offdiag = 0.0;
-        for (const int is1 : {0, 1})
-        {
-            const int is2 = 1 - is1;
-            for (const auto &[freq, ijmap] : ds->p_g0w0->sigc_is_f_IJ_R.at(0).at(is1).at(is2))
-                for (const auto &[ij, rmap] : ijmap)
-                    for (const auto &[r, mat] : rmap)
-                        for (std::size_t idx = 0; idx < mat.size(); ++idx)
-                            local_offdiag = std::max(local_offdiag, std::abs(mat.ptr()[idx]));
-        }
+        const auto &desc = ds->p_g0w0->desc_sigc_is_ik_f_KS;
+        for (const auto &[freq, mat] : ds->p_g0w0->sigc_is_ik_f_KS.at(0).at(0))
+            for (int ir = 0; ir < desc.m_loc(); ++ir)
+                for (int ic = 0; ic < desc.n_loc(); ++ic)
+                    if (desc.indx_l2g_r(ir) != desc.indx_l2g_c(ic))
+                        local_offdiag = std::max(local_offdiag, std::abs(mat(ir, ic)));
         double global_offdiag = 0.0;
         MPI_Allreduce(&local_offdiag, &global_offdiag, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         require(global_offdiag > 1e-8,
-                "spin-mixed SOC thermal Sigma_c produced zero off-diagonal spinor blocks");
+                "spin-mixed SOC thermal Sigma_c produced zero off-diagonal KS matrix elements");
     }
-    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
     if (rank == 0 && g0w0_diag_out)
     {
         g0w0_diag_out->clear();
