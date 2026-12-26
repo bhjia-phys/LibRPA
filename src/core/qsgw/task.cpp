@@ -669,17 +669,22 @@ void Task::set_input(TaskInput input)
     dataset_->comm_h.bcast(normalization, 2, 0);
     input_.inplane_area_bohr2 = normalization[0];
     input_.auxiliary_monopole_norm_squared = normalization[1];
+    const auto& comm = dataset_->comm_h;
+    const auto& aux =
+        enabled(options_.use_shrink_abfs) ? dataset_->basis_aux_shrink : dataset_->basis_aux;
+    int has_unwrapped_lri = 0;
+    if (comm.is_root())
+        has_unwrapped_lri = (input_.hartree_cs_raw && !input_.hartree_cs_raw->data_libri.empty()) ? 1 : 0;
+    comm.bcast(&has_unwrapped_lri, 1, 0);
+
     if (controls_.qsgw_update_hartree)
     {
 #if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
         throw LIBRPA_INVALID_ARGUMENT(
             "QSGW Hartree feedback requires LibRI Hartree support");
 #else
-        const auto& comm = dataset_->comm_h;
-        const auto& aux =
-            enabled(options_.use_shrink_abfs) ? dataset_->basis_aux_shrink : dataset_->basis_aux;
         collective_root_stage(
-            comm, "QSGW Hartree input",
+            comm, "QSGW Hartree metric input",
             [&]
             {
                 if (!input_.hartree_coulomb_q0 || !input_.hartree_cs_raw ||
@@ -691,6 +696,26 @@ void Task::set_input(TaskInput input)
                 if (v.nr() != static_cast<int>(aux.nb_total) || v.nc() != v.nr())
                     throw LIBRPA_INVALID_ARGUMENT(
                         "QSGW Hartree metric does not match the selected auxiliary basis");
+            });
+        const int naux = static_cast<int>(aux.nb_total);
+        Matz metric(naux, naux, MAJOR::ROW);
+        if (comm.is_root())
+            for (int i = 0; i != naux; ++i)
+                for (int j = 0; j != naux; ++j) metric(i, j) = (*input_.hartree_coulomb_q0)(i, j);
+        comm.bcast(metric.ptr(), metric.size(), 0);
+        input_.hartree_coulomb_q0 = std::move(metric);
+#endif
+    }
+    if (controls_.qsgw_update_hartree || has_unwrapped_lri != 0)
+    {
+#ifdef LIBRPA_USE_LIBRI
+        collective_root_stage(
+            comm, "QSGW unwrapped LRI input",
+            [&]
+            {
+                if (!input_.hartree_cs_raw || input_.hartree_cs_raw->data_libri.empty())
+                    throw LIBRPA_INVALID_ARGUMENT(
+                        "QSGW unwrapped LRI coefficients are empty on root");
                 for (const auto& row : input_.hartree_cs_raw->data_libri)
                     for (const auto& entry : row.second)
                     {
@@ -704,16 +729,9 @@ void Task::set_input(TaskInput input)
                             t.shape[2] != dataset_->basis_wfc.get_atom_nb(entry.first.first) ||
                             t.data->size() != t.shape[0] * t.shape[1] * t.shape[2])
                             throw LIBRPA_INVALID_ARGUMENT(
-                                "QSGW Hartree raw Cs has an incompatible tensor");
+                                "QSGW unwrapped LRI Cs has an incompatible tensor");
                     }
             });
-        const int naux = static_cast<int>(aux.nb_total);
-        Matz metric(naux, naux, MAJOR::ROW);
-        if (comm.is_root())
-            for (int i = 0; i != naux; ++i)
-                for (int j = 0; j != naux; ++j) metric(i, j) = (*input_.hartree_coulomb_q0)(i, j);
-        comm.bcast(metric.ptr(), metric.size(), 0);
-        input_.hartree_coulomb_q0 = std::move(metric);
         using RawBlock = std::tuple<int, libri_types<int, int>::TAC, RI::Tensor<double>>;
         std::vector<RawBlock> source;
         if (comm.is_root())
@@ -748,6 +766,9 @@ void Task::set_input(TaskInput input)
                     ->data_libri[header[0]][{header[1], {header[2], header[3], header[4]}}] =
                     std::move(tensor);
         }
+#else
+        throw LIBRPA_INVALID_ARGUMENT(
+            "QSGW unwrapped LRI coefficients require a build with LIBRPA_USE_LIBRI=ON");
 #endif
     }
     input_set_ = true;
@@ -1044,6 +1065,15 @@ void Task::run()
                                           "qsgw_symmetrize_hamiltonian requires initialized "
                                           "crystal symmetry operations and AO l-shell metadata");
                               }
+                              if ((controls_.qsgw_optics_k_base_factor > 1 ||
+                                   controls_.qsgw_optics_k_refine_depth > 0) &&
+                                  update_wing &&
+                                  (!input_.hartree_cs_raw ||
+                                   input_.hartree_cs_raw->data_libri.empty()))
+                                  throw LIBRPA_INVALID_ARGUMENT(
+                                      "QSGW fine-k optical wing refinement requires dedicated "
+                                      "unwrapped LRI coefficients (hartree_lri_blocks / "
+                                      "prefix_lri_coeff_hartree)");
                           });
     const MeanField reference = dataset->mf;
     // Capture the DFT density before checkpoint restoration or any live update.
@@ -1196,7 +1226,11 @@ void Task::run()
         ao_centers_fractional.empty() ? nullptr : &ao_centers_fractional,
         soc_sector_projection_requested(dataset->comm_h.comm),
         live_eigenbasis_staticization_,
-        symmetrize_hamiltonian_};
+        symmetrize_hamiltonian_,
+        static_cast<int>(opts.gamma_cell_quad),
+        controls_.qsgw_optics_k_base_factor,
+        controls_.qsgw_optics_k_refine_depth,
+        controls_.qsgw_optics_k_refine_tol};
     int starting_iteration = 0;
     IterationSummary starting_summary;
     starting_summary.fermi_energy_ev = reference.get_efermi() * HA2EV;
@@ -1675,11 +1709,12 @@ void Task::run()
                                                      ? dataset->basis_aux_shrink
                                                      : dataset->basis_aux;
                 const Cs_LRI* headwing_cs =
-                    update_wing ? &dataset->headwing_cs(optical_opts) : nullptr;
+                    update_wing ? &*input_.hartree_cs_raw : nullptr;
                 RefinedOpticsSettings refine_settings;
                 refine_settings.base_factor = controls_.qsgw_optics_k_base_factor;
                 refine_settings.refine_depth = controls_.qsgw_optics_k_refine_depth;
                 refine_settings.refine_tol = controls_.qsgw_optics_k_refine_tol;
+                refine_settings.cs_is_replicated = true;
                 auto refined = evaluate_refined_qsgw_headwing(
                     dataset->mf, live_velocity->hamiltonian, *ao_operators, dataset->pbc,
                     dataset->symmetry_context.available ? &dataset->symmetry_context : nullptr,

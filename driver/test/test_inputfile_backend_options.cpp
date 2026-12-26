@@ -256,6 +256,7 @@ int main(int argc, char **argv)
               "replace_w_head = true\n"
               "option_dielect_func = 3\n"
               "qsgw_headwing_velocity = current_hr\n"
+              "prefix_lri_coeff_hartree = v1_Cs_hartree_data_\n"
               "qsgw_optics_k_base_factor = 2\n"
               "qsgw_optics_k_refine_depth = 3\n"
               "qsgw_optics_k_refine_tol = 5e-4\n",
@@ -264,6 +265,34 @@ int main(int argc, char **argv)
                     driver::driver_params.qsgw_optics_k_refine_depth == 3 &&
                     driver::driver_params.qsgw_optics_k_refine_tol == 5.0e-4,
                 "valid qsgw_optics_k_* parameters were not preserved");
+        // Head-only option 4 does not require unwrapped LRI coefficients.
+        parse(path,
+              "qsgw_update_hartree = false\n"
+              "replace_w_head = true\n"
+              "option_dielect_func = 4\n"
+              "qsgw_headwing_velocity = current_hr\n"
+              "qsgw_optics_k_base_factor = 2\n",
+              true, "qsgw");
+        require(driver::driver_params.qsgw_optics_k_base_factor == 2,
+                "head-only fine-k optics should not require prefix_lri_coeff_hartree");
+        bool rejected_missing_unwrapped = false;
+        try
+        {
+            parse(path,
+                  "qsgw_update_hartree = false\n"
+                  "replace_w_head = true\n"
+                  "option_dielect_func = 3\n"
+                  "qsgw_headwing_velocity = current_hr\n"
+                  "qsgw_optics_k_base_factor = 2\n",
+                  true, "qsgw");
+        }
+        catch (const std::runtime_error &error)
+        {
+            rejected_missing_unwrapped =
+                std::string(error.what()).find("prefix_lri_coeff_hartree") != std::string::npos;
+        }
+        require(rejected_missing_unwrapped,
+                "fine-k optical wing must require prefix_lri_coeff_hartree");
         bool rejected_optics_k_vel = false;
         try
         {

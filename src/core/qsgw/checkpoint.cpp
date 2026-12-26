@@ -21,6 +21,7 @@ constexpr std::uint32_t CHECKPOINT_BYTE_ORDER = 0x01020304;
 constexpr std::uint32_t SOC_SECTOR_PROJECTION = 1u << 16;
 constexpr std::uint32_t LIVE_EIGENBASIS = 1u << 18;
 constexpr std::uint32_t SYMMETRIZE_HAMILTONIAN = 1u << 19;
+constexpr std::uint32_t OPTICS_QUAD_CONTEXT = 1u << 20;
 // ASCII format tags, not content hashes. Preserve the existing checkpoint bytes.
 constexpr std::uint32_t REFERENCE_VELOCITY_TAG = 0x48575631;  // HWV1
 constexpr std::uint32_t NATIVE_VELOCITY_TAG = 0x48575632;     // HWV2
@@ -578,13 +579,25 @@ void write_qsgw_checkpoint(const std::string& filename, const CheckpointContext&
     // A +200 envelope identifies mesh-interpolated Hartree and binds its BvK convention.
     const bool hartree = hartree_checkpoint(context);
     const auto encoded_version = version + (hartree ? (context.hartree_inner ? 300u : 200u) : 0u);
+    const bool has_nondefault_optics_quad =
+        context.head_mode != 0 &&
+        (context.gamma_cell_quad != static_cast<int>(LIBRPA_GAMMA_QUAD_LEBEDEV_NORM) ||
+         context.optics_k_base_factor != 1 || context.optics_k_refine_depth != 0);
     put(output, encoded_version | (context.soc_sector_projection ? SOC_SECTOR_PROJECTION : 0u) |
                     (context.live_eigenbasis ? LIVE_EIGENBASIS : 0u) |
-                    (context.symmetrize_hamiltonian ? SYMMETRIZE_HAMILTONIAN : 0u));
+                    (context.symmetrize_hamiltonian ? SYMMETRIZE_HAMILTONIAN : 0u) |
+                    (has_nondefault_optics_quad ? OPTICS_QUAD_CONTEXT : 0u));
     put(output, CHECKPOINT_BYTE_ORDER);
     write_context(output, context);
     if (hartree) write_hartree_context(output, context);
     if (live_velocity) write_velocity_context(output, context);
+    if (has_nondefault_optics_quad)
+    {
+        put(output, static_cast<std::int32_t>(context.gamma_cell_quad));
+        put(output, static_cast<std::int32_t>(context.optics_k_base_factor));
+        put(output, static_cast<std::int32_t>(context.optics_k_refine_depth));
+        put(output, context.optics_k_refine_tol);
+    }
     put(output, std::int32_t(summary.iteration));
     for (const double value :
          {summary.maximum_eigenvalue_change_ev, summary.residual_l2_ha, summary.residual_max_ha,
@@ -621,8 +634,10 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
         throw std::runtime_error("QSGW checkpoint SOC sector projection differs from input");
     const bool saved_live_eigenbasis = bool(flags_and_version & LIVE_EIGENBASIS);
     const bool saved_symmetrize_hamiltonian = bool(flags_and_version & SYMMETRIZE_HAMILTONIAN);
+    const bool saved_optics_quad = bool(flags_and_version & OPTICS_QUAD_CONTEXT);
     const auto encoded_version =
-        flags_and_version & ~(SOC_SECTOR_PROJECTION | LIVE_EIGENBASIS | SYMMETRIZE_HAMILTONIAN);
+        flags_and_version &
+        ~(SOC_SECTOR_PROJECTION | LIVE_EIGENBASIS | SYMMETRIZE_HAMILTONIAN | OPTICS_QUAD_CONTEXT);
     if (encoded_version >= 100 && encoded_version < 200)
         throw std::runtime_error("QSGW checkpoint uses the previous direct-R Hartree path; start fresh");
     const bool hartree = encoded_version >= 200;
@@ -663,6 +678,43 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
     check_context(input, context, version);
     if (hartree) check_hartree_context(input, context);
     if (live_velocity) check_velocity_context(input, context);
+    int stored_gamma_quad = static_cast<int>(LIBRPA_GAMMA_QUAD_LEBEDEV_NORM);
+    int stored_optics_base = 1;
+    int stored_optics_depth = 0;
+    double stored_optics_tol = 1.0e-3;
+    if (saved_optics_quad)
+    {
+        stored_gamma_quad = get<std::int32_t>(input);
+        stored_optics_base = get<std::int32_t>(input);
+        stored_optics_depth = get<std::int32_t>(input);
+        stored_optics_tol = get_real(input);
+    }
+    if (context.head_mode != 0)
+    {
+        const bool tol_differs =
+            (stored_optics_depth > 0 || context.optics_k_refine_depth > 0) &&
+            std::abs(stored_optics_tol - context.optics_k_refine_tol) > 1.0e-15;
+        if (stored_gamma_quad != context.gamma_cell_quad ||
+            stored_optics_base != context.optics_k_base_factor ||
+            stored_optics_depth != context.optics_k_refine_depth || tol_differs)
+        {
+            const char* allow = std::getenv("LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE");
+            const bool allowed = allow && allow[0] == '1' && !allow[1];
+            if (!allowed)
+                throw std::runtime_error(
+                    "QSGW checkpoint optical quadrature/refinement differs from input "
+                    "(set LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE=1 to warm-restart with updated "
+                    "optical quadrature)");
+            librpa_int::global::lib_printf(
+                "QSGW checkpoint restart: overriding stored optical settings "
+                "(quad=%d base=%d depth=%d tol=%.3e) with requested "
+                "(quad=%d base=%d depth=%d tol=%.3e) "
+                "(LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE=1)\n",
+                stored_gamma_quad, stored_optics_base, stored_optics_depth, stored_optics_tol,
+                context.gamma_cell_quad, context.optics_k_base_factor,
+                context.optics_k_refine_depth, context.optics_k_refine_tol);
+        }
+    }
     IterationSummary summary;
     summary.iteration = get<std::int32_t>(input);
     if (summary.iteration < 1) throw std::runtime_error("Invalid QSGW checkpoint iteration");

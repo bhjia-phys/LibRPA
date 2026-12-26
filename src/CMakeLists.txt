@@ -52,7 +52,13 @@ if(LIBRPA_USE_FFTW)
 endif()
 
 if(LIBRPA_VORO_TARGET)
-  target_link_libraries(rpa_lib PRIVATE ${LIBRPA_VORO_TARGET})
+  if(TARGET librpa_thirdparty_voro)
+    target_sources(rpa_lib PRIVATE $<TARGET_OBJECTS:librpa_thirdparty_voro>)
+    target_include_directories(rpa_lib PRIVATE
+      $<TARGET_PROPERTY:librpa_thirdparty_voro,INTERFACE_INCLUDE_DIRECTORIES>)
+  else()
+    target_link_libraries(rpa_lib PRIVATE ${LIBRPA_VORO_TARGET})
+  endif()
   target_compile_definitions(rpa_lib PRIVATE LIBRPA_USE_VORO)
 endif()
 

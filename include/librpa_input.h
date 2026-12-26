@@ -598,8 +598,10 @@ typedef struct
      * selected full/shrunk auxiliary basis. Never substitutes for GW V(q). */
     int hartree_n_aux;
     const double* hartree_coulomb_q0_ri;
-    /** Dedicated unwrapped coefficients in the same auxiliary basis as the
-     * Hartree metric. Copied from root; independent of folded GW input. */
+    /** Dedicated unwrapped LRI coefficients in the selected (full or shrunk)
+     * auxiliary basis. Copied from root; independent of folded GW input.
+     * Required for QSGW Hartree updates and for off-mesh fine-k optical wing
+     * refinement (option_dielect_func in {3, 53}). */
     int n_hartree_lri_blocks;
     const LibrpaQsgwLriBlock* hartree_lri_blocks;
 } LibrpaQsgwInput;

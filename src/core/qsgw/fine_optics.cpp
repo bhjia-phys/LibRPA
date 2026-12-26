@@ -26,10 +26,6 @@ namespace librpa_int::qsgw
 namespace
 {
 
-using localized_operator::complete_hermitian_upper;
-using localized_operator::phase;
-using localized_operator::zero_matrix;
-
 struct Int3Key
 {
     std::array<std::int64_t, 3> c{{0, 0, 0}};
@@ -49,12 +45,10 @@ struct OpticalCell
 
 struct GridSymOp
 {
-    // Exact integer matrix acting on row index vectors modulo M:
-    //   idx_out[b] = (sum_a idx_in[a] * mat[a][b]) mod M[b]
-    // Wait: we apply directly via apply_space_group_rotation_to_kpoint on exact
-    // rational fractions so row/column conventions match SpaceGroupSymOp identically.
-    SpaceGroupSymOp spatial;
-    bool antiunitary = false;
+    // Exact integer step matrix acting bijectively on Z_{M_0} x Z_{M_1} x Z_{M_2}:
+    //   out[b] = (sum_a in[a] * step[a][b]) mod M[b]
+    // where step[a][b] = (M[b] * T[a][b]) / M[a] is an exact integer for both T and T^{-1}.
+    std::array<std::array<std::int64_t, 3>, 3> step{};
 };
 
 inline std::int64_t wrap_mod(const std::int64_t value, const std::int64_t mod) noexcept
@@ -63,22 +57,67 @@ inline std::int64_t wrap_mod(const std::int64_t value, const std::int64_t mod) n
     return rem < 0 ? rem + mod : rem;
 }
 
-bool try_map_index_under_op(const GridSymOp& op, const Int3Key& in,
-                            const std::array<std::int64_t, 3>& grid, Int3Key& out)
+inline Int3Key map_index_under_op(const GridSymOp& op, const Int3Key& in,
+                                  const std::array<std::int64_t, 3>& grid) noexcept
 {
-    const Vector3_Order<double> k(
-        static_cast<double>(in.c[0]) / static_cast<double>(grid[0]),
-        static_cast<double>(in.c[1]) / static_cast<double>(grid[1]),
-        static_cast<double>(in.c[2]) / static_cast<double>(grid[2]));
-    auto k_rot = apply_space_group_rotation_to_kpoint(op.spatial, k);
-    if (op.antiunitary) k_rot = Vector3_Order<double>(-k_rot.x, -k_rot.y, -k_rot.z);
-    const std::array<double, 3> coords{k_rot.x, k_rot.y, k_rot.z};
+    Int3Key out{};
+    for (int b = 0; b < 3; ++b)
+    {
+        std::int64_t acc = 0;
+        for (int a = 0; a < 3; ++a)
+            acc += wrap_mod(in.c[a], grid[a]) * op.step[a][b];
+        out.c[b] = wrap_mod(acc, grid[b]);
+    }
+    return out;
+}
+
+bool try_build_grid_symop(const SpaceGroupSymOp& spatial, const bool antiunitary,
+                          const std::array<std::int64_t, 3>& grid, GridSymOp& out)
+{
+    std::array<std::array<std::int64_t, 3>, 3> t{};
     for (int a = 0; a < 3; ++a)
     {
-        const double scaled = coords[a] * static_cast<double>(grid[a]);
-        const double rounded = std::round(scaled);
-        if (!std::isfinite(scaled) || std::abs(scaled - rounded) > 1.0e-5) return false;
-        out.c[a] = wrap_mod(static_cast<std::int64_t>(std::llround(rounded)), grid[a]);
+        Vector3_Order<double> basis(a == 0 ? 1.0 : 0.0, a == 1 ? 1.0 : 0.0, a == 2 ? 1.0 : 0.0);
+        auto img = apply_space_group_rotation_to_kpoint(spatial, basis);
+        if (antiunitary) img = Vector3_Order<double>(-img.x, -img.y, -img.z);
+        const std::array<double, 3> coords{img.x, img.y, img.z};
+        for (int b = 0; b < 3; ++b)
+        {
+            const double rounded = std::round(coords[b]);
+            if (!std::isfinite(coords[b]) || std::abs(coords[b] - rounded) > 1.0e-6) return false;
+            t[a][b] = static_cast<std::int64_t>(std::llround(rounded));
+        }
+    }
+
+    const std::int64_t det =
+        t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1]) -
+        t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0]) +
+        t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0]);
+    if (det != 1 && det != -1) return false;
+
+    // Exact unimodular integer inverse T^{-1} = det * adj(T).
+    std::array<std::array<std::int64_t, 3>, 3> inv{};
+    inv[0][0] = det * (t[1][1] * t[2][2] - t[1][2] * t[2][1]);
+    inv[0][1] = det * (t[0][2] * t[2][1] - t[0][1] * t[2][2]);
+    inv[0][2] = det * (t[0][1] * t[1][2] - t[0][2] * t[1][1]);
+    inv[1][0] = det * (t[1][2] * t[2][0] - t[1][0] * t[2][2]);
+    inv[1][1] = det * (t[0][0] * t[2][2] - t[0][2] * t[2][0]);
+    inv[1][2] = det * (t[0][2] * t[1][0] - t[0][0] * t[1][2]);
+    inv[2][0] = det * (t[1][0] * t[2][1] - t[1][1] * t[2][0]);
+    inv[2][1] = det * (t[0][1] * t[2][0] - t[0][0] * t[2][1]);
+    inv[2][2] = det * (t[0][0] * t[1][1] - t[0][1] * t[1][0]);
+
+    // Bijection on Z_{M_0} x Z_{M_1} x Z_{M_2} iff both T and T^{-1} satisfy
+    // exact integer divisibility M_b * A_{ab} == 0 (mod M_a).
+    for (int a = 0; a < 3; ++a)
+    {
+        for (int b = 0; b < 3; ++b)
+        {
+            if (grid[a] <= 0 || grid[b] <= 0) return false;
+            if ((grid[b] * t[a][b]) % grid[a] != 0) return false;
+            if ((grid[b] * inv[a][b]) % grid[a] != 0) return false;
+            out.step[a][b] = wrap_mod((grid[b] * t[a][b]) / grid[a], grid[b]);
+        }
     }
     return true;
 }
@@ -91,18 +130,8 @@ std::vector<GridSymOp> collect_grid_preserving_ops(
 
     auto maybe_add = [&](const SpaceGroupSymOp& spatial, const bool antiunitary)
     {
-        GridSymOp candidate{spatial, antiunitary};
-        // A linear map preserves the subgrid iff all 3 elementary subgrid basis
-        // vectors map onto integer subgrid points.
-        for (int a = 0; a < 3; ++a)
-        {
-            if (grid[a] <= 1) continue;
-            Int3Key unit{};
-            unit.c[a] = 1;
-            Int3Key mapped{};
-            if (!try_map_index_under_op(candidate, unit, grid, mapped)) return;
-        }
-        ops.push_back(candidate);
+        GridSymOp candidate{};
+        if (try_build_grid_symop(spatial, antiunitary, grid, candidate)) ops.push_back(candidate);
     };
 
     if (!symmetry_context->spin_operations.empty())
@@ -112,8 +141,9 @@ std::vector<GridSymOp> collect_grid_preserving_ops(
             if (spin_op.spatial_id < 0 ||
                 spin_op.spatial_id >= static_cast<int>(symmetry_context->rspace_operations.size()))
                 continue;
-            maybe_add(symmetry_context->rspace_operations[static_cast<std::size_t>(spin_op.spatial_id)],
-                      spin_op.antiunitary);
+            maybe_add(
+                symmetry_context->rspace_operations[static_cast<std::size_t>(spin_op.spatial_id)],
+                spin_op.antiunitary);
         }
     }
     else
@@ -137,6 +167,10 @@ std::vector<int> extract_insulating_occupations(const MeanField& live_mf,
 
     const double capacity_factor = 2.0 / static_cast<double>(n_spin * n_spinor);
     std::vector<int> n_occ(static_cast<std::size_t>(n_spin), -1);
+    bool has_any_transition_channel = false;
+    bool has_any_occupied = false;
+    bool has_any_unoccupied = false;
+
     for (int spin = 0; spin < n_spin; ++spin)
     {
         const auto& wg = live_mf.get_weight().at(static_cast<std::size_t>(spin));
@@ -174,98 +208,36 @@ std::vector<int> extract_insulating_occupations(const MeanField& live_mf,
                         "entering state with uniform integer band filling across k-points");
                 }
             }
-            if (occ_count <= 0 || occ_count >= n_states)
-                throw LIBRPA_INVALID_ARGUMENT(
-                    "QSGW fine-k H(R) optical refinement requires both occupied and unoccupied "
-                    "bands");
             if (n_occ[static_cast<std::size_t>(spin)] < 0)
                 n_occ[static_cast<std::size_t>(spin)] = occ_count;
             else if (n_occ[static_cast<std::size_t>(spin)] != occ_count)
                 throw LIBRPA_INVALID_ARGUMENT(
                     "QSGW fine-k H(R) interband optical refinement requires uniform integer band "
-                    "filling across all k-points");
+                    "filling across all k-points within each spin channel");
         }
+        const int occ = n_occ[static_cast<std::size_t>(spin)];
+        if (occ > 0) has_any_occupied = true;
+        if (occ < n_states) has_any_unoccupied = true;
+        if (occ > 0 && occ < n_states) has_any_transition_channel = true;
     }
+
+    if (!has_any_occupied || !has_any_unoccupied || !has_any_transition_channel)
+        throw LIBRPA_INVALID_ARGUMENT(
+            "QSGW fine-k H(R) optical refinement requires at least one spin channel with both "
+            "occupied and unoccupied bands");
     return n_occ;
 }
 
-struct FastHSBlocks
+void check_collective_error(const MpiCommHandler& comm, int local_err,
+                            const std::string& local_msg, const char* fallback_msg)
 {
-    std::vector<std::pair<Vector3_Order<int>, const Matz*>> h_blocks;
-    std::vector<std::pair<Vector3_Order<int>, const Matz*>> s_blocks;
-    int dim = 0;
-};
-
-struct ThreadEigensolveWorkspace
-{
-    std::vector<cplxdb> work;
-    std::vector<double> rwork;
-    int dim = 0;
-
-    void ensure(const int n, cplxdb* a_ptr, cplxdb* b_ptr, double* w_ptr)
+    int global_err = 0;
+    MPI_Allreduce(&local_err, &global_err, 1, MPI_INT, MPI_MAX, comm.comm);
+    if (global_err != 0)
     {
-        if (dim == n && !work.empty()) return;
-        dim = n;
-        rwork.resize(static_cast<std::size_t>(std::max(1, 3 * n - 2)));
-        const int itype = 1;
-        const char jobz = 'V', uplo = 'U';
-        int info = 0;
-        int lwork = -1;
-        cplxdb query{};
-        int n_copy = n;
-        zhegv_(&itype, &jobz, &uplo, &n_copy, a_ptr, &n_copy, b_ptr, &n_copy, w_ptr, &query,
-               &lwork, rwork.data(), &info);
-        if (info != 0)
-            throw LIBRPA_RUNTIME_ERROR("Fine-k localized zhegv workspace query failed");
-        const int opt = std::max(std::max(1, 2 * n - 1), static_cast<int>(std::ceil(query.real())));
-        work.resize(static_cast<std::size_t>(opt));
+        const std::string msg = local_msg.empty() ? std::string(fallback_msg) : local_msg;
+        throw LIBRPA_RUNTIME_ERROR(msg);
     }
-};
-
-LocalizedVelocityResult solve_point_with_plan(const FastHSBlocks& hs,
-                                              const LocalizedVelocityPlan& plan,
-                                              const Vector3_Order<double>& k,
-                                              ThreadEigensolveWorkspace& ws)
-{
-    const int n = hs.dim;
-    Matz h = zero_matrix(n);
-    for (const auto& [r, blk] : hs.h_blocks)
-    {
-        const cplxdb ph = phase(k, r);
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < n; ++j) h(i, j) += ph * (*blk)(i, j);
-    }
-    Matz s = zero_matrix(n);
-    for (const auto& [r, blk] : hs.s_blocks)
-    {
-        const cplxdb ph = phase(k, r);
-        for (int i = 0; i < n; ++i)
-            for (int j = i; j < n; ++j) s(i, j) += ph * (*blk)(i, j);
-    }
-    s = complete_hermitian_upper(s);
-
-    Matz coeffs = h.copy();
-    coeffs.swap_to_col_major();
-    Matz overlap = s.copy();
-    overlap.swap_to_col_major();
-    std::vector<double> evals(static_cast<std::size_t>(n), 0.0);
-
-    ws.ensure(n, coeffs.ptr(), overlap.ptr(), evals.data());
-    const int itype = 1;
-    const char jobz = 'V', uplo = 'U';
-    int n_copy = n;
-    int lwork = static_cast<int>(ws.work.size());
-    int info = 0;
-    zhegv_(&itype, &jobz, &uplo, &n_copy, coeffs.ptr(), &n_copy, overlap.ptr(), &n_copy,
-           evals.data(), ws.work.data(), &lwork, ws.rwork.data(), &info);
-    if (info != 0)
-    {
-        std::ostringstream oss;
-        oss << "QSGW fine-k localized generalized eigensolve failed (LAPACK info=" << info << ")";
-        throw LIBRPA_RUNTIME_ERROR(oss.str());
-    }
-    coeffs.swap_to_row_major();
-    return plan.project(k, evals, coeffs);
 }
 
 struct FinalQuadPoint
@@ -301,29 +273,96 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
     const bool need_wing,
     const RefinedOpticsSettings& settings)
 {
-    if (settings.base_factor < 1 || settings.base_factor > 16)
-        throw LIBRPA_INVALID_ARGUMENT("qsgw_optics_k_base_factor must be in [1, 16]");
-    if (settings.refine_depth < 0 || settings.refine_depth > 5)
-        throw LIBRPA_INVALID_ARGUMENT("qsgw_optics_k_refine_depth must be in [0, 5]");
-    if (!std::isfinite(settings.refine_tol) || settings.refine_tol < 0.0 ||
-        (settings.refine_depth > 0 && settings.refine_tol <= 0.0))
-        throw LIBRPA_INVALID_ARGUMENT(
-            "qsgw_optics_k_refine_tol must be finite and positive when refine_depth > 0");
-    if (frequencies_ha.empty())
-        throw LIBRPA_INVALID_ARGUMENT("QSGW fine-k optical refinement requires frequency nodes");
-    if (need_wing)
+    // Collective initial validation so no single-rank error ever strands MPI peers.
+    std::vector<int> n_occ_per_spin;
+    int init_err = 0;
+    std::string init_err_msg;
+    bool init_is_invalid_arg = false;
+    try
     {
-#ifndef LIBRPA_USE_LIBRI
-        throw LIBRPA_RUNTIME_ERROR(
-            "QSGW fine-k analytic optical wing requires LibRI tensor support; build with "
-            "LIBRPA_USE_LIBRI=ON");
-#else
-        if (headwing_cs == nullptr)
-            throw LIBRPA_INVALID_ARGUMENT("QSGW fine-k optical wing requires RI coefficients Cs");
-        if (!headwing_cs->use_libri)
+        if (settings.base_factor < 1 || settings.base_factor > 16)
+            throw LIBRPA_INVALID_ARGUMENT("qsgw_optics_k_base_factor must be in [1, 16]");
+        if (settings.refine_depth < 0 || settings.refine_depth > 5)
+            throw LIBRPA_INVALID_ARGUMENT("qsgw_optics_k_refine_depth must be in [0, 5]");
+        if (!std::isfinite(settings.refine_tol) || settings.refine_tol < 0.0 ||
+            (settings.refine_depth > 0 && settings.refine_tol <= 0.0))
             throw LIBRPA_INVALID_ARGUMENT(
-                "QSGW fine-k analytic optical wing requires LibRI real-space Cs_data");
+                "qsgw_optics_k_refine_tol must be finite and positive when refine_depth > 0");
+        if (frequencies_ha.empty())
+            throw LIBRPA_INVALID_ARGUMENT("QSGW fine-k optical refinement requires frequency nodes");
+        if (frequencies_ha.size() >
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) / 9U)
+            throw LIBRPA_INVALID_ARGUMENT(
+                "QSGW fine-k optical frequency count exceeds MPI int limit");
+
+        const int n_spin = live_mf.get_n_spins();
+        const int n_states = live_mf.get_n_states();
+        const int n_aos = live_mf.get_n_aos();
+        const int n_spinor = live_mf.get_n_spinor();
+        const int n_dim = n_aos * n_spinor;
+        if (n_aos <= 0 || n_spinor <= 0 ||
+            static_cast<std::size_t>(n_aos) >
+                static_cast<std::size_t>(std::numeric_limits<int>::max()) /
+                    static_cast<std::size_t>(n_aos))
+            throw LIBRPA_INVALID_ARGUMENT("QSGW fine-k AO basis size exceeds BLAS/MPI int limit");
+        if (static_cast<int>(hr_hamiltonian.size()) != n_spin || ao_operators.dimension != n_dim ||
+            n_states != n_dim)
+            throw LIBRPA_INVALID_ARGUMENT(
+                "QSGW fine-k H(R) optical refinement requires complete square localized H/S/r");
+        if (pbc.period.x <= 0 || pbc.period.y <= 0 || pbc.period.z <= 0)
+            throw LIBRPA_INVALID_ARGUMENT(
+                "QSGW fine-k optical refinement requires positive mesh periods");
+
+        if (need_wing)
+        {
+#ifndef LIBRPA_USE_LIBRI
+            throw LIBRPA_RUNTIME_ERROR(
+                "QSGW fine-k analytic optical wing requires LibRI tensor support; build with "
+                "LIBRPA_USE_LIBRI=ON");
+#else
+            if (headwing_cs == nullptr)
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "QSGW fine-k optical wing requires RI coefficients Cs");
+            // Follow PairDensityVertex: empty MPI owners may leave use_libri=false.
+            if (!headwing_cs->data_IJR.empty() ||
+                (!headwing_cs->data_libri.empty() && !headwing_cs->use_libri))
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "QSGW fine-k analytic optical wing requires LibRI real-space Cs_data");
+            const std::size_t n_ch_check = frequencies_ha.size() * 3U;
+            if (basis_aux.nb_total >
+                static_cast<std::size_t>(std::numeric_limits<int>::max()) /
+                    std::max<std::size_t>(1, n_ch_check))
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "QSGW fine-k wing_mu buffer exceeds MPI int limit");
 #endif
+        }
+
+        n_occ_per_spin = extract_insulating_occupations(live_mf, pbc);
+    }
+    catch (const std::invalid_argument& ex)
+    {
+        init_err = 1;
+        init_is_invalid_arg = true;
+        init_err_msg = ex.what();
+    }
+    catch (const std::exception& ex)
+    {
+        init_err = 1;
+        init_err_msg = ex.what();
+    }
+    int global_init_err = 0;
+    MPI_Allreduce(&init_err, &global_init_err, 1, MPI_INT, MPI_MAX, comm.comm);
+    if (global_init_err != 0)
+    {
+        int invalid_flag = init_is_invalid_arg ? 1 : 0;
+        int global_invalid = 0;
+        MPI_Allreduce(&invalid_flag, &global_invalid, 1, MPI_INT, MPI_MAX, comm.comm);
+        const std::string msg =
+            init_err_msg.empty()
+                ? "QSGW fine-k optical refinement validation failed on a participating MPI rank"
+                : init_err_msg;
+        if (global_invalid != 0) throw LIBRPA_INVALID_ARGUMENT(msg);
+        throw LIBRPA_RUNTIME_ERROR(msg);
     }
 
     const int n_spin = live_mf.get_n_spins();
@@ -331,31 +370,12 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
     const int n_aos = live_mf.get_n_aos();
     const int n_spinor = live_mf.get_n_spinor();
     const bool use_soc = n_spinor > 1;
-    const int n_dim = n_aos * n_spinor;
-    if (static_cast<int>(hr_hamiltonian.size()) != n_spin || ao_operators.dimension != n_dim ||
-        n_states != n_dim)
-        throw LIBRPA_INVALID_ARGUMENT(
-            "QSGW fine-k H(R) optical refinement requires complete square localized H/S/r");
-    if (pbc.period.x <= 0 || pbc.period.y <= 0 || pbc.period.z <= 0)
-        throw LIBRPA_INVALID_ARGUMENT("QSGW fine-k optical refinement requires positive mesh periods");
 
-    const auto n_occ_per_spin = extract_insulating_occupations(live_mf, pbc);
-
-    // Prepare LocalizedVelocityPlan and flat block lists once per spin.
+    // Prepare LocalizedVelocityPlan once per spin.
     std::vector<LocalizedVelocityPlan> plans;
-    std::vector<FastHSBlocks> hs_blocks(static_cast<std::size_t>(n_spin));
     plans.reserve(static_cast<std::size_t>(n_spin));
     for (int spin = 0; spin < n_spin; ++spin)
-    {
         plans.emplace_back(hr_hamiltonian[static_cast<std::size_t>(spin)], ao_operators, pbc.latvec);
-        auto& hs = hs_blocks[static_cast<std::size_t>(spin)];
-        hs.dim = n_dim;
-        hs.h_blocks.reserve(hr_hamiltonian[static_cast<std::size_t>(spin)].size());
-        for (const auto& [r, blk] : hr_hamiltonian[static_cast<std::size_t>(spin)])
-            hs.h_blocks.emplace_back(r, &blk);
-        hs.s_blocks.reserve(ao_operators.overlap.size());
-        for (const auto& [r, blk] : ao_operators.overlap) hs.s_blocks.emplace_back(r, &blk);
-    }
 
     const std::array<int, 3> base_period{pbc.period.x, pbc.period.y, pbc.period.z};
     const std::array<bool, 3> active_axis{base_period[0] > 1, base_period[1] > 1,
@@ -370,7 +390,8 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
         for (int a = 0; a < 3; ++a)
         {
             std::int64_t val =
-                active_axis[a] ? static_cast<std::int64_t>(base_period[a]) * settings.base_factor : 1;
+                active_axis[a] ? static_cast<std::int64_t>(base_period[a]) * settings.base_factor
+                               : 1;
             for (int l = 0; l < level; ++l) val *= sub_factor[a];
             m[a] = val;
         }
@@ -396,12 +417,14 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
     int levels_executed = 0;
     for (int cur_level = 0; cur_level < settings.refine_depth; ++cur_level)
     {
-        // Identify unevaluated cells to score at omega0.
         std::vector<std::size_t> to_eval;
         for (std::size_t i = 0; i < cells.size(); ++i)
             if (!cells[i].evaluated) to_eval.push_back(i);
 
         const std::size_t n_eval = to_eval.size();
+        if (n_eval > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw LIBRPA_RUNTIME_ERROR("QSGW fine-k evaluation count exceeds MPI int limit");
+
         std::vector<double> eval_scores(n_eval, 0.0);
         std::atomic<int> local_err{0};
         std::string local_err_msg;
@@ -415,7 +438,7 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
 
 #pragma omp parallel
             {
-                ThreadEigensolveWorkspace ws;
+                LocalizedVelocityWorkspace ws;
 #pragma omp for schedule(dynamic)
                 for (std::ptrdiff_t ii = 0; ii < static_cast<std::ptrdiff_t>(my_indices.size());
                      ++ii)
@@ -433,10 +456,11 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
                         double trace_sum = 0.0;
                         for (int spin = 0; spin < n_spin; ++spin)
                         {
-                            const auto solved = solve_point_with_plan(
-                                hs_blocks[static_cast<std::size_t>(spin)],
-                                plans[static_cast<std::size_t>(spin)], k, ws);
                             const int n_occ = n_occ_per_spin[static_cast<std::size_t>(spin)];
+                            if (n_occ <= 0 || n_occ >= n_states) continue;
+                            const auto solved = solve_localized_velocity(
+                                hr_hamiltonian[static_cast<std::size_t>(spin)], ao_operators,
+                                plans[static_cast<std::size_t>(spin)], k, pbc.latvec, ws);
                             const double direct_gap =
                                 solved.eigenvalues_ha[static_cast<std::size_t>(n_occ)] -
                                 solved.eigenvalues_ha[static_cast<std::size_t>(n_occ - 1)];
@@ -479,21 +503,12 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             }
         }
 
-        int local_err_flag = local_err.load(std::memory_order_relaxed);
-        int global_err = 0;
-        MPI_Allreduce(&local_err_flag, &global_err, 1, MPI_INT, MPI_MAX, comm.comm);
-        if (global_err != 0)
-        {
-            throw LIBRPA_RUNTIME_ERROR(
-                local_err_msg.empty()
-                    ? "QSGW fine-k optical refinement failed on a participating MPI rank"
-                    : local_err_msg);
-        }
+        check_collective_error(
+            comm, local_err.load(std::memory_order_relaxed), local_err_msg,
+            "QSGW fine-k optical refinement failed on a participating MPI rank");
 
         if (n_eval > 0)
         {
-            if (n_eval > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-                throw LIBRPA_RUNTIME_ERROR("QSGW fine-k evaluation count exceeds MPI int limit");
             MPI_Allreduce(MPI_IN_PLACE, eval_scores.data(), static_cast<int>(n_eval), MPI_DOUBLE,
                           MPI_SUM, comm.comm);
             for (std::size_t u = 0; u < n_eval; ++u)
@@ -522,7 +537,6 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
         }
         if (level_cells.empty()) break;
 
-        // Disjoint-set union over level_cells indices [0 .. level_cells.size()-1].
         std::map<std::size_t, std::size_t> cell_to_pos;
         for (std::size_t p = 0; p < level_cells.size(); ++p) cell_to_pos[level_cells[p]] = p;
         std::vector<std::size_t> dsu(level_cells.size());
@@ -548,12 +562,9 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             const auto& cell = cells[level_cells[p]];
             for (const auto& op : sym_ops)
             {
-                Int3Key mapped{};
-                if (try_map_index_under_op(op, cell.idx, cur_grid, mapped))
-                {
-                    const auto it = key_to_cell.find(mapped);
-                    if (it != key_to_cell.end()) unite(p, cell_to_pos.at(it->second));
-                }
+                const Int3Key mapped = map_index_under_op(op, cell.idx, cur_grid);
+                const auto it = key_to_cell.find(mapped);
+                if (it != key_to_cell.end()) unite(p, cell_to_pos.at(it->second));
             }
         }
 
@@ -563,11 +574,12 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
 
         struct CandidateOrbit
         {
-            double avg_indicator = 0.0;
+            std::int64_t score_bin = 0;
             Int3Key min_key{};
             std::vector<std::size_t> members;
         };
         const double threshold = settings.refine_tol * total_indicator;
+        const double bin_unit = 1.0e-12 * total_indicator;
         std::vector<CandidateOrbit> candidates;
         for (auto& [root_id, members] : orbit_map)
         {
@@ -581,16 +593,22 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             }
             const double avg_ind = sum_ind / static_cast<double>(members.size());
             if (avg_ind > threshold)
-                candidates.push_back({avg_ind, min_key, std::move(members)});
+            {
+                const double scaled = avg_ind / bin_unit;
+                const std::int64_t bin =
+                    (std::isfinite(scaled) && scaled < 9.0e18 && scaled > -9.0e18)
+                        ? static_cast<std::int64_t>(std::llround(scaled))
+                        : std::numeric_limits<std::int64_t>::max();
+                candidates.push_back({bin, min_key, std::move(members)});
+            }
         }
         if (candidates.empty()) break;
 
+        // Exact strict weak ordering: quantized score bin descending, then min_key ascending.
         std::sort(candidates.begin(), candidates.end(),
                   [](const CandidateOrbit& a, const CandidateOrbit& b)
                   {
-                      if (std::abs(a.avg_indicator - b.avg_indicator) > 1.0e-12 *
-                          std::max(1.0, std::max(a.avg_indicator, b.avg_indicator)))
-                          return a.avg_indicator > b.avg_indicator;
+                      if (a.score_bin != b.score_bin) return a.score_bin > b.score_bin;
                       return a.min_key < b.min_key;
                   });
 
@@ -628,7 +646,6 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             parent.idx.c[2] = wrap_mod(base_idx.c[2] * sub_factor[2], next_grid[2]);
             parent.level = cur_level + 1;
             parent.weight = child_weight;
-            // unweighted_indicator and evaluated remain exact for the central point!
 
             for (int dx = lo[0]; dx <= hi[0]; ++dx)
                 for (int dy = lo[1]; dy <= hi[1]; ++dy)
@@ -650,10 +667,8 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
     }
 
     // Lift all active cells onto the common finest integer grid M(levels_executed)
-    // and apply exact group averaging over all grid-preserving symmetry operations.
-    // For signed-permutation point groups (cubic, tetragonal, orthorhombic,
-    // rhombohedral, Bi2Se3 C2h) this is an exact identity; for sheared groups
-    // (e.g. hexagonal C6) it guarantees exact point-group invariance with sum(w) == 1.
+    // and apply exact bijective group averaging over all grid-preserving symmetry
+    // automorphisms.
     const auto final_grid = grid_at_level(levels_executed);
     const auto final_ops = collect_grid_preserving_ops(symmetry_context, final_grid);
     std::map<Int3Key, double> merged_weights;
@@ -675,11 +690,8 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             const double share = c.weight / static_cast<double>(final_ops.size());
             for (const auto& op : final_ops)
             {
-                Int3Key mapped{};
-                if (try_map_index_under_op(op, fine_idx, final_grid, mapped))
-                    merged_weights[mapped] += share;
-                else
-                    merged_weights[fine_idx] += share;
+                const Int3Key mapped = map_index_under_op(op, fine_idx, final_grid);
+                merged_weights[mapped] += share;
             }
         }
     }
@@ -687,16 +699,24 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
     std::vector<FinalQuadPoint> quad_points;
     quad_points.reserve(merged_weights.size());
     double weight_sum = 0.0;
+    double weight_comp = 0.0;
     for (const auto& [key, w] : merged_weights)
     {
         if (w <= 0.0) continue;
-        weight_sum += w;
+        // Neumaier compensated summation preserves machine accuracy on large grids.
+        const double t = weight_sum + w;
+        if (std::abs(weight_sum) >= std::abs(w))
+            weight_comp += (weight_sum - t) + w;
+        else
+            weight_comp += (w - t) + weight_sum;
+        weight_sum = t;
         quad_points.push_back(
             {Vector3_Order<double>(static_cast<double>(key.c[0]) / static_cast<double>(final_grid[0]),
                                    static_cast<double>(key.c[1]) / static_cast<double>(final_grid[1]),
                                    static_cast<double>(key.c[2]) / static_cast<double>(final_grid[2])),
              w});
     }
+    weight_sum += weight_comp;
     if (quad_points.empty() || std::abs(weight_sum - 1.0) > 1.0e-10)
         throw LIBRPA_RUNTIME_ERROR(
             "QSGW fine-k optical quadrature failed weight conservation check");
@@ -728,6 +748,15 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             for (const auto& [JR, tensor] : JR_map)
                 if (!tensor.empty())
                     local_R_set.insert(Vector3_Order<int>{JR.second[0], JR.second[1], JR.second[2]});
+
+        int r_overflow =
+            local_R_set.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) / 3U ? 1
+                                                                                                : 0;
+        check_collective_error(
+            comm, r_overflow,
+            r_overflow ? "QSGW fine-k local RI R-vector table exceeds MPI int limit" : "",
+            "QSGW fine-k local RI R-vector table exceeds MPI int limit");
+
         std::vector<int> local_R_ints;
         local_R_ints.reserve(local_R_set.size() * 3);
         for (const auto& Rv : local_R_set)
@@ -739,13 +768,22 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
         const int local_r_ints = static_cast<int>(local_R_ints.size());
         std::vector<int> recv_counts(static_cast<std::size_t>(comm.nprocs), 0);
         MPI_Allgather(&local_r_ints, 1, MPI_INT, recv_counts.data(), 1, MPI_INT, comm.comm);
+
         std::vector<int> displs(static_cast<std::size_t>(comm.nprocs), 0);
-        int total_r_ints = 0;
+        std::int64_t total_r_ints64 = 0;
         for (int r = 0; r < comm.nprocs; ++r)
         {
-            displs[static_cast<std::size_t>(r)] = total_r_ints;
-            total_r_ints += recv_counts[static_cast<std::size_t>(r)];
+            if (total_r_ints64 > static_cast<std::int64_t>(std::numeric_limits<int>::max()))
+                throw LIBRPA_RUNTIME_ERROR(
+                    "QSGW fine-k global RI R-vector gather exceeds MPI int limit");
+            displs[static_cast<std::size_t>(r)] = static_cast<int>(total_r_ints64);
+            total_r_ints64 += static_cast<std::int64_t>(recv_counts[static_cast<std::size_t>(r)]);
         }
+        if (total_r_ints64 > static_cast<std::int64_t>(std::numeric_limits<int>::max()))
+            throw LIBRPA_RUNTIME_ERROR(
+                "QSGW fine-k global RI R-vector gather exceeds MPI int limit");
+        const int total_r_ints = static_cast<int>(total_r_ints64);
+
         std::vector<int> all_r_ints(static_cast<std::size_t>(total_r_ints));
         MPI_Allgatherv(local_R_ints.data(), local_r_ints, MPI_INT, all_r_ints.data(),
                        recv_counts.data(), displs.data(), MPI_INT, comm.comm);
@@ -757,10 +795,18 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
         all_R.assign(R_set.begin(), R_set.end());
         std::map<Vector3_Order<int>, std::size_t> R_to_idx;
         for (std::size_t i = 0; i < all_R.size(); ++i) R_to_idx[all_R[i]] = i;
+
+        std::size_t flat_block_idx = 0;
         for (const auto& [Mu, JR_map] : headwing_cs->data_libri)
             for (const auto& [JR, tensor] : JR_map)
             {
                 if (tensor.empty()) continue;
+                const bool take_block =
+                    !settings.cs_is_replicated ||
+                    (flat_block_idx % static_cast<std::size_t>(comm.nprocs) ==
+                     static_cast<std::size_t>(comm.myid));
+                ++flat_block_idx;
+                if (!take_block) continue;
                 const Vector3_Order<int> Rv{JR.second[0], JR.second[1], JR.second[2]};
                 owned_blocks.push_back({Mu, JR.first, R_to_idx.at(Rv), &tensor});
             }
@@ -799,6 +845,10 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             ch_block = 1;
             r_block = std::min(n_R, std::max<std::size_t>(1, max_mr_elems / n_ao2));
         }
+        r_block = std::min<std::size_t>(
+            r_block, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+        ch_block = std::min<std::size_t>(
+            ch_block, static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2U);
     }
 
     const auto& wfc_part = basis_wfc.get_part_range();
@@ -824,7 +874,7 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
 
 #pragma omp parallel
         {
-            ThreadEigensolveWorkspace ws;
+            LocalizedVelocityWorkspace ws;
             std::vector<cplxdb> head_priv(n_omega * 9, cplxdb{0.0, 0.0});
             double priv_min_direct = std::numeric_limits<double>::infinity();
             double priv_max_vbm = -std::numeric_limits<double>::infinity();
@@ -834,7 +884,8 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(nk_chunk); ++idx)
             {
                 if (local_err.load(std::memory_order_relaxed) != 0) continue;
-                const auto& qp = quad_points[my_quad_indices[c_begin + static_cast<std::size_t>(idx)]];
+                const auto& qp =
+                    quad_points[my_quad_indices[c_begin + static_cast<std::size_t>(idx)]];
                 try
                 {
                     SolvedPointForWing* store =
@@ -851,11 +902,21 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
 
                     for (int spin = 0; spin < n_spin; ++spin)
                     {
-                        const auto solved = solve_point_with_plan(
-                            hs_blocks[static_cast<std::size_t>(spin)],
-                            plans[static_cast<std::size_t>(spin)], qp.kfrac, ws);
+                        const auto solved = solve_localized_velocity(
+                            hr_hamiltonian[static_cast<std::size_t>(spin)], ao_operators,
+                            plans[static_cast<std::size_t>(spin)], qp.kfrac, pbc.latvec, ws);
                         const int n_occ = n_occ_per_spin[static_cast<std::size_t>(spin)];
                         const int n_unocc = n_states - n_occ;
+                        if (n_occ > 0)
+                            priv_max_vbm = std::max(
+                                priv_max_vbm,
+                                solved.eigenvalues_ha[static_cast<std::size_t>(n_occ - 1)]);
+                        if (n_unocc > 0)
+                            priv_min_cbm = std::min(
+                                priv_min_cbm,
+                                solved.eigenvalues_ha[static_cast<std::size_t>(n_occ)]);
+                        if (n_occ == 0 || n_unocc == 0) continue;
+
                         const double vbm = solved.eigenvalues_ha[static_cast<std::size_t>(n_occ - 1)];
                         const double cbm = solved.eigenvalues_ha[static_cast<std::size_t>(n_occ)];
                         const double dgap = cbm - vbm;
@@ -866,8 +927,6 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
                                 "(<= 1e-6 Ha); analytic interband head/wing is ill-defined");
                         }
                         priv_min_direct = std::min(priv_min_direct, dgap);
-                        priv_max_vbm = std::max(priv_max_vbm, vbm);
-                        priv_min_cbm = std::min(priv_min_cbm, cbm);
 
                         if (store)
                         {
@@ -957,22 +1016,15 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
             }
         }
 
-        int local_err_flag = local_err.load(std::memory_order_relaxed);
-        int global_err = 0;
-        MPI_Allreduce(&local_err_flag, &global_err, 1, MPI_INT, MPI_MAX, comm.comm);
-        if (global_err != 0)
-        {
-            throw LIBRPA_RUNTIME_ERROR(
-                local_err_msg.empty()
-                    ? "QSGW fine-k optical accumulation failed on a participating MPI rank"
-                    : local_err_msg);
-        }
+        check_collective_error(
+            comm, local_err.load(std::memory_order_relaxed), local_err_msg,
+            "QSGW fine-k optical accumulation failed on a participating MPI rank");
 
         if (!need_wing || n_R == 0) continue;
 
 #ifdef LIBRPA_USE_LIBRI
         // Accumulate this chunk's wing contribution into M_R, globally reduce M_R,
-        // and contract with owned Cs_data blocks (exact dielecmodel.cpp kernel).
+        // and contract with owned unwrapped Cs_data blocks (exact dielecmodel.cpp kernel).
         for (std::size_t r_begin = 0; r_begin < n_R; r_begin += r_block)
         {
             const std::size_t r_len = std::min(r_block, n_R - r_begin);
@@ -1069,6 +1121,7 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
                                 {
                                     const int n_occ = n_occ_per_spin[static_cast<std::size_t>(spin)];
                                     const int n_unocc = n_states - n_occ;
+                                    if (n_occ == 0 || n_unocc == 0) continue;
                                     const std::size_t n_pairs =
                                         static_cast<std::size_t>(n_occ) *
                                         static_cast<std::size_t>(n_unocc);
@@ -1202,6 +1255,12 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
     MPI_Allreduce(&local_max_vbm, &global_max_vbm, 1, MPI_DOUBLE, MPI_MAX, comm.comm);
     MPI_Allreduce(&local_min_cbm, &global_min_cbm, 1, MPI_DOUBLE, MPI_MIN, comm.comm);
 
+    const double indirect_gap_ha = global_min_cbm - global_max_vbm;
+    if (!std::isfinite(indirect_gap_ha) || indirect_gap_ha <= min_gap_guard_ha)
+        throw LIBRPA_RUNTIME_ERROR(
+            "QSGW fine-k optical refinement encountered a fine-mesh indirect gap closure "
+            "(<= 1e-6 Ha); analytic interband head/wing requires an insulating entering state");
+
     const double cell_volume = std::abs(pbc.latvec.Det());
     if (!(cell_volume > 0.0) || !std::isfinite(cell_volume))
         throw LIBRPA_RUNTIME_ERROR("QSGW fine-k optical refinement requires positive cell volume");
@@ -1213,7 +1272,7 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
     result.total_points = quad_points.size();
     result.levels_executed = levels_executed;
     result.min_direct_gap_ha = global_min_direct_gap;
-    result.indirect_gap_ha = global_min_cbm - global_max_vbm;
+    result.indirect_gap_ha = indirect_gap_ha;
     result.weight_sum = weight_sum;
 
     result.head.resize(n_omega);
@@ -1233,8 +1292,6 @@ RefinedOpticsResult evaluate_refined_qsgw_headwing(
 
     if (need_wing)
     {
-        if (local_wing_mu.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-            throw LIBRPA_RUNTIME_ERROR("QSGW fine-k wing_mu exceeds MPI int limit");
         MPI_Allreduce(MPI_IN_PLACE, local_wing_mu.data(), static_cast<int>(local_wing_mu.size()),
                       MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm.comm);
         result.wing_mu.resize(n_omega);

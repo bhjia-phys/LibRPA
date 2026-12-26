@@ -110,13 +110,16 @@ three 3D Gamma-cell quadrature methods available:
 
 - `lebedev_norm` (`LIBRPA_GAMMA_QUAD_LEBEDEV_NORM`, default): 5810-point
   Lebedev spherical grid intersected with the Selling-reduced Wigner–Seitz
-  planes, with weights normalized by their numerical volume sum $S$.
+  planes, with weights normalized by their numerical volume sum $S$ for 3D GW
+  and cRPA $W^c(\Gamma)$ averaging (RPA correlation trace-log integration
+  retains unnormalized Lebedev solid-angle weights unless `voronoi` is chosen).
 - `lebedev_raw` (`LIBRPA_GAMMA_QUAD_LEBEDEV_RAW`): the same Lebedev ray
   intersections without dividing by $S$.
 - `voronoi` (`LIBRPA_GAMMA_QUAD_VORONOI`, requires `LIBRPA_USE_VORO=ON`):
   constructs the exact 3D Wigner–Seitz Voronoi polyhedron by cutting a
   scale-normalized enclosing box (`vol_gamma = 1`) with all 14 Selling-reduced
-  half-spaces $\pm g_k$ via Voro++.
+  half-spaces $\pm g_k$ via Voro++ (used uniformly across GW, cRPA, and RPA
+  with exact unit weight sum).
 
 For any homogeneous degree-0 integrand $F(\hat{q})$ on the Wigner–Seitz
 polyhedron $\Omega_\Gamma$, decomposing each convex polygonal face $f$ into

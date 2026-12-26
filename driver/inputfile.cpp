@@ -490,6 +490,11 @@ static void validate_input_parameters()
             if (driver::opts.use_2d_dielectric == LIBRPA_SWITCH_ON)
                 throw std::runtime_error(
                     "QSGW fine-k optical refinement requires use_2d_dielectric = false");
+            if (librpa_int::gw_optics(driver::opts).wing &&
+                params.prefix_lri_coeff_hartree.empty())
+                throw std::runtime_error(
+                    "QSGW fine-k optical wing refinement requires prefix_lri_coeff_hartree "
+                    "(dedicated unwrapped LRI coefficients)");
         }
         if (!(params.qsgw_mixing_beta > 0.0 &&
               params.qsgw_mixing_beta <= 1.0) ||

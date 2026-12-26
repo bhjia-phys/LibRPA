@@ -39,6 +39,10 @@ struct CheckpointContext
     bool soc_sector_projection = false;
     bool live_eigenbasis = false;
     bool symmetrize_hamiltonian = false;
+    int gamma_cell_quad = LIBRPA_GAMMA_QUAD_LEBEDEV_NORM;
+    int optics_k_base_factor = 1;
+    int optics_k_refine_depth = 0;
+    double optics_k_refine_tol = 1.0e-3;
 };
 
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,

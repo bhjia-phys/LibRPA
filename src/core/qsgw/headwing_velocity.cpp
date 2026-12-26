@@ -28,7 +28,8 @@ using localized_operator::zero_matrix;
 namespace
 {
 void diagonalize_localized_model(const Matz& hamiltonian, const Matz& overlap_matrix,
-                                 std::vector<double>& eigenvalues, Matz& coefficients)
+                                 std::vector<double>& eigenvalues, Matz& coefficients,
+                                 LocalizedVelocityWorkspace* workspace = nullptr)
 {
     const int n = hamiltonian.nr();
     coefficients = hamiltonian.copy();
@@ -39,19 +40,27 @@ void diagonalize_localized_model(const Matz& hamiltonian, const Matz& overlap_ma
     const int itype = 1;
     const char jobz = 'V', uplo = 'U';
     int info = 0;
-    int lwork = -1;
-    cplxdb query;
-    std::vector<double> real_work(std::max(1, 3 * n - 2));
-    // Use the existing LAPACK ABI on column-major copies. The older
-    // ComplexMatrix zhegv connector passes info by value, losing failure status.
-    zhegv_(&itype, &jobz, &uplo, &n, coefficients.ptr(), &n, overlap.ptr(), &n, eigenvalues.data(),
-           &query, &lwork, real_work.data(), &info);
-    if (info != 0)
-        throw std::runtime_error("Localized generalized eigensolve workspace query failed");
-    lwork = std::max(std::max(1, 2 * n - 1), static_cast<int>(std::ceil(query.real())));
-    std::vector<cplxdb> work(lwork);
-    zhegv_(&itype, &jobz, &uplo, &n, coefficients.ptr(), &n, overlap.ptr(), &n, eigenvalues.data(),
-           work.data(), &lwork, real_work.data(), &info);
+    int n_copy = n;
+    LocalizedVelocityWorkspace local_ws;
+    LocalizedVelocityWorkspace& ws = workspace ? *workspace : local_ws;
+    if (ws.dim != n || ws.work.empty())
+    {
+        ws.dim = n;
+        ws.rwork.resize(static_cast<std::size_t>(std::max(1, 3 * n - 2)));
+        int lwork = -1;
+        cplxdb query{};
+        // Use the existing LAPACK ABI on column-major copies. The older
+        // ComplexMatrix zhegv connector passes info by value, losing failure status.
+        zhegv_(&itype, &jobz, &uplo, &n_copy, coefficients.ptr(), &n_copy, overlap.ptr(), &n_copy,
+               eigenvalues.data(), &query, &lwork, ws.rwork.data(), &info);
+        if (info != 0)
+            throw std::runtime_error("Localized generalized eigensolve workspace query failed");
+        const int opt = std::max(std::max(1, 2 * n - 1), static_cast<int>(std::ceil(query.real())));
+        ws.work.resize(static_cast<std::size_t>(opt));
+    }
+    int lwork = static_cast<int>(ws.work.size());
+    zhegv_(&itype, &jobz, &uplo, &n_copy, coefficients.ptr(), &n_copy, overlap.ptr(), &n_copy,
+           eigenvalues.data(), ws.work.data(), &lwork, ws.rwork.data(), &info);
     if (info != 0)
     {
         std::ostringstream message;
@@ -185,6 +194,25 @@ std::vector<int> images(const int index, const int size)
     return {index <= size / 2 ? index : index - size};
 }
 }  // namespace
+
+LocalizedVelocityResult solve_localized_velocity(const LocalizedMatrix& hamiltonian,
+                                                 const HeadwingAoOperators& operators,
+                                                 const LocalizedVelocityPlan& plan,
+                                                 const Vector3_Order<double>& kpoint_fractional,
+                                                 const Matrix3& lattice_bohr,
+                                                 LocalizedVelocityWorkspace& workspace)
+{
+    const int n = operators.dimension;
+    if (n <= 0 || hamiltonian.empty() || operators.overlap.empty())
+        throw std::invalid_argument("Localized velocity requires a nonempty square H/S model");
+    const Matz h = fourier(hamiltonian, kpoint_fractional, n, lattice_bohr);
+    const Matz s =
+        complete_hermitian_upper(fourier(operators.overlap, kpoint_fractional, n, lattice_bohr));
+    std::vector<double> eigenvalues;
+    Matz coefficients;
+    diagonalize_localized_model(h, s, eigenvalues, coefficients, &workspace);
+    return plan.project(kpoint_fractional, eigenvalues, coefficients);
+}
 
 LocalizedVelocityResult solve_localized_velocity(const LocalizedMatrix& hamiltonian,
                                                  const HeadwingAoOperators& operators,

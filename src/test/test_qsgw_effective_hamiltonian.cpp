@@ -322,6 +322,30 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     assert(read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused)
                .iteration == 1);
     context.symmetrize_hamiltonian = false;
+    // Optical quadrature / fine-k context: non-default settings are persisted and
+    // checked strictly unless LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE=1 is set.
+    context.head_mode = 4;
+    context.gamma_cell_quad = LIBRPA_GAMMA_QUAD_VORONOI;
+    context.optics_k_base_factor = 2;
+    context.optics_k_refine_depth = 2;
+    context.optics_k_refine_tol = 5.0e-4;
+    write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+    assert(read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused)
+               .iteration == 2);
+    context.optics_k_base_factor = 1;
+    ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE");
+    assert(exception_message([&]() {
+               read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+           }).find("optical quadrature") != std::string::npos);
+    ::setenv("LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE", "1", 1);
+    assert(read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused)
+               .iteration == 2);
+    ::unsetenv("LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE");
+    context.head_mode = 0;
+    context.gamma_cell_quad = LIBRPA_GAMMA_QUAD_LEBEDEV_NORM;
+    context.optics_k_base_factor = 1;
+    context.optics_k_refine_depth = 0;
+    context.optics_k_refine_tol = 1.0e-3;
     std::filesystem::remove(path);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);

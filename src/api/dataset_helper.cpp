@@ -550,6 +550,11 @@ void initialize_ds_headwing(Dataset &ds, const LibrpaOptions &opts, const bool n
 
     global::profiler.start("initialize_ds_headwing");
 
+    if (ds.p_headwing)
+    {
+        ds.p_headwing->set_gamma_cell_quad(opts.gamma_cell_quad);
+    }
+
     if (ds.p_headwing && (!need_wing || ds.p_headwing->has_wing()))
     {
         global::profiler.stop("initialize_ds_headwing");

@@ -374,7 +374,10 @@ blocks:
       converges this field at fixed XC within each outer update.
       Hartree feedback defaults to true and requires separate
       `prefix_coul_hartree` and unwrapped binary-v1 `prefix_lri_coeff_hartree`
-      inputs matched to the selected auxiliary basis. Ordinary GW full/cut
+      inputs matched to the selected auxiliary basis. Unwrapped
+      `prefix_lri_coeff_hartree` is also required when `qsgw_optics_k_*`
+      fine-k optical refinement runs with analytic wings (`option_dielect_func`
+      in `{3, 53}`). Ordinary GW full/cut
       Coulomb matrices and folded coefficients remain unchanged.
       `qsgw_headwing_velocity = current_hr` rebuilds velocity from the current
       native-baseline Hamiltonian in the entering E/C frame, then rebuilds

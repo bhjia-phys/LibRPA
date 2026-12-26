@@ -422,8 +422,10 @@ For narrow-gap 3D insulators where the uniform SCF k-mesh oversamples the
 Gamma-neighborhood optical dielectric head and wings, `current_hr` QSGW can
 evaluate both the analytic head and auxiliary-basis wing on a symmetry-closed
 adaptive fine k-quadrature derived from the reconstructed `H(R)`, `S(R)`,
-`r(R)`, and real-space `Cs(R)` operators while preserving the native GW q-mesh
-Gamma cell (`gamma_cell_quad = lebedev_norm` or `voronoi`):
+`r(R)`, and dedicated unwrapped real-space `Cs(R)` operators
+(`prefix_lri_coeff_hartree` / `hartree_lri_blocks`, avoiding BvK folding
+aliasing at off-mesh k-points) while preserving the native GW q-mesh Gamma cell
+(`gamma_cell_quad = lebedev_norm` or `voronoi`):
 
 ```ini
 qsgw_optics_k_base_factor = 2
@@ -438,8 +440,13 @@ lowest-frequency scalar head trace exceeds `qsgw_optics_k_refine_tol` (default
 `1e-3`) times the total trace. The default `(1, 0, 1e-3)` uses the native SCF
 mesh unchanged. Refinement requires `replace_w_head = true`,
 `option_dielect_func` in `{3, 4, 53}`, `qsgw_headwing_velocity = current_hr`,
-`use_2d_dielectric = false`, and an insulating entering state with uniform
-integer band filling across k-points.
+`use_2d_dielectric = false`, an insulating entering state with positive direct
+and indirect fine-mesh gaps, and (when `option_dielect_func` is `3` or `53`)
+dedicated unwrapped LRI coefficients via `prefix_lri_coeff_hartree` /
+`hartree_lri_blocks`. Checkpoints record non-default `gamma_cell_quad` and
+`qsgw_optics_k_*` settings; set `LIBRPA_QSGW_ALLOW_RESTART_OPTICS_CHANGE=1`
+to intentionally warm-restart an existing checkpoint under updated optical
+quadrature settings.
 
 The AO embedding uses the dual reference frame
 `D = S C (C-dagger S C)^-1`, giving `H_AO = D h D-dagger`.

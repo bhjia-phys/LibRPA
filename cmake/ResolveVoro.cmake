@@ -32,6 +32,8 @@ if(LIBRPA_USE_VORO)
     if(TARGET VORO::voro++)
       set(LIBRPA_VORO_TARGET VORO::voro++)
     else()
+      unset(_voro_include_dir CACHE)
+      unset(_voro_library CACHE)
       find_path(_voro_include_dir NAMES voro++.hh
         PATHS "${_voro_prefix}/include" "${_voro_prefix}/include/voro++"
         NO_DEFAULT_PATH)
@@ -65,7 +67,7 @@ if(LIBRPA_USE_VORO)
       "${_voro_source_dir}/src/v_compute.cc"
       "${_voro_source_dir}/src/wall.cc"
     )
-    add_library(librpa_thirdparty_voro STATIC ${_voro_sources})
+    add_library(librpa_thirdparty_voro OBJECT ${_voro_sources})
     set_target_properties(librpa_thirdparty_voro PROPERTIES
       POSITION_INDEPENDENT_CODE ON
       CXX_STANDARD 17

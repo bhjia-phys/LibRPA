@@ -572,12 +572,14 @@ typedef struct
     /*!
      * Available driver values: `lebedev_norm` (default), `lebedev_raw`, `voronoi`.
      * - `lebedev_norm`: 3D Lebedev angular grid with weights normalized by their
-     *   numerical cell volume sum so every constant integrand is exact.
+     *   numerical cell volume sum for GW / cRPA screened-Coulomb \f$W^c(\Gamma)\f$
+     *   averaging so every constant integrand is exact (RPA trace-log correlation
+     *   retains unnormalized Lebedev solid-angle weights unless `voronoi` is set).
      * - `lebedev_raw`: unnormalized 3D Lebedev angular weights
      *   \f$w_j q_{\max,j}^3 / (3 V_\Gamma)\f$.
      * - `voronoi`: exact 3D Wigner-Seitz Voronoi polyhedron face triangulation via
      *   Voro++ with symmetric positive-weight triangle quadrature (requires
-     *   `LIBRPA_USE_VORO=ON`).
+     *   `LIBRPA_USE_VORO=ON`; exact unit weight sum across GW, cRPA, and RPA).
      *
      * Strict 2D calculations retain their separate analytic planar radial average.
      *

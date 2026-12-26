@@ -53,6 +53,14 @@ struct QsgwHamiltonianCache
     void clear();
 };
 
+// Reusable LAPACK workspace for repeated localized generalized eigensolves.
+struct LocalizedVelocityWorkspace
+{
+    std::vector<cplxdb> work;
+    std::vector<double> rwork;
+    int dim = 0;
+};
+
 // Model-control eigensolve. H/S/r conventions and the resulting velocity
 // projection are shared with the native velocity kernel in core/headwing_velocity.h.
 // Production QSGW refreshes retain their live entering E/C frame instead.
@@ -60,6 +68,15 @@ LocalizedVelocityResult solve_localized_velocity(const LocalizedMatrix& hamilton
                                                  const HeadwingAoOperators& operators,
                                                  const Vector3_Order<double>& kpoint_fractional,
                                                  const Matrix3& lattice_bohr);
+
+// Workspace-reusing overload for streaming k-point evaluation using a
+// pre-built LocalizedVelocityPlan.
+LocalizedVelocityResult solve_localized_velocity(const LocalizedMatrix& hamiltonian,
+                                                 const HeadwingAoOperators& operators,
+                                                 const LocalizedVelocityPlan& plan,
+                                                 const Vector3_Order<double>& kpoint_fractional,
+                                                 const Matrix3& lattice_bohr,
+                                                 LocalizedVelocityWorkspace& workspace);
 
 struct HamiltonianReconstructionResult
 {

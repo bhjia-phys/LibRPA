@@ -223,15 +223,20 @@ void driver::task_qsgw()
     controls.state_high = driver_params.i_state_high;
     controls.interband_velocity = driver_params.constants_choice == "aims";
     controls.expand_ibz = driver_params.crpa_enabled;
+    const bool need_fine_optics_wing =
+        (driver_params.qsgw_optics_k_base_factor > 1 ||
+         driver_params.qsgw_optics_k_refine_depth > 0) &&
+        librpa_int::gw_optics(opts).wing;
     std::optional<librpa::reader::HartreeCoulombQ0> hartree_metric;
     std::vector<librpa::reader::HartreeLriBlock> hartree_lri;
-    if (controls.update_hartree)
-        root_stage("QSGW dedicated Hartree metric input",
+    if (controls.update_hartree || need_fine_optics_wing)
+        root_stage("QSGW dedicated unwrapped LRI / Hartree metric input",
                    [&]
                    {
-                       hartree_metric = read_hartree_coulomb_q0(
-                           driver_params.input_dir, driver_params.prefix_coul_hartree,
-                           driver_params.version_coul_reader, get_bool(opts.use_shrink_abfs));
+                       if (controls.update_hartree)
+                           hartree_metric = read_hartree_coulomb_q0(
+                               driver_params.input_dir, driver_params.prefix_coul_hartree,
+                               driver_params.version_coul_reader, get_bool(opts.use_shrink_abfs));
                        hartree_lri = read_hartree_lri_blocks(driver_params.input_dir,
                                                              driver_params.prefix_lri_coeff_hartree,
                                                              get_bool(opts.use_shrink_abfs));
@@ -310,6 +315,9 @@ void driver::task_qsgw()
                 input.hartree_n_aux = hartree_metric->dimension;
                 input.hartree_coulomb_q0_ri =
                     reinterpret_cast<const double*>(hartree_metric->values.data());
+            }
+            if (!hartree_lri.empty())
+            {
                 for (const auto& block : hartree_lri)
                     hartree_lri_views.push_back(
                         {block.atom_i,

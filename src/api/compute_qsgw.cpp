@@ -327,10 +327,6 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
             if (!local) optical.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
             initialize_ds_headwing(*ds, optical, wing);
         },
-        [ds](const LibrpaOptions& opts) -> const Cs_LRI&
-        {
-            return opts.use_shrink_abfs == LIBRPA_SWITCH_ON ? ds->cs_data_shrink : ds->cs_data;
-        },
         [ds](const LibrpaOptions& opts, std::vector<Matz> head_tensors,
              std::vector<Matz> wing_mu_tensors, bool need_wing)
         {

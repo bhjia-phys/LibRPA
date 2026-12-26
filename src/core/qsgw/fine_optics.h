@@ -20,6 +20,11 @@ struct RefinedOpticsSettings
     int refine_depth = 0;
     double refine_tol = 1.0e-3;
     int max_refined_parents_per_level = 1024;
+    // Set true when headwing_cs holds an identical full copy on every rank
+    // (for example, QSGW Task's broadcast unwrapped hartree_cs_raw), so each
+    // physical (Mu, J, R) block is assigned deterministically to one rank.
+    // Leave false when headwing_cs already uses additive distributed ownership.
+    bool cs_is_replicated = false;
 };
 
 struct RefinedOpticsResult
@@ -37,11 +42,13 @@ struct RefinedOpticsResult
 
 // Evaluate 3D QSGW optical head (and, when need_wing is true, auxiliary-basis wing)
 // on a symmetry-closed adaptive fine k-quadrature built from the reconstructed
-// localized operators H(R), S(R), r(R) and real-space RI coefficients Cs(R).
+// localized operators H(R), S(R), r(R) and unwrapped real-space RI coefficients Cs(R).
 //
-// Requires an insulating entering state with uniform integer band occupancy across
-// the native mesh. Streams k-points in bounded chunks across MPI ranks and OpenMP
-// threads so extra host memory remains bounded independently of total_points.
+// Requires an insulating entering state with uniform integer band occupancy per spin
+// channel across the native mesh and positive direct and indirect fine-mesh gaps.
+// Streams k-points in bounded chunks across MPI ranks and OpenMP threads so chunked
+// eigensolution and wing-contraction buffers stay bounded independently of total_points
+// (while adaptive cell/quadrature point metadata scales with total_points).
 // Does not modify diele_func's GW q-mesh Gamma cell (pbc.period).
 RefinedOpticsResult evaluate_refined_qsgw_headwing(
     const MeanField& live_mf,

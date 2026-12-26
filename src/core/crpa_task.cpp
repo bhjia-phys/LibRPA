@@ -158,8 +158,9 @@ CrpaTaskResult evaluate_crpa_task_from_response(CrpaTaskContext& ds, const Librp
     {
         auto optical_options = opts;
         optical_options.use_symmetry_rpa = optical_options.use_symmetry_gw = LIBRPA_SWITCH_OFF;
+        if (optical_options.gamma_cell_quad == LIBRPA_GAMMA_QUAD_LEBEDEV_RAW)
+            optical_options.gamma_cell_quad = LIBRPA_GAMMA_QUAD_LEBEDEV_NORM;
         constrained_headwing = ds.make_headwing(optical_options, true, &model.selection);
-        constrained_headwing->normalize_gamma_cell_weights = true;
         context.constrained_headwing = constrained_headwing.get();
     }
     std::vector<CorrelatedSubspace*> frames;
@@ -184,10 +185,10 @@ CrpaTaskResult compute_crpa_task(CrpaTaskContext& dataset, const LibrpaOptions& 
         // retain every original full-BZ state and velocity for both response models.
         auto optical_options = opts;
         optical_options.use_symmetry_rpa = optical_options.use_symmetry_gw = LIBRPA_SWITCH_OFF;
+        if (optical_options.gamma_cell_quad == LIBRPA_GAMMA_QUAD_LEBEDEV_RAW)
+            optical_options.gamma_cell_quad = LIBRPA_GAMMA_QUAD_LEBEDEV_NORM;
         full_headwing = ds->make_headwing(optical_options, true, nullptr);
         constrained_headwing = ds->make_headwing(optical_options, true, &model.selection);
-        full_headwing->normalize_gamma_cell_weights = true;
-        constrained_headwing->normalize_gamma_cell_weights = true;
         context.full_headwing = full_headwing.get();
         context.constrained_headwing = constrained_headwing.get();
     }
