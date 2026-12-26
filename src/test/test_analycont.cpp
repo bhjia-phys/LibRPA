@@ -110,12 +110,69 @@ void test_analycont_pade_source_data()
     assert(source_xs.size() == n_pars);
     assert(source_data.size() == n_pars);
 
-    const int expected_indices[n_pars] = {0, 2, 4, 7};
+    const int expected_indices[n_pars] = {0, 2, 5, 7};
     for (int i = 0; i != n_pars; ++i)
     {
         assert(source_xs[i] == xs[expected_indices[i]]);
         assert(source_data[i] == data[expected_indices[i]]);
     }
+
+    // Verify quasi-uniform endpoint-anchored subsampling across all 1 <= M <= N <= 32.
+    for (int total = 1; total <= 32; ++total)
+    {
+        std::vector<cplxdb> all_xs(total), all_data(total);
+        initialize_1_over_x_minus_x0_data(total, {2.0, 2.0}, all_xs, all_data);
+        for (int m = 1; m <= total; ++m)
+        {
+            librpa_int::AnalyContPade sub(m, all_xs, all_data);
+            const auto &sx = sub.get_source_xs();
+            assert(static_cast<int>(sx.size()) == m);
+            assert(sx.front() == all_xs.front());
+            if (m > 1)
+            {
+                assert(sx.back() == all_xs.back());
+                int min_step = total, max_step = 0;
+                int prev_idx = 0;
+                for (int p = 1; p < m; ++p)
+                {
+                    const int cur_idx = static_cast<int>(std::round(sx[p].imag())) - 1;
+                    assert(cur_idx > prev_idx);
+                    min_step = std::min(min_step, cur_idx - prev_idx);
+                    max_step = std::max(max_step, cur_idx - prev_idx);
+                    prev_idx = cur_idx;
+                }
+                assert(max_step - min_step <= 1);
+            }
+        }
+    }
+
+    // Regression for N=24, M=16 log-spaced minimax-like grid with a deep semi-core pole:
+    // integer division 24/15 == 1 previously dropped synthetic indices 15..22 (~[0.93, 23.8] Ha)
+    // while keeping index 23 (37.8 Ha).
+    constexpr int n24 = 24;
+    constexpr int m16 = 16;
+    std::vector<cplxdb> log_xs(n24), multi_pole(n24);
+    const auto exact_multi_pole = [](cplxdb z) -> cplxdb {
+        return 0.08 / (z - cplxdb{-0.04, 0.0}) + 0.35 / (z - cplxdb{-0.65, 0.0}) +
+               1.20 / (z - cplxdb{-3.40, 0.0}) + 0.90 / (z - cplxdb{1.15, 0.0}) +
+               0.55 / (z - cplxdb{-8.20, 0.0});
+    };
+    for (int i = 0; i < n24; ++i)
+    {
+        const double w = 9.0e-4 * std::pow(37.8 / 9.0e-4, static_cast<double>(i) / (n24 - 1));
+        log_xs[i] = {0.0, w};
+        multi_pole[i] = exact_multi_pole(log_xs[i]);
+    }
+    librpa_int::AnalyContPade pade_24_16(m16, log_xs, multi_pole);
+    const auto &sel24 = pade_24_16.get_source_xs();
+    assert(sel24.size() == m16);
+    // Indices 15..22 must be represented in the upper half of the selected grid.
+    int upper_mid_count = 0;
+    for (const auto &pt : sel24)
+        if (pt.imag() > log_xs[14].imag() && pt.imag() < log_xs[23].imag()) ++upper_mid_count;
+    assert(upper_mid_count >= 5);
+    const cplxdb deep_eval{-3.05, 0.0};
+    assert(std::abs(pade_24_16.get(deep_eval) - exact_multi_pole(deep_eval)) < 1.0e-9);
 }
 
 void test_analycont_pade_resample_imag_grid()

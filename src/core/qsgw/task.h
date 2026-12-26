@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "task_context.h"
 #include "../meanfield_mpi.h"
@@ -76,6 +77,7 @@ public:
     void set_hr_atom_pair_images(bool enabled);
     void set_static_basis(const std::string& basis);
     void set_smooth_degeneracy_ev(double width_ev);
+    void set_offdiag_zero_mode(const std::string& mode);
     void set_symmetrize_hamiltonian(bool enabled);
     void set_input(TaskInput input);
     void set_output(std::function<void(const TaskOutput&)> sink);
@@ -98,6 +100,9 @@ private:
     bool hr_atom_pair_images_ = false;
     bool live_eigenbasis_staticization_ = true;
     double smooth_degeneracy_width_ha_ = 0.3 / 27.211386245988;
+    std::string offdiag_zero_mode_ = "pade";
     bool symmetrize_hamiltonian_ = false;
 };
+
+std::vector<int> parse_qsgw_dump_kpair_spec(const std::string& spec, int nk);
 }  // namespace librpa_int::qsgw

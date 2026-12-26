@@ -368,6 +368,16 @@ void TFGrids::set_finite_beta_rpa_grid(const std::vector<double> &times, double 
 
 double TFGrids::generate_minimax(double emin, double emax, double regulation)
 {
+    if (n_grids == 0)
+        throw LIBRPA_RUNTIME_ERROR("minimax grid size must be positive");
+    if (!std::isfinite(emin) || !std::isfinite(emax) || !std::isfinite(regulation) ||
+        !(emin > 0.0) || !(emax >= emin) || regulation < 0.0)
+    {
+        throw LIBRPA_RUNTIME_ERROR("invalid minimax energy range or regularization (n=" +
+                                   std::to_string(n_grids) + ", emin=" + std::to_string(emin) +
+                                   ", emax=" + std::to_string(emax) +
+                                   ", reg=" + std::to_string(regulation) + ")");
+    }
     grid_type = LIBRPA_TFGRID_MINIMAX;
     set_time();
 

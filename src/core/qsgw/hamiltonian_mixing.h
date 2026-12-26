@@ -42,7 +42,8 @@ public:
         const SpinKMatrixMap& output,
         const SpinKMatrixMap* band_input = nullptr,
         const SpinKMatrixMap* band_output = nullptr,
-        SpinKMatrixMap* band_mixed = nullptr);
+        SpinKMatrixMap* band_mixed = nullptr,
+        std::vector<int> active_window = {});
 
     void reset();
     const std::vector<double>& last_weights() const { return last_weights_; }
@@ -54,6 +55,7 @@ private:
         SpinKMatrixMap residual;
         SpinKMatrixMap damped;
         SpinKMatrixMap band_damped;
+        std::vector<int> active_window;
         bool has_band = false;
     };
 
