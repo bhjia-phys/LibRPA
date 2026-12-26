@@ -629,16 +629,27 @@ struct DriverParams
     bool qsgw_hr_atom_pair_images;
 
     //! Staticization basis for the QSGW correlation potential Mode B:
-    //! fixed_reference (immutable initial KS basis) or live_eigenbasis
-    //! (rotate imaginary-axis Sigma into the entering eigenstates before
-    //! Mode B and rotate the static potential back to the reference basis).
+    //! live_eigenbasis (rotate imaginary-axis Sigma into the entering eigenstates
+    //! before Mode B and rotate the static potential back to the reference basis)
+    //! or fixed_reference (immutable initial KS basis).
     //! @par Default
-    //! fixed_reference
+    //! live_eigenbasis
     //! @par Status
     //! Experimental
     //! @since Unreleased
     std::string qsgw_static_basis;
 
+    //! Gaussian energy-difference width in eV for smooth Mode B off-diagonal
+    //! value blending near accidental degeneracies:
+    //! w = exp(-((e_i - e_j) / sigma)^2), blending H_{ij}((e_i + e_j)/2) into
+    //! the Mode B zero-energy off-diagonal value. Set to 0 for exact unsmoothed
+    //! Mode B.
+    //! @par Default
+    //! 0.3
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double qsgw_smooth_degeneracy_ev;
     //! Audit the raw assembled SCF-grid QSGW Hamiltonian against all active
     //! crystal/magnetic symmetry operations and apply the exact Reynolds group
     //! average before mixing and diagonalization. Raw covariance violations

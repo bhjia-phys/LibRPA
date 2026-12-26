@@ -4,9 +4,9 @@ Use `task = qsgw` for both molecular and periodic calculations. The library task
 constructs self-energies in the immutable initial KS basis and updates the
 eigenvalues and wavefunctions each iteration.
 Mode B evaluates whole degenerate blocks at their current level energies
-and interlevel entries at the Fermi energy. See the source-only note
-`docs/theory/qsgw/staticization.md`. For singleton levels this gives the
-usual diagonal and off-diagonal prescription.
+and interlevel entries at the Fermi energy. See
+[the static correlation potential](../theory/qsgw/staticization.md). For singleton
+levels this gives the usual diagonal and off-diagonal prescription.
 This fixed-reference prescription is retained throughout iteration and restart.
 It is distinct from applying Mode B in the current eigenbasis and rotating the
 result back, even with exact analytic continuation.
@@ -692,15 +692,24 @@ the derivative of this same exported H(R). A live `current_hr` restart
 must retain the same choice and centers. The default is false. The band
 and Hartree interpolation setting `option_bvk_remap` remains independent.
 
-The optional `qsgw_static_basis = live_eigenbasis` rotates the imaginary-axis
+By default, `qsgw_static_basis = live_eigenbasis` rotates the imaginary-axis
 correlation self-energy into the entering eigenstates before Mode B
 staticization and rotates the resulting static potential back to the fixed
-reference basis (`fixed_reference` remains the default). This preserves exact
+reference basis (`qsgw_static_basis = fixed_reference` restores the previous
+immutable initial-KS-basis staticization). This preserves exact
 crystal-symmetry covariance when bands of different representations cross
 between outer iterations. Checkpoints tag this mode; a completed iteration-1
 `fixed_reference` checkpoint (whose entering state is the initial reference)
 may continue under `live_eigenbasis`, while iteration `> 1` mismatches are
-rejected.
+rejected. To remove the Mode B discontinuity when two distinct bands undergo
+an accidental near-degeneracy in the valence/conduction spectrum, `qsgw_smooth_degeneracy_ev`
+(default `0.3` eV) smoothly blends the off-diagonal static potential with
+weight $w = \exp(-((e_i - e_j)/\sigma)^2 - (\bar{e}/E_{\mathrm{win}})^8)$
+($\bar{e} = (e_i + e_j)/2$, $E_{\mathrm{win}} = 22\text{ eV}$) between the
+mean-energy Hermitian continuation $H_{ij}(\bar{e})$ and the Mode B zero-energy
+value ($w = 0$ for $|\Delta e| \ge 6\sigma$ or $|\bar{e}| \ge 34.1\text{ eV}$,
+leaving separated pairs and deep semi-core shells identical to pure Mode B;
+set `qsgw_smooth_degeneracy_ev = 0` for exact unsmoothed Mode B).
 
 The optional `qsgw_symmetrize_hamiltonian = true` (default `false`) enables
 an audit-then-symmetrize Reynolds projection of the assembled SCF-grid

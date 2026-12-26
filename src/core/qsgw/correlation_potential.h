@@ -5,6 +5,7 @@
 
 #include "../../math/matrix_m.h"
 #include "../meanfield.h"
+#include "../timefreq.h"
 #include "librpa_enums.h"
 
 namespace librpa_int
@@ -30,8 +31,34 @@ struct CorrelationPotentialSettings
     std::vector<cplxdb> resample_imagfreqs;
     bool spinor_pt = false;
     bool is_fd_matsubara = false;
+    // Optional real scalar weights applied to the Hermitian part
+    //   H(i omega_f) = 0.5 * (Sigma(i omega_f) + Sigma(i omega_f)^dagger)
+    // for distinct-level off-diagonal blocks (a != b) in Mode B:
+    //   V_c(a, b) = sum_f w_f * H_{a, b}(i omega_f).
+    // Empty (default) preserves the original per-block/per-element analytic continuation.
+    // Diagonal level blocks (a == b) always retain energy-dependent continuation.
+    std::vector<double> offdiag_zero_weights;
     double symmetry_degeneracy_tol_ha = 0.0;
+    // Optional Gaussian energy-difference width (in Ha) for Mode B off-diagonal
+    // value blending near accidental degeneracies, modulated by a smooth octic
+    // mean-energy envelope exp(-(|(e_i + e_j)/2| / E_win)^8) around E_F:
+    //   w = exp(-((e_i - e_j) / sigma)^2 - (|(e_i + e_j)/2| / E_win)^8),
+    //   V_c(i, j) = w * H_{i,j}((e_i + e_j)/2) + (1 - w) * V_c^{ModeB,0}(i, j).
+    // Zero width (default in low-level settings) preserves exact unsmoothed Mode B.
+    // Zero window disables the mean-energy envelope; default 22 eV keeps deep
+    // semi-core shells at pole-free E = 0 Mode B.
+    double smooth_degeneracy_width_ha = 0.0;
+    double smooth_degeneracy_window_ha = 22.0 / 27.211386245988;
 };
+
+// Solve C_t2f^T w = 2 * w_tau so sum_f w_f H(i omega_f) algebraically cancels the
+// GreenX cosine transform matrix and recovers 2 * sum_n w_tau_n Sigma_c^cos(tau_n).
+std::vector<double> compute_minimax_zero_frequency_weights(const TFGrids& tfg);
+
+// Even-frequency Lagrange weights in x = omega^2 at x = 0:
+//   w_j = prod_{l != j} omega_l^2 / (omega_l^2 - omega_j^2).
+std::vector<double> compute_even_lagrange_zero_weights(
+    const std::vector<double>& source_frequencies);
 
 Matz build_qsgw_correlation_potential(
     const MeanField& meanfield,

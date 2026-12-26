@@ -12,12 +12,16 @@
 
 #include "../core/analycont.h"
 #include "../core/qsgw/correlation_potential.h"
+#include "../core/timefreq.h"
 
 using librpa_int::AnalyContPade;
 using librpa_int::cplxdb;
 using librpa_int::Matz;
 using librpa_int::MeanField;
+using librpa_int::TFGrids;
 using librpa_int::qsgw::build_qsgw_correlation_potential;
+using librpa_int::qsgw::compute_even_lagrange_zero_weights;
+using librpa_int::qsgw::compute_minimax_zero_frequency_weights;
 using librpa_int::qsgw::CorrelationPotentialMode;
 using librpa_int::qsgw::CorrelationPotentialSettings;
 
@@ -645,6 +649,207 @@ void test_degenerate_block_covariance()
     }
 }
 
+void test_minimax_zero_frequency_weights_recover_tau_integral()
+{
+    TFGrids tfg(16);
+    tfg.generate_minimax(0.0114, 25.0);
+    const auto weights = compute_minimax_zero_frequency_weights(tfg);
+    const auto freqs = tfg.get_freq_nodes();
+    const auto taus = tfg.get_time_nodes();
+    const auto wtaus = tfg.get_time_weights();
+    const auto& cmat = tfg.get_costrans_t2f();
+    const auto& smat = tfg.get_sintrans_t2f();
+    assert(weights.size() == 16);
+
+    double l1 = 0.0;
+    for (double w : weights) l1 += std::abs(w);
+    assert(l1 > 1.0 && l1 < 5.0);
+
+    // Exact pole self-energy in imaginary time transformed via actual GreenX C/S matrices.
+    const std::vector<double> poles{0.035, 0.12, 0.75, 3.2};
+    for (const double eps : poles)
+    {
+        double tau_integral = 0.0;
+        std::vector<double> ft(16);
+        for (int n = 0; n < 16; ++n)
+        {
+            ft[n] = -0.5 * std::exp(-eps * taus[n]);
+            tau_integral += 2.0 * wtaus[n] * ft[n];
+        }
+        double recovered = 0.0;
+        for (int m = 0; m < 16; ++m)
+        {
+            double hm = 0.0;
+            for (int n = 0; n < 16; ++n) hm += cmat(m, n) * ft[n];
+            recovered += weights[m] * hm;
+        }
+        assert(std::abs(recovered - tau_integral) < 1.0e-12 * std::abs(tau_integral));
+        const double exact = -1.0 / eps;
+        assert(std::abs(recovered - exact) < 1.0e-6 * std::abs(exact));
+    }
+
+    // Verify full 4-band spinor PT-doublet covariance under mirror-plane rank-2 + 1e-14 noise,
+    // random U(2) rotations, and antiunitary time reversal T: Sigma(-k, iw) = J Sigma(k, iw)^T J^dagger.
+    MeanField mf(1, 1, 4, 2, 2);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = -0.50;
+    mf.get_eigenvals()[0](0, 1) = -0.50 + 1.0e-12;
+    mf.get_eigenvals()[0](0, 2) = 0.40;
+    mf.get_eigenvals()[0](0, 3) = 0.40 + 2.0e-12;
+
+    std::map<double, Matz> sigma_k;
+    for (int m = 0; m < 16; ++m)
+    {
+        Matz mat(4, 4, librpa_int::MAJOR::ROW);
+        mat.zero_out();
+        const auto pole_ha = [&](double eps) -> std::pair<double, double>
+        {
+            double h = 0.0, a = 0.0;
+            for (int n = 0; n < 16; ++n)
+            {
+                const double ft = -0.5 * std::exp(-eps * taus[n]);
+                h += cmat(m, n) * ft;
+                a += smat(m, n) * ft;
+            }
+            return {h, a};
+        };
+        const auto add_block = [&](int r, int c, cplxdb res, double eps)
+        {
+            const auto [h, a] = pole_ha(eps);
+            const cplxdb h_rc = res * h;
+            const cplxdb a_rc = res * a;
+            mat(r, c) += h_rc + cplxdb(0.0, 1.0) * a_rc;
+            if (r != c) mat(c, r) += std::conj(h_rc) + cplxdb(0.0, 1.0) * std::conj(a_rc);
+        };
+        // Diagonal 2x2 doublets
+        add_block(0, 0, cplxdb(0.4, 0.0), 0.8);
+        add_block(1, 1, cplxdb(0.4, 0.0), 0.8);
+        add_block(2, 2, cplxdb(0.35, 0.0), 0.9);
+        add_block(3, 3, cplxdb(0.35, 0.0), 0.9);
+        // Mirror-plane rank-2 off-diagonal block with genuinely complex residues
+        // plus 1e-14 mirror-forbidden noise
+        add_block(0, 2, cplxdb(0.02, 0.017), 0.05);
+        add_block(0, 2, cplxdb(0.15, -0.09), 0.60);
+        add_block(1, 3, cplxdb(0.015, -0.011), 0.06);
+        add_block(1, 3, cplxdb(0.12, 0.07), 0.70);
+        const double noise = 1.5e-14 * ((m % 3) - 1.0);
+        mat(0, 3) += cplxdb(noise, -0.7 * noise);
+        mat(3, 0) += cplxdb(noise, 0.7 * noise);
+        mat(1, 2) += cplxdb(-0.8 * noise, 0.5 * noise);
+        mat(2, 1) += cplxdb(-0.8 * noise, -0.5 * noise);
+        sigma_k.emplace(freqs[m], std::move(mat));
+    }
+
+    // Construct unitary rotation U = diag(Ua, Ub) and time-reversed partner Sigma(-k, iw) = U^dagger Sigma^T U
+    Matz u(4, 4, librpa_int::MAJOR::ROW);
+    u.zero_out();
+    const double th1 = 0.63, th2 = 1.11;
+    u(0, 0) = std::cos(th1);
+    u(0, 1) = std::polar(std::sin(th1), 0.42);
+    u(1, 0) = -std::conj(u(0, 1));
+    u(1, 1) = std::cos(th1);
+    u(2, 2) = std::cos(th2);
+    u(2, 3) = std::polar(std::sin(th2), -0.87);
+    u(3, 2) = -std::conj(u(2, 3));
+    u(3, 3) = std::cos(th2);
+
+    std::map<double, Matz> sigma_rot, sigma_tr;
+    for (const double f : freqs)
+    {
+        const auto& sk = sigma_k.at(f);
+        sigma_rot.emplace(f, transpose(u, true) * sk * u);
+        Matz tr(4, 4, librpa_int::MAJOR::ROW);
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) tr(r, c) = sk(c, r);
+        sigma_tr.emplace(f, transpose(u, true) * tr * u);
+    }
+
+    CorrelationPotentialSettings s_lin;
+    s_lin.mode = CorrelationPotentialMode::ModeB;
+    s_lin.spinor_pt = true;
+    s_lin.offdiag_zero_weights = weights;
+
+    CorrelationPotentialSettings s_def;
+    s_def.mode = CorrelationPotentialMode::ModeB;
+    s_def.spinor_pt = true;
+
+    const auto vc_k = build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, s_lin);
+    const auto vc_rot = build_qsgw_correlation_potential(mf, freqs, sigma_rot, 0, 0, s_lin);
+    const auto vc_tr = build_qsgw_correlation_potential(mf, freqs, sigma_tr, 0, 0, s_lin);
+    const auto vc_def = build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, s_def);
+
+    const auto exp_rot = transpose(u, true) * vc_k * u;
+    Matz vc_k_conj(4, 4, librpa_int::MAJOR::ROW);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) vc_k_conj(r, c) = std::conj(vc_k(r, c));
+    const auto exp_tr = transpose(u, true) * vc_k_conj * u;
+
+    assert(std::abs(vc_k(0, 2).imag()) > 1.0e-2);
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            assert_close(vc_k(r, c), std::conj(vc_k(c, r)), 1.0e-15);
+            assert_close(vc_rot(r, c), exp_rot(r, c), 1.0e-13);
+            assert_close(vc_tr(r, c), exp_tr(r, c), 1.0e-13);
+            // Diagonal 2x2 doublet blocks must match default energy-dependent continuation exactly.
+            if ((r / 2) == (c / 2))
+                assert_close(vc_k(r, c), vc_def(r, c), 1.0e-15);
+        }
+    }
+
+    // Mixed 1x1 singleton + 2x2 doublet test
+    MeanField mf_mix(1, 1, 3, 3, 1);
+    mf_mix.get_efermi() = 0.0;
+    mf_mix.get_eigenvals()[0](0, 0) = -0.6;
+    mf_mix.get_eigenvals()[0](0, 1) = 0.2;
+    mf_mix.get_eigenvals()[0](0, 2) = 0.7;
+    std::map<double, Matz> sig_mix;
+    for (int m = 0; m < 16; ++m)
+    {
+        Matz mat(3, 3, librpa_int::MAJOR::ROW);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                mat(r, c) = sigma_k.at(freqs[m])(r, c);
+        sig_mix.emplace(freqs[m], std::move(mat));
+    }
+    CorrelationPotentialSettings s_mix = s_lin;
+    s_mix.spinor_pt = false;
+    const auto vc_mix = build_qsgw_correlation_potential(mf_mix, freqs, sig_mix, 0, 0, s_mix);
+    assert_close(vc_mix(0, 2), vc_k(0, 2), 1.0e-14);
+    assert_close(vc_mix(2, 0), std::conj(vc_mix(0, 2)), 1.0e-15);
+
+    // Even Lagrange weights check & validation checks
+    const auto w_lag = compute_even_lagrange_zero_weights(freqs);
+    assert(w_lag.size() == 16);
+    double sum_lag = 0.0;
+    for (double w : w_lag) sum_lag += w;
+    assert(std::abs(sum_lag - 1.0) < 1.0e-12);
+
+    // Invalid configurations must throw
+    auto expect_invalid = [](auto fn)
+    {
+        try { fn(); }
+        catch (const std::invalid_argument&) { return; }
+        assert(false);
+    };
+    expect_invalid([&]() {
+        CorrelationPotentialSettings bad = s_lin;
+        bad.mode = CorrelationPotentialMode::ModeA;
+        build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, bad);
+    });
+    expect_invalid([&]() {
+        CorrelationPotentialSettings bad = s_lin;
+        bad.offdiag_zero_weights.pop_back();
+        build_qsgw_correlation_potential(mf, freqs, sigma_k, 0, 0, bad);
+    });
+    expect_invalid([&]() {
+        TFGrids bad_tfg(4);
+        bad_tfg.generate_evenspaced(0.1, 0.5);
+        compute_minimax_zero_frequency_weights(bad_tfg);
+    });
+}
+
 void test_symmetry_multiplet_roundoff_covariance()
 {
     using namespace librpa_int;
@@ -892,8 +1097,185 @@ void test_live_eigenbasis_band_crossing_covariance()
         for (int j = 0; j < 3; ++j) assert_close(vc_eye_live(i, j), vc_eye_fixed(i, j), 1.0e-13);
 }
 
+void test_smooth_mode_b_accidental_crossing_and_far_band_identity()
+{
+    using namespace librpa_int;
+    constexpr double ha2ev = 27.211386245988;
+    const double sigma_ha = 0.30 / ha2ev;
+    const std::vector<double> w{0.04, 0.09, 0.2, 0.45, 0.9, 1.6, 2.8, 4.5, 7.0, 11.0};
+
+    // 1. Accidental near-degeneracy at +7.95 eV rotated by 38 deg (mimics MoS2 bands 19-20).
+    const double e0 = 7.95 / ha2ev;
+    const double split_ha = 0.0008 / ha2ev;  // 0.8 meV splitting
+    const double theta = 0.663225;           // 38 degrees
+    Matz u2(2, 2, MAJOR::ROW);
+    u2(0, 0) = std::cos(theta);
+    u2(0, 1) = std::polar(std::sin(theta), 0.37);
+    u2(1, 0) = -std::conj(u2(0, 1));
+    u2(1, 1) = std::cos(theta);
+
+    std::map<double, Matz> sigma_rot;
+    for (double f : w)
+    {
+        Matz diag(2, 2, MAJOR::ROW);
+        diag.zero_out();
+        diag(0, 0) = -0.08 / cplxdb(-1.2, f) - 0.06 / cplxdb(1.8, f);
+        diag(1, 1) = -0.32 / cplxdb(-0.75, f) - 0.14 / cplxdb(2.2, f);
+        sigma_rot[f] = transpose(u2, true) * diag * u2;
+    }
+
+    MeanField mf_exact(1, 1, 2, 2, 1);
+    mf_exact.get_efermi() = 0.0;
+    mf_exact.get_eigenvals()[0](0, 0) = e0;
+    mf_exact.get_eigenvals()[0](0, 1) = e0;
+
+    MeanField mf_split(1, 1, 2, 2, 1);
+    mf_split.get_efermi() = 0.0;
+    mf_split.get_eigenvals()[0](0, 0) = e0 - 0.5 * split_ha;
+    mf_split.get_eigenvals()[0](0, 1) = e0 + 0.5 * split_ha;
+
+    CorrelationPotentialSettings unsmooth_cfg;
+    unsmooth_cfg.mode = CorrelationPotentialMode::ModeB;
+    unsmooth_cfg.smooth_degeneracy_width_ha = 0.0;
+
+    CorrelationPotentialSettings smooth_cfg = unsmooth_cfg;
+    smooth_cfg.smooth_degeneracy_width_ha = sigma_ha;
+
+    const Matz vc_exact = build_qsgw_correlation_potential(mf_exact, w, sigma_rot, 0, 0, unsmooth_cfg);
+    const Matz vc_unsmooth = build_qsgw_correlation_potential(mf_split, w, sigma_rot, 0, 0, unsmooth_cfg);
+    const Matz vc_smooth = build_qsgw_correlation_potential(mf_split, w, sigma_rot, 0, 0, smooth_cfg);
+
+    // Unsmoothed Mode B jumps discontinuously by > 100 meV (> 0.004 Ha) across the 0.8 meV split.
+    assert(std::abs(vc_unsmooth(0, 1) - vc_exact(0, 1)) > 0.004);
+    // Smooth Mode B stays continuous with exact degeneracy (< 5e-5 Ha), matches the
+    // windowed blend formula, and stays Hermitian.
+    const double w_expected =
+        std::exp(-std::pow(split_ha / sigma_ha, 2) -
+                 std::pow(std::abs(e0) / smooth_cfg.smooth_degeneracy_window_ha, 8));
+    assert(std::abs(vc_smooth(0, 1) - vc_exact(0, 1)) < 5.0e-5);
+    assert_close(vc_smooth(0, 1),
+                 w_expected * vc_exact(0, 1) + (1.0 - w_expected) * vc_unsmooth(0, 1), 1.0e-6);
+    assert(std::abs(vc_smooth(0, 0) - vc_exact(0, 0)) < 1.0e-3);
+    assert(std::abs(vc_smooth(0, 1) - std::conj(vc_smooth(1, 0))) < 1.0e-14);
+
+    // 2. Far-separated bands (|de| >= 6 * sigma_ha) match unsmoothed Mode B bit-for-bit.
+    MeanField mf_far(1, 1, 3, 3, 1);
+    mf_far.get_efermi() = 0.0;
+    mf_far.get_eigenvals()[0](0, 0) = -0.20;
+    mf_far.get_eigenvals()[0](0, 1) = 0.05;
+    mf_far.get_eigenvals()[0](0, 2) = 0.35;
+    std::map<double, Matz> sigma_far;
+    for (double f : w)
+    {
+        Matz m(3, 3, MAJOR::ROW);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                m(i, j) = cplxdb(0.01 * (i + j + 1), 0.002 * (i - j)) / cplxdb(-1.8, f) +
+                          cplxdb(0.004 * (i * j + 1), 0.001 * (j - i)) / cplxdb(2.7, f);
+        sigma_far[f] = std::move(m);
+    }
+    const Matz vc_far_unsmooth = build_qsgw_correlation_potential(mf_far, w, sigma_far, 0, 0, unsmooth_cfg);
+    const Matz vc_far_smooth = build_qsgw_correlation_potential(mf_far, w, sigma_far, 0, 0, smooth_cfg);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) assert(vc_far_smooth(i, j) == vc_far_unsmooth(i, j));
+
+    // Also verify compatibility with linear offdiag_zero_weights on both far and near pairs.
+    const auto lin_weights = compute_even_lagrange_zero_weights(w);
+    CorrelationPotentialSettings lin_unsmooth = unsmooth_cfg;
+    lin_unsmooth.offdiag_zero_weights = lin_weights;
+    CorrelationPotentialSettings lin_smooth = smooth_cfg;
+    lin_smooth.offdiag_zero_weights = lin_weights;
+    const Matz vc_far_lin_u = build_qsgw_correlation_potential(mf_far, w, sigma_far, 0, 0, lin_unsmooth);
+    const Matz vc_far_lin_s = build_qsgw_correlation_potential(mf_far, w, sigma_far, 0, 0, lin_smooth);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) assert(vc_far_lin_s(i, j) == vc_far_lin_u(i, j));
+
+    // 3. Multiplet block unitary covariance + analytic blend value for nearby doublet-singlet pair.
+    MeanField mf_mult(1, 1, 4, 4, 1);
+    mf_mult.get_efermi() = 0.0;
+    const double em[4] = {-0.20, -0.20, -0.194, 0.50};
+    for (int i = 0; i < 4; ++i) mf_mult.get_eigenvals()[0](0, i) = em[i];
+    Matz a(4, 4, MAJOR::ROW), b(4, 4, MAJOR::ROW);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+        {
+            a(i, j) = cplxdb(0.006 * (i + j + 1), 0.002 * (i - j));
+            b(i, j) = cplxdb(0.003 * (i * j + 2), 0.001 * (j - i));
+        }
+    Matz u4(4, 4, MAJOR::ROW);
+    u4.zero_out();
+    u4(0, 0) = u4(1, 1) = std::cos(0.73);
+    u4(0, 1) = std::polar(std::sin(0.73), -0.51);
+    u4(1, 0) = -std::conj(u4(0, 1));
+    u4(2, 2) = std::polar(1.0, 0.44);
+    u4(3, 3) = std::polar(1.0, -0.29);
+    std::map<double, Matz> sigma_m, sigma_m_rot;
+    for (double f : w)
+    {
+        Matz x(4, 4, MAJOR::ROW);
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                x(i, j) = a(i, j) / cplxdb(-2.1, f) + b(i, j) / cplxdb(2.9, f);
+        sigma_m[f] = x;
+        sigma_m_rot[f] = transpose(u4, true) * x * u4;
+    }
+    const Matz vc_m = build_qsgw_correlation_potential(mf_mult, w, sigma_m, 0, 0, smooth_cfg);
+    const Matz vc_m_rot = build_qsgw_correlation_potential(mf_mult, w, sigma_m_rot, 0, 0, smooth_cfg);
+    const Matz expected_rot = transpose(u4, true) * vc_m * u4;
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+        {
+            assert_close(vc_m_rot(i, j), expected_rot(i, j), 1.0e-11);
+            const auto exact_ij = [&](double t)
+            { return a(i, j) / (t - 2.1) + b(i, j) / (t + 2.9); };
+            if (em[i] == em[j])
+                assert_close(vc_m(i, j), exact_ij(em[i]), 1.0e-11);
+            else
+            {
+                const double ratio = (em[i] - em[j]) / sigma_ha;
+                const double mean_e = 0.5 * (em[i] + em[j]);
+                const double mratio = std::abs(mean_e) / smooth_cfg.smooth_degeneracy_window_ha;
+                const double env = mratio >= 1.55 ? 36.0 : std::pow(mratio, 8);
+                const double arg = ratio * ratio + env;
+                const double wt = (std::abs(ratio) >= 6.0 || arg >= 36.0) ? 0.0 : std::exp(-arg);
+                const auto target = wt * exact_ij(mean_e) + (1.0 - wt) * exact_ij(0.0);
+                assert_close(vc_m(i, j), target, 1.0e-11);
+            }
+        }
+
+    // 4. Reject negative / NaN smooth_degeneracy_width_ha and smooth_degeneracy_window_ha.
+    for (double bad : {-1.0e-4, std::numeric_limits<double>::quiet_NaN()})
+    {
+        CorrelationPotentialSettings bad_cfg = smooth_cfg;
+        bad_cfg.smooth_degeneracy_width_ha = bad;
+        bool threw = false;
+        try { (void)build_qsgw_correlation_potential(mf_exact, w, sigma_rot, 0, 0, bad_cfg); }
+        catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+
+        CorrelationPotentialSettings bad_win = smooth_cfg;
+        bad_win.smooth_degeneracy_window_ha = bad;
+        threw = false;
+        try { (void)build_qsgw_correlation_potential(mf_exact, w, sigma_rot, 0, 0, bad_win); }
+        catch (const std::invalid_argument&) { threw = true; }
+        assert(threw);
+    }
+
+    // 5. Deep semi-core near-degenerate pair (-38.55 eV, 5 meV split, mimics Mo 4p) stays
+    // bit-for-bit identical to pure E = 0 Mode B so off-diagonal Pade avoids Auger branch cuts.
+    MeanField mf_core(1, 1, 2, 2, 1);
+    mf_core.get_efermi() = 0.0;
+    mf_core.get_eigenvals()[0](0, 0) = -38.553 / ha2ev;
+    mf_core.get_eigenvals()[0](0, 1) = -38.548 / ha2ev;
+    const Matz vc_core_unsmooth = build_qsgw_correlation_potential(mf_core, w, sigma_rot, 0, 0, unsmooth_cfg);
+    const Matz vc_core_smooth = build_qsgw_correlation_potential(mf_core, w, sigma_rot, 0, 0, smooth_cfg);
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) assert(vc_core_smooth(i, j) == vc_core_unsmooth(i, j));
+}
+
 int main()
 {
+    test_minimax_zero_frequency_weights_recover_tau_integral();
     {
         MeanField mf(1, 1, 2, 1, 2);
         mf.get_efermi() = 0;
@@ -919,6 +1301,7 @@ int main()
     test_degenerate_block_covariance();
     test_symmetry_multiplet_roundoff_covariance();
     test_live_eigenbasis_band_crossing_covariance();
+    test_smooth_mode_b_accidental_crossing_and_far_band_identity();
     test_cut_avoids_unused_continuations();
     test_selected_methods_against_rational_matrix();
     test_matsubara_two_pole_staticization();

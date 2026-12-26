@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <numeric>
@@ -323,13 +326,87 @@ SigmaMatrixMap collect_sigma_root(const librpa_int::G0W0& self_energy, const Mea
     return result;
 }
 
+std::vector<double> resolve_offdiag_zero_weights(const librpa_int::TFGrids& tfg)
+{
+    const char* raw = std::getenv("LIBRPA_QSGW_OFFDIAG_ZERO_MODE");
+    if (raw == nullptr || raw[0] == '\0') return {};
+    const std::string mode(raw);
+    if (mode == "default" || mode == "pade") return {};
+    std::vector<double> weights;
+    if (mode == "minimax_tau")
+        weights = compute_minimax_zero_frequency_weights(tfg);
+    else if (mode == "even_lagrange")
+        weights = compute_even_lagrange_zero_weights(tfg.get_freq_nodes());
+    else
+        throw std::invalid_argument(
+            "Unknown LIBRPA_QSGW_OFFDIAG_ZERO_MODE: " + mode +
+            " (expected default, pade, minimax_tau, or even_lagrange)");
+    double l1 = 0.0, sum = 0.0;
+    for (const double w : weights)
+    {
+        l1 += std::abs(w);
+        sum += w;
+    }
+    librpa_int::global::lib_printf(
+        "QSGW Mode-B off-diagonal staticization: %s (nfreq=%zu, L1=%.9f, sum=%.9f)\n",
+        mode.c_str(), weights.size(), l1, sum);
+    return weights;
+}
+
+std::vector<int> parse_dump_kpair_indices(const int nk)
+{
+    const char* raw = std::getenv("LIBRPA_QSGW_DUMP_KPAIR");
+    if (raw == nullptr || raw[0] == '\0') return {};
+    std::vector<int> indices;
+    std::stringstream ss(raw);
+    std::string token;
+    while (std::getline(ss, token, ','))
+    {
+        if (token.empty()) continue;
+        const int idx = std::stoi(token);
+        if (idx < 0 || idx >= nk)
+            throw std::invalid_argument("LIBRPA_QSGW_DUMP_KPAIR index out of range: " + token);
+        if (std::find(indices.begin(), indices.end(), idx) == indices.end())
+            indices.push_back(idx);
+    }
+    return indices;
+}
+
+void write_row_major_matz(std::ofstream& out, const Matz& m)
+{
+    std::vector<cplxdb> buf(static_cast<std::size_t>(m.nr()) * static_cast<std::size_t>(m.nc()));
+    std::size_t pos = 0;
+    for (int r = 0; r < m.nr(); ++r)
+        for (int c = 0; c < m.nc(); ++c) buf[pos++] = m(r, c);
+    out.write(reinterpret_cast<const char*>(buf.data()),
+              static_cast<std::streamsize>(buf.size() * sizeof(cplxdb)));
+}
+
+double resolve_smooth_degeneracy_width_ha(const double configured_ha)
+{
+    const char* raw = std::getenv("LIBRPA_QSGW_SMOOTH_DEGENERACY_EV");
+    if (raw == nullptr || raw[0] == '\0') return configured_ha;
+    const std::string text(raw);
+    std::size_t consumed = 0;
+    const double width_ev = std::stod(text, &consumed);
+    while (consumed < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[consumed])))
+        ++consumed;
+    if (consumed != text.size() || !std::isfinite(width_ev) || width_ev < 0.0)
+        throw std::invalid_argument(
+            "LIBRPA_QSGW_SMOOTH_DEGENERACY_EV must be finite and non-negative: " + text);
+    return width_ev / librpa_int::HA2EV;
+}
+
 SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap& sigma,
                                      const std::vector<double>& frequencies,
                                      const LibrpaOptions& options,
                                      const librpa_int::qsgw::HamiltonianCutOptions* cut,
                                      bool spinor_pt,
                                      const SpinKMatrixMap* reference_hamiltonian = nullptr,
-                                     const SpinKMatrixMap* live_rotation = nullptr)
+                                     const std::vector<double>& offdiag_zero_weights = {},
+                                     const SpinKMatrixMap* live_rotation = nullptr,
+                                     double smooth_degeneracy_width_ha = 0.0)
 {
     using namespace librpa_int::qsgw;
     CorrelationPotentialSettings settings;
@@ -344,6 +421,8 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
                                             ? options.n_params_anacon
                                             : options.n_params_anacon_resample;
     settings.is_fd_matsubara = options.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA;
+    settings.offdiag_zero_weights = offdiag_zero_weights;
+    settings.smooth_degeneracy_width_ha = smooth_degeneracy_width_ha;
     if (options.use_symmetry_exx == LIBRPA_SWITCH_ON ||
         options.use_symmetry_gw == LIBRPA_SWITCH_ON ||
         options.use_symmetry_rpa == LIBRPA_SWITCH_ON)
@@ -502,7 +581,10 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
 
 }  // namespace
 Task::Task(std::shared_ptr<TaskContext> ds, const LibrpaOptions& opts, TaskControls controls)
-    : dataset_(std::move(ds)), options_(opts), controls_(std::move(controls))
+    : dataset_(std::move(ds)),
+      options_(opts),
+      controls_(std::move(controls)),
+      smooth_degeneracy_width_ha_(0.3 / librpa_int::HA2EV)
 {
 }
 void Task::set_input(TaskInput input)
@@ -645,6 +727,15 @@ void Task::set_static_basis(const std::string& basis)
     else
         throw LIBRPA_INVALID_ARGUMENT(
             "qsgw_static_basis must be fixed_reference or live_eigenbasis");
+}
+void Task::set_smooth_degeneracy_ev(const double width_ev)
+{
+    if (prepared_ || ran_)
+        throw LIBRPA_RUNTIME_ERROR("Set QSGW smooth degeneracy width before preparation");
+    if (!std::isfinite(width_ev) || width_ev < 0.0)
+        throw LIBRPA_INVALID_ARGUMENT(
+            "qsgw_smooth_degeneracy_ev must be finite and non-negative");
+    smooth_degeneracy_width_ha_ = width_ev / librpa_int::HA2EV;
 }
 void Task::set_symmetrize_hamiltonian(bool enabled)
 {
@@ -1557,9 +1648,12 @@ void Task::run()
         check_magnetic_state(true, iteration == starting_iteration + 1);
         const bool spinor_pt = has_spinor_pt(dataset->mf, dataset->symmetry_context);
         cut_options.spinor_pt = spinor_pt;
+        const double smooth_degeneracy_ha =
+            resolve_smooth_degeneracy_width_ha(smooth_degeneracy_width_ha_);
         if (dataset->comm_h.is_root())
-            lib_printf("QSGW %s block Mode B, PT doublet check=%s\n",
+            lib_printf("QSGW %s block Mode B (smooth_degeneracy=%.4f eV), PT doublet check=%s\n",
                        live_eigenbasis_staticization_ ? "live-eigenbasis" : "fixed-reference",
+                       smooth_degeneracy_ha * librpa_int::HA2EV,
                        spinor_pt ? "on" : "off");
         prepare_optical_state(iteration, true);
         profiler.stop("qsgw_prepare_optical");
@@ -1645,6 +1739,10 @@ void Task::run()
         SpinKMatrixMap mixed_hamiltonian;
         SpinKMatrixMap mixed_band_hamiltonian;
         SpinKMatrixMap band_exchange_output;
+        std::vector<int> dump_kpair;
+        SpinKMatrixMap dump_vc;
+        std::map<int, std::map<int, std::vector<double>>> dump_entering_eigs;
+        double dump_entering_efermi = 0.0;
         SpinKMatrixMap correlation;
         SpinKMatrixMap correlation_band;
         SpinKMatrixMap raw;
@@ -1657,21 +1755,39 @@ void Task::run()
             dataset->comm_h, "QSGW raw Hamiltonian assembly",
             [&]
             {
+                const auto offdiag_weights = resolve_offdiag_zero_weights(dataset->tfg);
+                dump_kpair = parse_dump_kpair_indices(dataset->mf.get_n_kpoints());
                 // The optional trace records the full pre-cut potential.
                 const auto* window =
                     apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
                 correlation =
                     build_correlation_map(
                         dataset->mf, sigma, frequencies, opts, window, spinor_pt,
-                        &reference_hamiltonian,
-                        live_eigenbasis_staticization_ ? &qp_rotation : nullptr);
+                        &reference_hamiltonian, offdiag_weights,
+                        live_eigenbasis_staticization_ ? &qp_rotation : nullptr,
+                        smooth_degeneracy_ha);
+                if (!dump_kpair.empty())
+                {
+                    dump_entering_efermi = dataset->mf.get_efermi();
+                    const int nb = dataset->mf.get_n_bands();
+                    for (int spin = 0; spin < dataset->mf.get_n_spins(); ++spin)
+                        for (const int ik : dump_kpair)
+                        {
+                            dump_vc[spin][ik] = correlation.at(spin).at(ik).copy();
+                            auto& evec = dump_entering_eigs[spin][ik];
+                            evec.resize(nb);
+                            for (int b = 0; b < nb; ++b)
+                                evec[b] = dataset->mf.get_eigenvals()[spin](ik, b);
+                        }
+                }
                 if (compute_band)
                 {
                     correlation_band =
                         build_correlation_map(
                             dataset->mf_band, sigma_band, frequencies, opts, window, spinor_pt,
-                            &band_reference_hamiltonian,
-                            live_eigenbasis_staticization_ ? &qp_band_rotation : nullptr);
+                            &band_reference_hamiltonian, offdiag_weights,
+                            live_eigenbasis_staticization_ ? &qp_band_rotation : nullptr,
+                            smooth_degeneracy_ha);
                 }
                 HermiticityResidual skew;
                 const auto report_skew = [&](const char* channel)
@@ -1783,6 +1899,17 @@ void Task::run()
                             compute_band ? &raw_band : nullptr,
                             compute_band ? &mixed_band_hamiltonian : nullptr);
                     }
+                    std::ostringstream wbuf;
+                    wbuf << std::fixed << std::setprecision(6);
+                    const auto& pw = pulay_mixer.last_weights();
+                    for (std::size_t wi = 0; wi < pw.size(); ++wi)
+                    {
+                        if (wi > 0) wbuf << ",";
+                        wbuf << pw[wi];
+                    }
+                    lib_printf("QSGW Pulay/DIIS: outer=%d history=%zu beta=%.6f weights=[%s]\n",
+                               iteration, pulay_mixer.history_size(), mixing_beta,
+                               wbuf.str().c_str());
                 }
                 else
                 {
@@ -1959,6 +2086,77 @@ void Task::run()
             update_qsgw_band_occupations(dataset->mf_band, dataset->mf);
             dataset->is_band_calc_done = true;
         }
+        // Optional pre-check diagnostic dump for targeted k-points (root only, before check throws).
+        collective_root_stage(
+            dataset->comm_h, "QSGW k-pair diagnostic dump",
+            [&]
+            {
+                if (dump_kpair.empty()) return;
+                const std::string dump_path = resolve_input_path(
+                    opts.output_dir,
+                    "qsgw_diag_kpair_iter_" + std::to_string(iteration) + ".bin");
+                std::ofstream out(dump_path, std::ios::binary | std::ios::trunc);
+                if (!out)
+                    throw std::runtime_error("Failed to open QSGW k-pair dump file: " + dump_path);
+                const char magic[16] = "LIBRPA_KPAIR_V1";
+                out.write(magic, 16);
+                const int32_t hdr[5] = {
+                    static_cast<int32_t>(iteration),
+                    static_cast<int32_t>(dataset->mf.get_n_spins()),
+                    static_cast<int32_t>(dataset->mf.get_n_bands()),
+                    static_cast<int32_t>(frequencies.size()),
+                    static_cast<int32_t>(dump_kpair.size())
+                };
+                out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+                out.write(reinterpret_cast<const char*>(frequencies.data()),
+                          static_cast<std::streamsize>(frequencies.size() * sizeof(double)));
+                for (const int ik : dump_kpair)
+                {
+                    const int32_t k32 = static_cast<int32_t>(ik);
+                    out.write(reinterpret_cast<const char*>(&k32), sizeof(k32));
+                }
+                for (const int ik : dump_kpair)
+                {
+                    const auto& kf = dataset->pbc.kfrac_list.at(ik);
+                    const double xyz[3] = {kf.x, kf.y, kf.z};
+                    out.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+                }
+                const double efermis[2] = {dump_entering_efermi, occupations.chemical_potential};
+                out.write(reinterpret_cast<const char*>(efermis), sizeof(efermis));
+                const int nb = dataset->mf.get_n_bands();
+                Matz zero_mat(nb, nb, MAJOR::ROW);
+                zero_mat.zero_out();
+                std::vector<double> updated_eigs(nb);
+                for (int spin = 0; spin < dataset->mf.get_n_spins(); ++spin)
+                {
+                    for (const int ik : dump_kpair)
+                    {
+                        const auto& e_in = dump_entering_eigs.at(spin).at(ik);
+                        out.write(reinterpret_cast<const char*>(e_in.data()),
+                                  static_cast<std::streamsize>(nb * sizeof(double)));
+                        for (int b = 0; b < nb; ++b)
+                            updated_eigs[b] = dataset->mf.get_eigenvals()[spin](ik, b);
+                        out.write(reinterpret_cast<const char*>(updated_eigs.data()),
+                                  static_cast<std::streamsize>(nb * sizeof(double)));
+                        write_row_major_matz(out, reference_hamiltonian.at(spin).at(ik));
+                        write_row_major_matz(out, dft_vxc.at(spin).at(ik));
+                        write_row_major_matz(out, exchange.at(spin).at(ik));
+                        write_row_major_matz(out, dump_vc.at(spin).at(ik));
+                        write_row_major_matz(
+                            out, controls_.qsgw_update_hartree
+                                     ? delta_hartree.at(spin).at(ik)
+                                     : zero_mat);
+                        write_row_major_matz(out, current_hamiltonian.at(spin).at(ik));
+                        for (const double freq : frequencies)
+                            write_row_major_matz(out, sigma.at(spin).at(ik).at(freq));
+                    }
+                }
+                out.flush();
+                if (!out)
+                    throw std::runtime_error("Write error on QSGW k-pair dump file: " + dump_path);
+                lib_printf("QSGW wrote pre-check k-pair diagnostic dump: %s (%zu k-points)\n",
+                           dump_path.c_str(), dump_kpair.size());
+            });
         // Cover the final update too, before export, checkpoint and convergence.
         check_magnetic_state(false, true);
         // Publish only the Hamiltonian actually diagonalized at the accepted trial.

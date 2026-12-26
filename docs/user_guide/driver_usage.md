@@ -92,11 +92,11 @@ prefix_coul_cut = coulomb_cut_alt
 ### Crystal symmetry
 
 Set `use_symmetry = t` in `librpa.in` to use crystal symmetry for EXX, RPA/χ₀
-and GW. The driver builds the symmetry context from operations in `stru_out`,
-basis metadata and k-point grids. The selected stages automatically use
-eligible reductions, including LibGDLA χ₀ and GW intermediate reuse and
-scalar full-grid k-star reconstruction. Supply orbitals and RI data consistent
-with those operations.
+and GW. The driver builds a [symmetry context](../theory/symmetry.md) from
+operations in `stru_out`, basis metadata and k-point grids. The selected stages
+automatically use eligible reductions, including LibGDLA χ₀ and GW intermediate
+reuse and scalar full-grid k-star reconstruction. Supply orbitals and RI data
+consistent with those operations.
 
 Use `use_symmetry = f` for a full-grid calculation without crystal symmetry.
 This requires full input data when the calculation would otherwise restore

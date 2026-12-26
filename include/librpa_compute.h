@@ -397,11 +397,15 @@ void librpa_prepare_qsgw_task(LibrpaQsgwTask *);
  * H(R) and current_hr velocities. Call collectively before preparation.
  * Disabled by default, preserving the existing cell-boundary splitting. */
 void librpa_set_qsgw_hr_atom_pair_images(LibrpaQsgwTask *, int enabled);
-/** Select the QSGW Mode B staticization basis: "fixed_reference" (default,
- * immutable initial KS basis) or "live_eigenbasis" (rotate imaginary-axis
- * Sigma into the entering eigenstates before Mode B and rotate Vc back).
+/** Select the QSGW Mode B staticization basis: "live_eigenbasis" (default,
+ * rotate imaginary-axis Sigma into the entering eigenstates before Mode B and
+ * rotate Vc back) or "fixed_reference" (immutable initial KS basis).
  * Call collectively before preparation. */
 void librpa_set_qsgw_static_basis(LibrpaQsgwTask *, const char *basis);
+/** Set the Gaussian energy-difference width (in eV) for smooth Mode B
+ * off-diagonal value blending near accidental degeneracies (default 0.3 eV;
+ * 0.0 restores exact unsmoothed Mode B). Call collectively before preparation. */
+void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask *, double width_ev);
 /** Audit the raw assembled QSGW SCF-grid Hamiltonian against every active
  * space-group and magnetic operation, then apply the exact Reynolds group
  * average before mixing/diagonalization. Rejects raw covariance errors above

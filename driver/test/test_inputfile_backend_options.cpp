@@ -164,10 +164,49 @@ int main(int argc, char **argv)
               "qsgw_mixer = pulay\n",
               true, "qsgw");
         require(driver::driver_params.qsgw_update_hartree &&
+                    driver::driver_params.qsgw_static_basis == "live_eigenbasis" &&
+                    driver::driver_params.qsgw_smooth_degeneracy_ev == 0.3 &&
+                    !driver::driver_params.qsgw_symmetrize_hamiltonian &&
                     driver::get_bool(driver::opts.use_2d_dielectric) &&
                     driver::driver_params.prefix_coul_hartree == "v1_coulomb_hartree_iq_" &&
                     driver::driver_params.prefix_lri_coeff_hartree == "v1_Cs_hartree_data_",
-                "default-on QSGW Hartree with use_2d_dielectric=true did not parse cleanly");
+                "default-on QSGW Hartree and live_eigenbasis with use_2d_dielectric=true did not parse cleanly");
+        parse(path,
+              "qsgw_update_hartree = false\n"
+              "qsgw_static_basis = fixed_reference\n"
+              "qsgw_smooth_degeneracy_ev = 0\n"
+              "qsgw_symmetrize_hamiltonian = true\n",
+              true, "qsgw");
+        require(driver::driver_params.qsgw_static_basis == "fixed_reference" &&
+                    driver::driver_params.qsgw_smooth_degeneracy_ev == 0.0 &&
+                    driver::driver_params.qsgw_symmetrize_hamiltonian,
+                "explicit qsgw_static_basis = fixed_reference, qsgw_smooth_degeneracy_ev = 0, and qsgw_symmetrize_hamiltonian = true were not preserved");
+        parse(path, "qsgw_update_hartree = false\nqsgw_smooth_degeneracy_ev = 0.45\n", true, "qsgw");
+        require(driver::driver_params.qsgw_smooth_degeneracy_ev == 0.45,
+                "custom positive qsgw_smooth_degeneracy_ev was not preserved");
+        bool rejected_smooth = false;
+        try
+        {
+            parse(path, "qsgw_update_hartree = false\nqsgw_smooth_degeneracy_ev = -0.1\n", true,
+                  "qsgw");
+        }
+        catch (const std::runtime_error &error)
+        {
+            rejected_smooth =
+                std::string(error.what()).find("qsgw_smooth_degeneracy_ev") != std::string::npos;
+        }
+        require(rejected_smooth, "negative qsgw_smooth_degeneracy_ev must be rejected explicitly");
+        bool rejected_static_basis = false;
+        try
+        {
+            parse(path, "qsgw_update_hartree = false\nqsgw_static_basis = bogus\n", true, "qsgw");
+        }
+        catch (const std::runtime_error &error)
+        {
+            rejected_static_basis =
+                std::string(error.what()).find("qsgw_static_basis") != std::string::npos;
+        }
+        require(rejected_static_basis, "invalid qsgw_static_basis must be rejected explicitly");
         bool rejected_mixer = false;
         try { parse(path, "qsgw_update_hartree = false\nqsgw_mixer = bogus\n", true, "qsgw"); }
         catch (const std::runtime_error &error)

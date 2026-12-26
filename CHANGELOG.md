@@ -16,6 +16,17 @@
   requires an explicit Fermi–Dirac reference. Thermal GW and QSGW also need
   external GW transforms. Existing zero-temperature QSGW checkpoints keep
   their layout.
+- QSGW Mode B staticization now defaults to `qsgw_static_basis = live_eigenbasis`
+  (rotating imaginary-axis $\Sigma^c(i\omega)$ into the entering eigenstates
+  before Mode B and rotating $V^c$ back to the reference basis) with smooth
+  near-degeneracy off-diagonal blending `qsgw_smooth_degeneracy_ev = 0.3` eV
+  ($w = \exp(-(\Delta e/\sigma)^2)$ between mean-energy and zero-energy Mode B,
+  bit-for-bit unchanged for $|\Delta e| \ge 6\sigma$). Existing workflows or
+  multi-iteration checkpoints requiring the previous immutable
+  initial-KS-basis unsmoothed trajectory must set
+  `qsgw_static_basis = fixed_reference` and `qsgw_smooth_degeneracy_ev = 0`
+  explicitly; iteration-1 `fixed_reference` checkpoints may still continue
+  under `live_eigenbasis`.
 
 - QSGW now converges the Hartree correction at fixed XC by default, including
   a single outer update. For the previous trajectory and its +200 checkpoints
@@ -236,7 +247,7 @@
 - Synchronized dependency versions in the license list with the manifest.
 - Made the managed LibDDLA CPU build portable to macOS: optional BLAS thread
   controls remain optional at link time, and unsupported per-thread resource
-  counters use explicitly labeled process counters. Added a macOS CPU build check.
+  counters use explicitly labeled process counters.
 - Rejected failed Gamma RPA block LU factorizations before reading incomplete
   factors in Release builds, with collective status checks and GPU cleanup.
 - Trimmed and validated backend input names so inline comments and trailing

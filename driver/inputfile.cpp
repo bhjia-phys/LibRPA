@@ -465,6 +465,10 @@ static void validate_input_parameters()
             params.qsgw_static_basis != "live_eigenbasis")
             throw std::runtime_error(
                 "qsgw_static_basis must be fixed_reference or live_eigenbasis");
+        if (!std::isfinite(params.qsgw_smooth_degeneracy_ev) ||
+            params.qsgw_smooth_degeneracy_ev < 0.0)
+            throw std::runtime_error(
+                "qsgw_smooth_degeneracy_ev must be finite and non-negative");
         if (!(params.qsgw_mixing_beta > 0.0 &&
               params.qsgw_mixing_beta <= 1.0) ||
             !std::isfinite(params.qsgw_mixing_beta))
@@ -680,6 +684,8 @@ void parse_inputfile_to_params(const std::string &fn)
                        [](const unsigned char ch) {
                            return static_cast<char>(std::tolower(ch));
                        });
+        parse_qsgw_double(parser, "qsgw_smooth_degeneracy_ev",
+                          driver_params.qsgw_smooth_degeneracy_ev);
         parse_qsgw_bool(parser, "qsgw_symmetrize_hamiltonian",
                         driver_params.qsgw_symmetrize_hamiltonian);
         parse_qsgw_bool(parser, "qsgw_export_hamiltonian_for_pyatb",
