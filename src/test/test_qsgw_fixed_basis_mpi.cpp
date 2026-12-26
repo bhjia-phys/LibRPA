@@ -315,7 +315,7 @@ void test_refined_hr_optics_equivalence_convergence_and_voronoi()
 
     auto make_zero4 = []()
     {
-        Matz m(4, 4, MAJOR::ROW);
+        Matz m(4, 4, librpa_int::MAJOR::ROW);
         m.zero_out();
         return m;
     };
