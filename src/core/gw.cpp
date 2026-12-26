@@ -2509,7 +2509,9 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
         using TMap = std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>;
         const double start_time = MPI_Wtime();
 
-        // Extract BLACS Wc(R, tau) blocks into LibRI tensors in parallel across R vectors.
+        // Redistribute all R-vector BLACS Wc(R, tau) matrices in a single coalesced
+        // MPI_Alltoallv batch (thread-safe under MPI_THREAD_FUNNELED), then unpack
+        // into LibRI/LibGDLA tensors in parallel across R vectors.
         struct WBlock
         {
             int i;
@@ -2517,17 +2519,25 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
             std::array<int, 3> r;
             RI::Tensor<Tdata> tensor;
         };
-        std::vector<std::pair<Vector3_Order<int>, const Matz *>> r_items;
-        r_items.reserve(wc_tau_r.size());
-        for (const auto &[r, mat] : wc_tau_r) r_items.emplace_back(r, &mat);
-        std::vector<std::vector<WBlock>> blocks_by_r(r_items.size());
-#pragma omp parallel for schedule(dynamic)
-        for (std::size_t ir = 0; ir < r_items.size(); ++ir)
+        std::vector<Vector3_Order<int>> r_keys;
+        std::vector<const Matz *> mat_ptrs;
+        r_keys.reserve(wc_tau_r.size());
+        mat_ptrs.reserve(wc_tau_r.size());
+        for (const auto &[r, mat] : wc_tau_r)
         {
-            const auto &r = r_items[ir].first;
-            const auto &mat = *r_items[ir].second;
-            auto blocks = get_ap_map_from_blacs_dist_scheduler(mat, sched_wc, atbasis_abf,
-                                                               atbasis_abf, ad_wc);
+            r_keys.push_back(r);
+            mat_ptrs.push_back(&mat);
+        }
+        std::vector<ap_p_map<Matz>> ap_blocks_by_r;
+        fill_ap_maps_batch_from_blacs_dist_scheduler(ap_blocks_by_r, mat_ptrs, sched_wc,
+                                                     atbasis_abf, atbasis_abf, ad_wc);
+        wc_tau_r.clear();
+        std::vector<std::vector<WBlock>> blocks_by_r(r_keys.size());
+#pragma omp parallel for schedule(static)
+        for (std::size_t ir = 0; ir < r_keys.size(); ++ir)
+        {
+            const auto &r = r_keys[ir];
+            auto &blocks = ap_blocks_by_r[ir];
             auto &out_vec = blocks_by_r[ir];
             out_vec.reserve(blocks.size());
             for (auto &[ij, block] : blocks)
@@ -2558,13 +2568,14 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                                        RI::Tensor<cplxdb>({ni, nj}, block.sptr())});
                 }
             }
+            blocks.clear();
         }
+        ap_blocks_by_r.clear();
         TMap ws;
         for (auto &vec : blocks_by_r)
             for (auto &blk : vec)
                 ws[blk.i][{blk.j, blk.r}] = std::move(blk.tensor);
         blocks_by_r.clear();
-        wc_tau_r.clear();
         gw_solver.set_Ws(ws, libri_threshold_Wc);
         ws.clear();
         const double w_ready_time = MPI_Wtime();
