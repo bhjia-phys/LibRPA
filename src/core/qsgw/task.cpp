@@ -1082,8 +1082,14 @@ void Task::run()
                                           "qsgw_symmetrize_hamiltonian requires initialized "
                                           "crystal symmetry operations and AO l-shell metadata");
                               }
-                              if ((controls_.qsgw_optics_k_base_factor > 1 ||
-                                   controls_.qsgw_optics_k_refine_depth > 0) &&
+                              const bool refine_optics =
+                                  controls_.qsgw_optics_k_base_factor > 1 ||
+                                  controls_.qsgw_optics_k_refine_depth > 0;
+                              if (refine_optics && thermal)
+                                  throw LIBRPA_INVALID_ARGUMENT(
+                                      "QSGW fine-k optical refinement is not supported with "
+                                      "fd_matsubara thermal occupations");
+                              if (refine_optics &&
                                   update_wing &&
                                   (!input_.hartree_cs_raw ||
                                    input_.hartree_cs_raw->data_libri.empty()))
@@ -1740,6 +1746,10 @@ void Task::run()
                 const auto& headwing_basis_aux = enabled(optical_opts.use_shrink_abfs)
                                                      ? dataset->basis_aux_shrink
                                                      : dataset->basis_aux;
+                if (update_wing &&
+                    (!input_.hartree_cs_raw || input_.hartree_cs_raw->data_libri.empty()))
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "QSGW fine-k optical wing refinement lost unwrapped LRI coefficients");
                 const Cs_LRI* headwing_cs =
                     update_wing ? &*input_.hartree_cs_raw : nullptr;
                 RefinedOpticsSettings refine_settings;
@@ -1830,12 +1840,17 @@ void Task::run()
             dataset->basis_wfc, aux, *input_.hartree_cs_raw, *input_.hartree_coulomb_q0,
             dataset->pbc, dataset->comm_h, opts.use_gpu == LIBRPA_SWITCH_ON);
     }
+    const bool keep_hartree_cs_for_fine_optics =
+        (controls_.qsgw_optics_k_base_factor > 1 || controls_.qsgw_optics_k_refine_depth > 0) &&
+        gw_optics(opts).wing;
     if (controls_.qsgw_update_hartree)
     {
         // Once the packed Hartree plan is prepared (or on non-root ranks that never
-        // serialize checkpoints or run the root-only LibRI fallback), release raw Cs.
-        if (!dataset->comm_h.is_root() ||
-            (hartree_kernel && controls_.qsgw_checkpoint_file == "none"))
+        // serialize checkpoints or run the root-only LibRI fallback), release raw Cs
+        // unless fine-k optical wing refinement still needs it during outer iterations.
+        if (!keep_hartree_cs_for_fine_optics &&
+            (!dataset->comm_h.is_root() ||
+             (hartree_kernel && controls_.qsgw_checkpoint_file == "none")))
         {
             input_.hartree_cs_raw.reset();
             release_free_mem();
