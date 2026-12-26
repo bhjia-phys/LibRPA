@@ -307,6 +307,20 @@ void test_hartree_restart_preserves_dft_reference_and_live_operator()
     assert(exception_message([&]() {
                read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
            }).find("staticization basis") != std::string::npos);
+    // Hamiltonian symmetrization flag: same roundtrip and iteration-1 continuation contract.
+    context.symmetrize_hamiltonian = true;
+    write_qsgw_checkpoint(path.string(), context, summary, live, nullptr, entering, empty);
+    assert(read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused)
+               .iteration == 2);
+    context.symmetrize_hamiltonian = false;
+    assert(exception_message([&]() {
+               read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused);
+           }).find("Hamiltonian symmetrization") != std::string::npos);
+    write_qsgw_checkpoint(path.string(), context, iter1, live, nullptr, entering, empty);
+    context.symmetrize_hamiltonian = true;
+    assert(read_qsgw_checkpoint(path.string(), context, restored, nullptr, restored_h, unused)
+               .iteration == 1);
+    context.symmetrize_hamiltonian = false;
     std::filesystem::remove(path);
     assert(restored_summary.iteration == 2);
     assert_close(reference.get_weight()[0](0, 0), 2.0);

@@ -637,6 +637,16 @@ value ($w = 0$ for $|\Delta e| \ge 6\sigma$ or $|\bar{e}| \ge 34.1\text{ eV}$,
 leaving separated pairs and deep semi-core shells identical to pure Mode B;
 set `qsgw_smooth_degeneracy_ev = 0` for exact unsmoothed Mode B).
 
+The optional `qsgw_symmetrize_hamiltonian = true` (default `false`) enables
+an audit-then-symmetrize Reynolds projection of the assembled SCF-grid
+Hamiltonian in the fixed reference basis before mixing and diagonalization.
+Every active space-group and magnetic operation is audited first against a
+strict covariance tolerance (`2e-6`), so genuine symmetry bugs still fail
+without projection; only microscopic floating-point or analytic-continuation
+noise (which Mode B can otherwise amplify across iterations near accidental
+crossings of distinct irreps) is projected out to machine precision. Checkpoints
+tag this mode with the same iteration-1 continuation rule as `live_eigenbasis`.
+
 After mixing and the cut actually selected by the task, but **before
 diagonalization**, the driver writes
 `output_dir/hrsS_nao_qsgw_iter_NNNN.csr`, with a one-based spin index S and

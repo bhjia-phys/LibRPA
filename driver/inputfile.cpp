@@ -677,6 +677,8 @@ void parse_inputfile_to_params(const std::string &fn)
                        });
         parse_qsgw_double(parser, "qsgw_smooth_degeneracy_ev",
                           driver_params.qsgw_smooth_degeneracy_ev);
+        parse_qsgw_bool(parser, "qsgw_symmetrize_hamiltonian",
+                        driver_params.qsgw_symmetrize_hamiltonian);
         parse_qsgw_bool(parser, "qsgw_export_hamiltonian_for_pyatb",
                         driver_params.qsgw_export_hamiltonian_for_pyatb);
         parse_qsgw_string(parser, "qsgw_headwing_velocity", driver_params.qsgw_headwing_velocity);

@@ -361,6 +361,10 @@ void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask* task, double width_ev)
 {
     librpa_int::api::qsgw_task_instance(task).set_smooth_degeneracy_ev(width_ev);
 }
+void librpa_set_qsgw_symmetrize_hamiltonian(LibrpaQsgwTask* task, int enabled)
+{
+    librpa_int::api::qsgw_task_instance(task).set_symmetrize_hamiltonian(enabled != 0);
+}
 void librpa_prepare_qsgw_task(LibrpaQsgwTask* task)
 {
     librpa_int::api::qsgw_task_instance(task).prepare();

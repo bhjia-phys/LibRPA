@@ -38,6 +38,7 @@ struct CheckpointContext
     const std::vector<Vector3_Order<double>>* velocity_centers = nullptr;
     bool soc_sector_projection = false;
     bool live_eigenbasis = false;
+    bool symmetrize_hamiltonian = false;
 };
 
 IterationSummary read_qsgw_checkpoint(const std::string&, const CheckpointContext&, MeanField&,

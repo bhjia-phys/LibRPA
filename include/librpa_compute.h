@@ -400,6 +400,12 @@ void librpa_set_qsgw_static_basis(LibrpaQsgwTask *, const char *basis);
  * off-diagonal value blending near accidental degeneracies (default 0.3 eV;
  * 0.0 restores exact unsmoothed Mode B). Call collectively before preparation. */
 void librpa_set_qsgw_smooth_degeneracy_ev(LibrpaQsgwTask *, double width_ev);
+/** Audit the raw assembled QSGW SCF-grid Hamiltonian against every active
+ * space-group and magnetic operation, then apply the exact Reynolds group
+ * average before mixing/diagonalization. Rejects raw covariance errors above
+ * the strict audit tolerance without modifying H. Disabled by default.
+ * Call collectively before preparation. */
+void librpa_set_qsgw_symmetrize_hamiltonian(LibrpaQsgwTask *, int enabled);
 void librpa_set_qsgw_output_sink(LibrpaQsgwTask *, LibrpaQsgwOutputSink, void *user_data);
 void librpa_run_qsgw_task(LibrpaQsgwTask *);
 void librpa_delete_qsgw_task(LibrpaQsgwTask *);

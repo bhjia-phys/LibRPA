@@ -166,6 +166,7 @@ int main(int argc, char **argv)
         require(driver::driver_params.qsgw_update_hartree &&
                     driver::driver_params.qsgw_static_basis == "live_eigenbasis" &&
                     driver::driver_params.qsgw_smooth_degeneracy_ev == 0.3 &&
+                    !driver::driver_params.qsgw_symmetrize_hamiltonian &&
                     driver::get_bool(driver::opts.use_2d_dielectric) &&
                     driver::driver_params.prefix_coul_hartree == "v1_coulomb_hartree_iq_" &&
                     driver::driver_params.prefix_lri_coeff_hartree == "v1_Cs_hartree_data_",
@@ -173,11 +174,13 @@ int main(int argc, char **argv)
         parse(path,
               "qsgw_update_hartree = false\n"
               "qsgw_static_basis = fixed_reference\n"
-              "qsgw_smooth_degeneracy_ev = 0\n",
+              "qsgw_smooth_degeneracy_ev = 0\n"
+              "qsgw_symmetrize_hamiltonian = true\n",
               true, "qsgw");
         require(driver::driver_params.qsgw_static_basis == "fixed_reference" &&
-                    driver::driver_params.qsgw_smooth_degeneracy_ev == 0.0,
-                "explicit qsgw_static_basis = fixed_reference and qsgw_smooth_degeneracy_ev = 0 were not preserved");
+                    driver::driver_params.qsgw_smooth_degeneracy_ev == 0.0 &&
+                    driver::driver_params.qsgw_symmetrize_hamiltonian,
+                "explicit qsgw_static_basis = fixed_reference, qsgw_smooth_degeneracy_ev = 0, and qsgw_symmetrize_hamiltonian = true were not preserved");
         parse(path, "qsgw_update_hartree = false\nqsgw_smooth_degeneracy_ev = 0.45\n", true, "qsgw");
         require(driver::driver_params.qsgw_smooth_degeneracy_ev == 0.45,
                 "custom positive qsgw_smooth_degeneracy_ev was not preserved");

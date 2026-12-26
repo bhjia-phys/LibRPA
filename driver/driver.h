@@ -625,6 +625,17 @@ struct DriverParams
     //! @since Unreleased
     double qsgw_smooth_degeneracy_ev;
 
+    //! Audit the raw assembled SCF-grid QSGW Hamiltonian against all active
+    //! crystal/magnetic symmetry operations and apply the exact Reynolds group
+    //! average before mixing and diagonalization. Raw covariance violations
+    //! above the strict audit tolerance still fail without projection.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool qsgw_symmetrize_hamiltonian;
+
     //! Export the complete SCF-grid Hamiltonian before each QSGW diagonalization.
     //! Writes full complex Ry CSR as hrsS_nao_qsgw_iter_NNNN.csr, with H padded
     //! to the actual H/S/r support union. Preserves native DFT hrs1_nao.csr

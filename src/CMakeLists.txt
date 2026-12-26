@@ -172,6 +172,7 @@ list(APPEND lib_sources
         core/qsgw/hamiltonian_cut.cpp
         core/qsgw/hartree_scf.cpp
         core/qsgw/hamiltonian_mixing.cpp
+        core/qsgw/hamiltonian_symmetry.cpp
         core/qsgw/occupation.cpp
         core/qsgw/projection_target.cpp
         core/qsgw/vxc_projection.cpp
