@@ -238,6 +238,63 @@ void test_thermal_cut_closes_both_live_and_reference_multiplets()
     }
 }
 
+void test_thermal_cut_closes_swapped_reference_quartet_with_dft_solver_noise()
+{
+    // Reproduces the HgTe SOC Iter-2 pattern: a 4-fold reference quartet {4,5,6,7}
+    // (carrying realistic ~4e-13 Ha DFT solver noise > 64*eps) swaps below a 2-fold
+    // doublet {2,3} in the live QSGW spectrum ({2,3,4,5} live quartet, {6,7} live
+    // doublet separated by 9e-4 Ha > 1e-4 Ha live shell tolerance).
+    MeanField live(1, 1, 10, 1, 1);
+    live.get_efermi() = 0.0;
+    live.get_eigenvals()[0](0, 0) = -2.0;
+    live.get_eigenvals()[0](0, 1) = -0.5;
+    live.get_eigenvals()[0](0, 2) = 0.845277836569;
+    live.get_eigenvals()[0](0, 3) = 0.845277836569;
+    live.get_eigenvals()[0](0, 4) = 0.845277836569;
+    live.get_eigenvals()[0](0, 5) = 0.845277836569;
+    live.get_eigenvals()[0](0, 6) = 0.846179011064;
+    live.get_eigenvals()[0](0, 7) = 0.846179011064;
+    live.get_eigenvals()[0](0, 8) = 1.213653396817;
+    live.get_eigenvals()[0](0, 9) = 1.213653396817;
+    live.set_fermi_dirac_reference(librpa_int::make_fermi_dirac_reference(0.01, 0.0, 2.0, 1e-10));
+
+    SpinKMatrixMap raw;
+    SpinKMatrixMap reference;
+    raw[0][0] = make_matrix(10, 10.0);
+    reference[0][0] = make_matrix(10, -3.0);
+    reference[0][0](2, 2) = 0.8013053125617;
+    reference[0][0](3, 3) = 0.8013053125619;
+    reference[0][0](4, 4) = 0.80244316199950;
+    reference[0][0](5, 5) = 0.80244316199967;
+    reference[0][0](6, 6) = 0.80244316199972;
+    reference[0][0](7, 7) = 0.80244316199989;
+    reference[0][0](8, 8) = 1.14015475246537;
+    reference[0][0](9, 9) = 1.14015475246542;
+
+    HamiltonianCutOptions options;
+    options.mode = HamiltonianCutMode::ShiftedReferenceDiagonal;
+    options.unoccupied_keep = 4;  // 2 occupied + 4 unoccupied = 6 -> lands inside ref quartet {4,5,6,7}
+    options.shift_ha = 0.0734986443513;
+
+    // Without reference, live shell stops at 6; with reference, solver-noisy quartet closes to 8.
+    assert(librpa_int::qsgw::active_band_count(live, 0, 0, options) == 6);
+    assert(librpa_int::qsgw::active_band_count(live, 0, 0, options, &reference[0][0]) == 8);
+    const auto result = apply_hamiltonian_cut(raw, reference, live, options);
+    const Matz& cut = result.at(0).at(0);
+    for (int row = 0; row < 8; ++row)
+        for (int col = 0; col < 8; ++col)
+            assert_close(cut(row, col), raw.at(0).at(0)(row, col));
+    for (int row = 8; row < 10; ++row)
+    {
+        assert_close(cut(row, row), reference.at(0).at(0)(row, row) + options.shift_ha);
+        for (int col = 0; col < 8; ++col)
+        {
+            assert_close(cut(row, col), 0.0);
+            assert_close(cut(col, row), 0.0);
+        }
+    }
+}
+
 }  // namespace
 
 int main()
@@ -267,6 +324,7 @@ int main()
     test_keep_covering_all_bands_is_uncut();
     test_cut_does_not_split_degenerate_shell();
     test_thermal_cut_closes_both_live_and_reference_multiplets();
+    test_thermal_cut_closes_swapped_reference_quartet_with_dft_solver_noise();
     std::cout << "test_qsgw_hamiltonian_cut: all tests passed\n";
     return 0;
 }

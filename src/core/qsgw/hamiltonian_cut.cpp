@@ -50,6 +50,19 @@ void validate_matrix(const Matz& matrix, const int dimension,
     }
 }
 
+bool same_reference_multiplet(const double left, const double right, const bool thermal)
+{
+    if (same_level(left, right)) return true;
+    if (!thermal) return false;
+    // Match symmetry_degeneracy_tol_ha (1e-8 Ha ~ 0.27 ueV) so real DFT solver
+    // noise (~1e-13--1e-10 Ha) inside high-symmetry reference multiplets never
+    // causes a thermal cut to slice a degenerate multiplet when live and
+    // reference level orderings swap across QSGW iterations.
+    constexpr double reference_multiplet_tol_ha = 1.0e-8;
+    return std::abs(left - right) <=
+           reference_multiplet_tol_ha * std::max({1.0, std::abs(left), std::abs(right)});
+}
+
 } // namespace
 
 HamiltonianCutMode hamiltonian_cut_mode_from_int(const int mode)
@@ -106,8 +119,8 @@ int active_band_count(const MeanField& live, int spin, int kpoint,
             int extended = active;
             for (int i = 0; i < active; ++i)
                 for (int j = active; j < dimension; ++j)
-                    if (same_level((*reference_hamiltonian)(i, i).real(),
-                                   (*reference_hamiltonian)(j, j).real()))
+                    if (same_reference_multiplet((*reference_hamiltonian)(i, i).real(),
+                                                 (*reference_hamiltonian)(j, j).real(), true))
                         extended = std::max(extended, j + 1);
             if (extended <= active) break;
             active = extended;
@@ -170,9 +183,10 @@ SpinKMatrixMap apply_hamiltonian_cut(
                     active_band_count(live_meanfield, spin, kpoint, options, &h0);
                 // The cut is a projector in the initial KS frame. Its rank is
                 // determined by live occupations, its multiplets by the reference.
+                const bool thermal = live_meanfield.get_fermi_dirac_reference().enabled;
                 for (int i = 0; i < active_limit; ++i)
                     for (int j = active_limit; j < dimension; ++j)
-                        if (same_level(h0(i, i).real(), h0(j, j).real()))
+                        if (same_reference_multiplet(h0(i, i).real(), h0(j, j).real(), thermal))
                             throw std::invalid_argument(
                                 "QSGW Hamiltonian cut splits a degenerate reference level at spin " +
                                 std::to_string(spin) + ", k point " + std::to_string(kpoint) +

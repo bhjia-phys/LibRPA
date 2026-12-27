@@ -2093,14 +2093,16 @@ void Task::run()
                     {
                         for (int spin = 0; spin < dataset->mf.get_n_spins(); ++spin)
                             for (int kpoint = 0; kpoint < dataset->mf.get_n_kpoints(); ++kpoint)
-                                cut_window.push_back(
-                                    active_band_count(dataset->mf, spin, kpoint, cut_options));
+                                cut_window.push_back(active_band_count(
+                                    dataset->mf, spin, kpoint, cut_options,
+                                    &reference_hamiltonian.at(spin).at(kpoint)));
                         if (compute_band)
                             for (int spin = 0; spin < dataset->mf_band.get_n_spins(); ++spin)
                                 for (int kpoint = 0; kpoint < dataset->mf_band.get_n_kpoints();
                                      ++kpoint)
                                     cut_window.push_back(active_band_count(
-                                        dataset->mf_band, spin, kpoint, cut_options));
+                                        dataset->mf_band, spin, kpoint, cut_options,
+                                        &band_reference_hamiltonian.at(spin).at(kpoint)));
                     }
                     if (controls_.qsgw_update_hartree && inner)
                     {
