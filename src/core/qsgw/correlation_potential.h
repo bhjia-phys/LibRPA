@@ -60,6 +60,13 @@ std::vector<double> compute_minimax_zero_frequency_weights(const TFGrids& tfg);
 std::vector<double> compute_even_lagrange_zero_weights(
     const std::vector<double>& source_frequencies);
 
+// Thermal fermionic Matsubara variant: uses the lowest k <= max_nodes positive
+// frequencies whose even-Lagrange L1 norm stays well-conditioned (<= 5.0),
+// zero-padded to source_frequencies.size().
+std::vector<double> compute_thermal_even_lagrange_zero_weights(
+    const std::vector<double>& source_frequencies,
+    std::size_t max_nodes = 4);
+
 Matz build_qsgw_correlation_potential(
     const MeanField& meanfield,
     const std::vector<double>& source_frequencies,

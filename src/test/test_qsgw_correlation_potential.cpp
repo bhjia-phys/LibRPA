@@ -1273,9 +1273,101 @@ void test_smooth_mode_b_accidental_crossing_and_far_band_identity()
         for (int j = 0; j < 2; ++j) assert(vc_core_smooth(i, j) == vc_core_unsmooth(i, j));
 }
 
+void test_thermal_even_lagrange_zero_weights_and_covariance()
+{
+    // 42-point thermal IR-like positive fermionic Matsubara grid (T=300K, beta=1052.58 Ha^-1).
+    const double beta = 1052.5834160135562;
+    const double pi_over_beta = 3.14159265358979323846 / beta;
+    std::vector<double> freqs;
+    for (int n : {0, 1, 2, 3, 4, 5, 6, 8, 10, 13, 17, 22, 29, 38, 50, 66, 88, 117, 156, 208,
+                  278, 372, 498, 668, 896, 1202, 1614, 2168, 2912, 3912, 5256, 7062, 9490,
+                  12752, 17136, 23028, 30948, 41592, 55898, 75126, 100968, 135700})
+        freqs.push_back((2.0 * n + 1.0) * pi_over_beta);
+    assert(freqs.size() == 42);
+
+    const auto weights = librpa_int::qsgw::compute_thermal_even_lagrange_zero_weights(freqs);
+    assert(weights.size() == freqs.size());
+    double sum = 0.0, l1 = 0.0;
+    for (std::size_t j = 0; j < weights.size(); ++j)
+    {
+        sum += weights[j];
+        l1 += std::abs(weights[j]);
+        if (j >= 4) assert(weights[j] == 0.0);
+    }
+    assert_close(sum, 1.0, 1.0e-14);
+    assert_close(l1, 1.48828125, 1.0e-12);
+
+    // Exact reproduction of any even polynomial through omega^6 at omega = 0.
+    double poly0 = 0.0;
+    for (std::size_t j = 0; j < freqs.size(); ++j)
+    {
+        const double x = freqs[j] * freqs[j];
+        poly0 += weights[j] * (-0.37 + 12.5 * x - 4.2e3 * x * x + 8.1e5 * x * x * x);
+    }
+    assert_close(poly0, -0.37, 1.0e-12);
+
+    // Unitary covariance and zero noise amplification on symmetry-forbidden 1e-14 off-diagonal.
+    MeanField mf(1, 1, 4, 4, 2);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = -0.35;
+    mf.get_eigenvals()[0](0, 1) = -0.35;
+    mf.get_eigenvals()[0](0, 2) = 0.45;
+    mf.get_eigenvals()[0](0, 3) = 0.45;
+
+    std::map<double, Matz> sigma;
+    for (std::size_t m = 0; m < freqs.size(); ++m)
+    {
+        const double f = freqs[m];
+        Matz mat(4, 4, librpa_int::MAJOR::ROW);
+        mat.zero_out();
+        for (int b = 0; b < 4; ++b)
+        {
+            const double pole = b < 2 ? -1.1 : 1.3;
+            mat(b, b) = 0.12 / cplxdb(-pole, f);
+        }
+        // Symmetry-allowed coupling (0,2) plus 1e-14 forbidden noise in (1,3) & (0,3)
+        const cplxdb c02 = cplxdb(0.05, 0.02) / (1.0 + f * f / 0.8);
+        mat(0, 2) = c02;
+        mat(2, 0) = std::conj(c02);
+        const double nval = 1.0e-14 * ((static_cast<int>(m) % 5) - 2.0);
+        mat(1, 3) = cplxdb(nval, -0.5 * nval);
+        mat(3, 1) = cplxdb(nval, 0.5 * nval);
+        sigma.emplace(f, std::move(mat));
+    }
+
+    Matz u(4, 4, librpa_int::MAJOR::ROW);
+    u.zero_out();
+    const double th1 = 0.71, th2 = 1.04;
+    u(0, 0) = std::cos(th1); u(0, 1) = std::polar(std::sin(th1), 0.31);
+    u(1, 0) = -std::conj(u(0, 1)); u(1, 1) = std::cos(th1);
+    u(2, 2) = std::cos(th2); u(2, 3) = std::polar(std::sin(th2), -0.64);
+    u(3, 2) = -std::conj(u(2, 3)); u(3, 3) = std::cos(th2);
+
+    std::map<double, Matz> sigma_rot;
+    for (const double f : freqs) sigma_rot.emplace(f, transpose(u, true) * sigma.at(f) * u);
+
+    CorrelationPotentialSettings cfg;
+    cfg.mode = CorrelationPotentialMode::ModeB;
+    cfg.is_fd_matsubara = true;
+    cfg.spinor_pt = true;
+    cfg.offdiag_zero_weights = weights;
+    cfg.smooth_degeneracy_width_ha = 0.30 / 27.211386245988;
+
+    const auto vc = build_qsgw_correlation_potential(mf, freqs, sigma, 0, 0, cfg);
+    const auto vc_rot = build_qsgw_correlation_potential(mf, freqs, sigma_rot, 0, 0, cfg);
+    const auto exp_rot = transpose(u, true) * vc * u;
+
+    assert_close(vc(0, 2), cplxdb(0.05, 0.02), 1.0e-9);
+    assert(std::abs(vc(1, 3)) < 1.0e-13);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            assert_close(vc_rot(r, c), exp_rot(r, c), 1.0e-13);
+}
+
 int main()
 {
     test_minimax_zero_frequency_weights_recover_tau_integral();
+    test_thermal_even_lagrange_zero_weights_and_covariance();
     {
         MeanField mf(1, 1, 2, 1, 2);
         mf.get_efermi() = 0;

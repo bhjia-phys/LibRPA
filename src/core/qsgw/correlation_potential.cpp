@@ -890,6 +890,52 @@ std::vector<double> compute_even_lagrange_zero_weights(
     return weights;
 }
 
+std::vector<double> compute_thermal_even_lagrange_zero_weights(
+    const std::vector<double>& source_frequencies,
+    const std::size_t max_nodes)
+{
+    const std::size_t n = source_frequencies.size();
+    if (n < 2)
+    {
+        throw std::invalid_argument(
+            "QSGW thermal even Lagrange zero-frequency weights require at least two frequencies");
+    }
+    double prev = 0.0;
+    for (const double freq : source_frequencies)
+    {
+        if (!std::isfinite(freq) || freq <= prev)
+        {
+            throw std::invalid_argument(
+                "QSGW thermal even Lagrange frequencies must be finite, positive, and strictly increasing");
+        }
+        prev = freq;
+    }
+    const std::size_t upper = std::min(n, std::max<std::size_t>(2, max_nodes));
+    std::vector<double> prefix_weights;
+    for (std::size_t k = upper; k >= 2; --k)
+    {
+        std::vector<double> sub(source_frequencies.begin(), source_frequencies.begin() + k);
+        try
+        {
+            auto cand = compute_even_lagrange_zero_weights(sub);
+            double l1 = 0.0;
+            for (const double w : cand) l1 += std::abs(w);
+            if (l1 <= 5.0 || k == 2)
+            {
+                prefix_weights = std::move(cand);
+                break;
+            }
+        }
+        catch (const std::runtime_error&)
+        {
+            if (k == 2) throw;
+        }
+    }
+    std::vector<double> weights(n, 0.0);
+    for (std::size_t j = 0; j < prefix_weights.size(); ++j) weights[j] = prefix_weights[j];
+    return weights;
+}
+
 Matz build_qsgw_correlation_potential(
     const MeanField& meanfield,
     const std::vector<double>& source_frequencies,

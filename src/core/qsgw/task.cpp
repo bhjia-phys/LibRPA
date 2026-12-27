@@ -336,6 +336,7 @@ std::string normalize_offdiag_zero_mode(const std::string& mode)
 }
 
 std::vector<double> resolve_offdiag_zero_weights(const librpa_int::TFGrids& tfg,
+                                                 const std::vector<double>& frequencies,
                                                  const std::string& configured_mode)
 {
     const std::string base_mode =
@@ -357,18 +358,22 @@ std::vector<double> resolve_offdiag_zero_weights(const librpa_int::TFGrids& tfg,
         }
     }
     if (mode == "pade") return {};
+    const bool is_thermal = tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA;
     std::vector<double> weights =
         mode == "minimax_tau" ? compute_minimax_zero_frequency_weights(tfg)
-                              : compute_even_lagrange_zero_weights(tfg.get_freq_nodes());
+        : is_thermal          ? compute_thermal_even_lagrange_zero_weights(frequencies)
+                              : compute_even_lagrange_zero_weights(frequencies);
     double l1 = 0.0, sum = 0.0;
+    std::size_t n_active = 0;
     for (const double w : weights)
     {
         l1 += std::abs(w);
         sum += w;
+        if (w != 0.0) ++n_active;
     }
     librpa_int::global::lib_printf(
-        "QSGW Mode-B off-diagonal staticization: %s (nfreq=%zu, L1=%.9f, sum=%.9f)\n",
-        mode.c_str(), weights.size(), l1, sum);
+        "QSGW Mode-B off-diagonal staticization: %s (nfreq=%zu, active=%zu, L1=%.9f, sum=%.9f)\n",
+        mode.c_str(), weights.size(), n_active, l1, sum);
     return weights;
 }
 
@@ -1990,7 +1995,7 @@ void Task::run()
                         opts.n_params_anacon, frequencies.size());
                 }
                 const auto offdiag_weights =
-                    resolve_offdiag_zero_weights(dataset->tfg, offdiag_zero_mode_);
+                    resolve_offdiag_zero_weights(dataset->tfg, frequencies, offdiag_zero_mode_);
                 dump_kpair = parse_dump_kpair_indices(dataset->mf.get_n_kpoints());
                 // The optional trace records the full pre-cut potential.
                 const auto* window =
