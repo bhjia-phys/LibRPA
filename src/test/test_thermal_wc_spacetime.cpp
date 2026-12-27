@@ -624,6 +624,171 @@ void check_grouped_stream_even_and_asymmetric(const MpiCommHandler& comm)
                 false);
         }
     }
+    // Case 6 (A3): single-q intra-block mixed-scale non-even W_+ = [[-1e12, 0.04], [-0.04, -1]],
+    // W_- = W_+^dag must NOT even-fold; [W(tau)]_{01} imaginary part must match reference.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 4.0;
+        const auto transform = ThermalGWTransform::from_quadrature(
+            beta, {1.0, 2.0, 3.0}, {1.0, 2.0, 1.0}, {-1, 0, 1}, {0, -1});
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        WcFrequency wc;
+        const auto q0 = pbc1.klist_full.front();
+        for (double f : freqs)
+        {
+            Matz m(2, 2, COL);
+            m(0, 0) = Complex(-1.0e12, 0.0);
+            m(1, 1) = Complex(-1.0, 0.0);
+            if (f > 0.0)
+            {
+                m(0, 1) = Complex(0.04, 0.0);
+                m(1, 0) = Complex(-0.04, 0.0);
+            }
+            else if (f < 0.0)
+            {
+                m(0, 1) = Complex(-0.04, 0.0);
+                m(1, 0) = Complex(0.04, 0.0);
+            }
+            else
+            {
+                m(0, 1) = Complex(0.0, 0.0);
+                m(1, 0) = Complex(0.0, 0.0);
+            }
+            wc[f].emplace(q0, std::move(m));
+        }
+        const auto ref = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc1, transform);
+        auto input = wc;
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>& grp, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&& slice)
+            {
+                require(!all_real, "intra-block mixed-scale non-even Wc was falsely marked real");
+                ++groups_seen;
+                for (const std::size_t idx : grp)
+                {
+                    const auto& expected = ref.at(transform.get_times()[idx]).at(pbc1.Rlist.front());
+                    const auto& actual = slice.at(pbc1.Rlist.front());
+                    require(std::abs(actual(0, 1) - expected(0, 1)) < 1e-12,
+                            "intra-block mixed-scale [W(tau)]_01 lost imaginary component");
+                }
+            },
+            false);
+        require(groups_seen == 3, "intra-block mixed-scale non-even Wc was falsely folded");
+    }
+    // Case 7 (A3): direct all_slices_real check with diag(1e12, 1) + off-diagonal 0.125i
+    // (im_bound / term_sum ~ 1e-13 triggers direct slice scan, which must reject realness).
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 4.0;
+        const auto transform =
+            ThermalGWTransform::from_quadrature(beta, {1.0, 3.0}, {2.0, 2.0}, {0}, {0});
+        WcFrequency wc;
+        Matz m(2, 2, COL);
+        m(0, 0) = Complex(1.0e12, 0.0);
+        m(1, 1) = Complex(1.0, 0.0);
+        m(0, 1) = Complex(0.0, 0.5);
+        m(1, 0) = Complex(0.0, -0.5);
+        wc[0.0].emplace(pbc1.klist_full.front(), std::move(m));
+        auto input = wc;
+        bool saw_slice = false;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>&, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&&)
+            {
+                saw_slice = true;
+                require(!all_real,
+                        "direct all_slices_real masked 0.125i off-diagonal behind 1e12 diagonal");
+            },
+            false);
+        require(saw_slice, "direct all_slices_real test did not emit a slice");
+    }
+    // Case 8 (A4): beta = 1e13 with bosonic indices {-1, 0, 1} (omega_{+/-1} = +/- 6.28e-13)
+    // must map by exact integer |m| with zero frequency aliasing onto m = 0.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 1.0e13;
+        const auto transform = ThermalGWTransform::from_quadrature(
+            beta, {0.25 * beta, 0.5 * beta, 0.75 * beta}, {0.25 * beta, 0.5 * beta, 0.25 * beta},
+            {-1, 0, 1}, {0, -1});
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        const auto b_idx = transform.get_bosonic_indices();
+        WcFrequency wc;
+        const auto q0 = pbc1.klist_full.front();
+        for (std::size_t m = 0; m < freqs.size(); ++m)
+        {
+            Matz mat(1, 1, COL);
+            mat(0, 0) = (b_idx[m] == 0) ? Complex(3.0e13, 0.0) : Complex(-1.7e13, 0.0);
+            wc[freqs[m]].emplace(q0, std::move(mat));
+        }
+        const auto ref = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc1, transform);
+        auto input = wc;
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>& grp, bool,
+                std::map<Vector3_Order<int>, Matz>&& slice)
+            {
+                ++groups_seen;
+                for (const std::size_t idx : grp)
+                {
+                    const auto& expected = ref.at(transform.get_times()[idx]).at(pbc1.Rlist.front());
+                    const auto& actual = slice.at(pbc1.Rlist.front());
+                    require(std::abs(actual(0, 0) - expected(0, 0)) < 1e-10,
+                            "huge-beta bosonic frequency aliased m=+/-1 onto m=0");
+                }
+            },
+            false);
+        require(groups_seen == 2, "huge-beta symmetric even Wc did not fold cleanly into 2 groups");
+    }
+    // Case 9 (A3): large fermionic transform weight (1e8) must prevent merging time rows
+    // differing by 2e-14 even when unit-amplitude weighted_diff < 1e-13.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 4.0;
+        ComplexMatrix bmat(2, 1), fmat(1, 2);
+        bmat(0, 0) = Complex(1.0, 0.0);
+        bmat(1, 0) = Complex(1.0 + 2.0e-14, 0.0);
+        fmat(0, 0) = Complex(1.0e8, 0.0);
+        fmat(0, 1) = Complex(-1.0e8, 0.0);
+        const ThermalGWTransform transform(beta, {1.0, 3.0}, {0}, {0}, bmat, fmat);
+        WcFrequency wc;
+        Matz m(1, 1, COL);
+        m(0, 0) = Complex(1.0, 0.0);
+        wc[0.0].emplace(pbc1.klist_full.front(), std::move(m));
+        auto input = wc;
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>&, bool, std::map<Vector3_Order<int>, Matz>&&)
+            {
+                ++groups_seen;
+            },
+            false);
+        require(groups_seen == 2,
+                "large fermionic transform weight failed to prevent time-row merging");
+    }
+    // Case 10: tiny purely-imaginary sample (1e-13i) must NOT be falsely certified real.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const auto transform =
+            ThermalGWTransform::from_quadrature(4.0, {1.0, 3.0}, {2.0, 2.0}, {0}, {0});
+        WcFrequency wc;
+        Matz m(1, 1, COL);
+        m(0, 0) = Complex(0.0, 1.0e-13);
+        wc[0.0].emplace(pbc1.klist_full.front(), std::move(m));
+        auto input = wc;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>&, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&&)
+            {
+                require(!all_real, "tiny purely-imaginary 1e-13i Wc was falsely marked real");
+            },
+            false);
+    }
 }
 
 void check_unfolded_rlist_preserves_bvk_values(const MpiCommHandler& comm)

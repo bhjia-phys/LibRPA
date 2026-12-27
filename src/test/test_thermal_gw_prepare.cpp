@@ -341,6 +341,109 @@ void check_mixed_scale_non_hermitian()
         std::cout << "THERMAL_WC_PREPARE_MIXED_SCALE_PASS err=" << err << '\n';
 }
 
+void check_intrablock_mixed_scale_and_near_identity()
+{
+    const int n = 2;
+    MpiCommHandler comm(MPI_COMM_WORLD, true);
+    BlacsCtxtHandler blacs(MPI_COMM_WORLD);
+    blacs.init();
+    blacs.set_square_grid();
+    ArrayDesc desc(blacs);
+    desc.init_square_blk(n, n, 0, 0);
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({3, 0, 0, 0, 4, 0, 0, 0, 5});
+    pbc.set_kgrids_kvec(1, 1, 1, {0, 0, 0});
+    const auto transform =
+        ThermalGWTransform::from_quadrature(8, {1, 3, 5, 7}, {2, 2, 2, 2}, {2, 0, -2}, {0, -1});
+    const auto frequencies = transform.get_bosonic_frequencies_ha();
+    const auto q = pbc.klist_full.front();
+
+    // Subtest A: single-q intra-block mixed-scale non-Hermitian W_+ = [[-1e12, 0.04], [-0.04, -1]].
+    {
+        ThermalWcQMap wc;
+        for (double frequency : {0.0, frequencies[0]})
+        {
+            auto w = init_local_mat<cplxdb>(desc, MAJOR::COL);
+            for (int i = 0; i < desc.m_loc(); ++i)
+                for (int j = 0; j < desc.n_loc(); ++j)
+                {
+                    const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+                    if (a == 0 && b == 0)
+                        w(i, j) = cplxdb(-1.0e12, 0.0);
+                    else if (a == 1 && b == 1)
+                        w(i, j) = cplxdb(-1.0, 0.0);
+                    else if (frequency > 0.0)
+                        w(i, j) = (a == 0 && b == 1) ? cplxdb(0.04, 0.0) : cplxdb(-0.04, 0.0);
+                    else
+                        w(i, j) = cplxdb(0.0, 0.0);
+                }
+            wc[frequency][q] = std::move(w);
+        }
+        bool positive_hermitian = true;
+        const auto compact = prepare_thermal_wc(comm, wc, pbc, transform, desc, desc, nullptr,
+                                                nullptr, nullptr, nullptr, &positive_hermitian);
+        if (positive_hermitian)
+            throw std::runtime_error(
+                "intra-block mixed-scale non-Hermitian Wc was falsely marked Hermitian");
+        if (compact.size() != 3)
+            throw std::runtime_error(
+                "negative frequency was omitted despite intra-block non-Hermitian off-diagonal");
+        double err = 0.0;
+        const auto &w_neg = compact.at(-frequencies[0]).at(q);
+        for (int i = 0; i < desc.m_loc(); ++i)
+            for (int j = 0; j < desc.n_loc(); ++j)
+            {
+                const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+                cplxdb expected = (a == 0 && b == 0)   ? cplxdb(-1.0e12, 0.0)
+                                  : (a == 1 && b == 1) ? cplxdb(-1.0, 0.0)
+                                  : (a == 0 && b == 1) ? cplxdb(-0.04, 0.0)
+                                                       : cplxdb(0.04, 0.0);
+                err = std::max(err, std::abs(w_neg(i, j) - expected));
+            }
+        MPI_Allreduce(MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if (err > 1e-12)
+            throw std::runtime_error("intra-block non-Hermitian adjoint W_- is inaccurate");
+    }
+
+    // Subtest B: near-identity U = I + 9e-14 E_12 on diag(-1e12, -1) must NOT skip unfold.
+    {
+        ThermalWcQMap wc;
+        for (double frequency : {0.0, frequencies[0]})
+        {
+            auto w = init_local_mat<cplxdb>(desc, MAJOR::COL);
+            for (int i = 0; i < desc.m_loc(); ++i)
+                for (int j = 0; j < desc.n_loc(); ++j)
+                {
+                    const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+                    w(i, j) = (a == 0 && b == 0)   ? cplxdb(-1.0e12, 0.0)
+                              : (a == 1 && b == 1) ? cplxdb(-1.0, 0.0)
+                                                   : cplxdb(0.0, 0.0);
+                }
+            wc[frequency][q] = std::move(w);
+        }
+        std::map<Vector3_Order<double>, ComplexMatrix> u;
+        u[q].create(n, n);
+        u[q](0, 0) = 1.0;
+        u[q](1, 1) = 1.0;
+        u[q](0, 1) = 9.0e-14;
+        u[q](1, 0) = 0.0;
+        const auto res = prepare_thermal_wc(comm, wc, pbc, transform, desc, desc, &u);
+        double err = 0.0;
+        const auto &w0 = res.at(0.0).at(q);
+        for (int i = 0; i < desc.m_loc(); ++i)
+            for (int j = 0; j < desc.n_loc(); ++j)
+            {
+                const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+                if (a != b) err = std::max(err, std::abs(w0(i, j) - cplxdb(-0.09, 0.0)));
+            }
+        MPI_Allreduce(MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if (err > 1e-10)
+            throw std::runtime_error("near-identity U unfold was skipped or inaccurate");
+        if (comm.myid == 0)
+            std::cout << "THERMAL_WC_PREPARE_INTRABLOCK_AND_NEAR_ID_PASS err=" << err << '\n';
+    }
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -352,6 +455,7 @@ int main(int argc, char **argv)
         for (bool shrink : {false, true})
             for (bool herm : {true, false}) check_positive_hermitian_mode(shrink, herm);
         check_mixed_scale_non_hermitian();
+        check_intrablock_mixed_scale_and_near_identity();
         for (bool shrink : {false, true})
             for (bool time_reversal : {false, true}) check_q_restore(shrink, time_reversal);
     }

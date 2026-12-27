@@ -3564,6 +3564,49 @@ get_symmetry_restored_dmat_cplx_Rs_kblacs_para_spinor(
     return dmat_Rs;
 }
 
+namespace
+{
+bool collective_tetrahedron_flag(const MpiCommHandler &comm_h, bool (*query)(), const char *name)
+{
+    comm_h.check_initialized();
+    int val = 0;
+    int err = 0;
+    std::string msg;
+    try
+    {
+        val = query() ? 1 : 0;
+    }
+    catch (const std::exception &caught)
+    {
+        err = 1;
+        msg = caught.what();
+    }
+    int state[3]{err, val, -val};
+    MPI_Allreduce(MPI_IN_PLACE, state, 3, MPI_INT, MPI_MAX, comm_h.comm);
+    if (state[0] != 0)
+        throw std::invalid_argument(msg.empty()
+                                        ? (std::string(name) + " failed on another MPI rank")
+                                        : msg);
+    const int val_max = state[1];
+    const int val_min = -state[2];
+    if (val_min != val_max)
+        throw std::invalid_argument(std::string(name) + " setting differs between MPI ranks");
+    return val_max != 0;
+}
+}  // namespace
+
+bool collective_tetrahedron_full_gw_requested(const MpiCommHandler &comm_h)
+{
+    return collective_tetrahedron_flag(comm_h, &tetrahedron_full_gw_requested,
+                                       "LIBRPA_TETRA_FULL_GW");
+}
+
+bool collective_tetrahedron_source_g_requested(const MpiCommHandler &comm_h)
+{
+    return collective_tetrahedron_flag(comm_h, &tetrahedron_source_g_requested,
+                                       "LIBRPA_TETRA_SOURCE_G");
+}
+
 bool thermal_gf_all_times_are_real(
     const MpiCommHandler &comm_h,
     const MeanField &mf,
@@ -3575,14 +3618,20 @@ bool thermal_gf_all_times_are_real(
     const std::vector<double> &all_taus,
     const std::vector<bool> &band_mask)
 {
+    const bool tetra_source_g = collective_tetrahedron_source_g_requested(comm_h);
     const auto &fd = mf.get_fermi_dirac_reference();
     if (mf.get_n_spinor() != 1 || mf.get_n_spins() <= 0 || mf.get_n_bands() <= 0 ||
         mf.get_n_aos() <= 0 || !fd.enabled || !std::isfinite(fd.kbt_ha) || fd.kbt_ha <= 0.0 ||
-        all_taus.empty() || tetrahedron_source_g_requested() ||
+        all_taus.empty() || tetra_source_g ||
         kfrac_list.size() != static_cast<std::size_t>(mf.get_n_kpoints()) ||
         (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands())))
     {
         return false;
+    }
+    // Reject tau == 0.0 (where green_spectral_amplitude switches to wg) and nonfinite taus.
+    for (const double tau : all_taus)
+    {
+        if (!std::isfinite(tau) || tau == 0.0) return false;
     }
 
     double r_max = 1.0;
@@ -3591,7 +3640,7 @@ bool thermal_gf_all_times_are_real(
         const double l1 = static_cast<double>(std::abs(R.x) + std::abs(R.y) + std::abs(R.z));
         if (l1 > r_max) r_max = l1;
     }
-    const double k_tol = 1.0e-12 / r_max;
+    const double k_tol = 1.0e-12 / (TWO_PI * r_max);
     const auto frac_zero = [](double x, double tol) -> bool {
         return std::abs(x - std::round(x)) <= tol;
     };
@@ -3606,10 +3655,22 @@ bool thermal_gf_all_times_are_real(
         const int nao = check_mf.get_n_aos();
         const std::size_t n_taus = all_taus.size();
         if (nk == 0 || static_cast<std::size_t>(check_mf.get_n_kpoints()) != nk) return false;
+        constexpr std::size_t kIntMax =
+            static_cast<std::size_t>(std::numeric_limits<int>::max());
+        if (static_cast<std::size_t>(ns) > kIntMax / n_taus ||
+            static_cast<std::size_t>(ns) * n_taus > kIntMax / static_cast<std::size_t>(nao))
+        {
+            return false;
+        }
 
-        // Require bijective k <-> -k (mod Z^3) pairing with no duplicate k-points mod Z^3.
+        // Require finite k-coordinates and bijective k <-> -k (mod Z^3) pairing with no duplicates.
         for (std::size_t i = 0; i < nk; ++i)
         {
+            if (!std::isfinite(check_kfracs[i].x) || !std::isfinite(check_kfracs[i].y) ||
+                !std::isfinite(check_kfracs[i].z))
+            {
+                return false;
+            }
             for (std::size_t j = i + 1; j < nk; ++j)
             {
                 if (frac_zero(check_kfracs[i].x - check_kfracs[j].x, 1.0e-9) &&
@@ -3854,19 +3915,82 @@ bool thermal_gf_all_times_are_real(
 
     if (restore_symmetry_kstars)
     {
+        // Certify on the exact member k-fraction targets and rotated wavefunctions used by
+        // get_symmetry_restored_gf_cplx_imagtimes_Rs (not canonical pbc.kfrac_list_full),
+        // so any rounded reciprocal-lattice distortion in latvec * member_q_bz_keys is caught.
         int expand_ok = 1;
-        std::optional<SymmetryExpandedMeanField> expanded;
+        MeanField restored_mf;
+        std::vector<Vector3_Order<double>> restored_kfracs;
         try
         {
-            expanded = expand_symmetry_meanfield(mf, atbasis_wfc, pbc, symmetry_context);
+            const std::size_t nk_full = symmetry_context.count_kstar_members();
+            const int ns = mf.get_n_spins();
+            const int nb = mf.get_n_bands();
+            const int nao = mf.get_n_aos();
+            if (nk_full == 0 ||
+                nk_full > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            {
+                expand_ok = 0;
+            }
+            else
+            {
+                const auto member_targets =
+                    build_symmetry_kstar_member_kfrac_targets(symmetry_context, pbc);
+                if (!member_targets.empty() && member_targets.size() != kfrac_list.size())
+                    expand_ok = 0;
+                restored_mf.set(ns, static_cast<int>(nk_full), nb, nao, 1);
+                restored_mf.get_efermi() = mf.get_efermi();
+                restored_mf.set_fermi_dirac_reference(fd);
+                restored_kfracs.reserve(nk_full);
+                int dst_k = 0;
+                for (int ik_ibz = 0; ik_ibz < mf.get_n_kpoints() && expand_ok; ++ik_ibz)
+                {
+                    const auto &k_ibz = kfrac_list[static_cast<std::size_t>(ik_ibz)];
+                    const auto &star = find_symmetry_kstar_for_ibz_kpoint(symmetry_context, k_ibz);
+                    if (!member_targets.empty() &&
+                        member_targets[static_cast<std::size_t>(ik_ibz)].size() !=
+                            star.members.size())
+                    {
+                        expand_ok = 0;
+                        break;
+                    }
+                    for (std::size_t im = 0; im < star.members.size() && expand_ok; ++im)
+                    {
+                        const auto &member = star.members[im];
+                        const auto &k_target =
+                            member_targets.empty()
+                                ? member.k_bz
+                                : member_targets[static_cast<std::size_t>(ik_ibz)][im];
+                        restored_kfracs.push_back(k_target);
+                        for (int spin = 0; spin < ns; ++spin)
+                        {
+                            const auto *w = mf.find_wfc(spin, 0, ik_ibz);
+                            if (!w || w->nr != nb || w->nc != nao || !w->c)
+                            {
+                                expand_ok = 0;
+                                break;
+                            }
+                            restored_mf.get_eigenvectors()[spin][0][dst_k] =
+                                rotate_headwing_wfc_to_kstar_member(
+                                    symmetry_context, member, wfc_layouts, atom_nw, k_ibz, *w,
+                                    &k_target);
+                            for (int ib = 0; ib < nb; ++ib)
+                                restored_mf.get_eigenvals()[spin](dst_k, ib) =
+                                    mf.get_eigenvals()[spin](ik_ibz, ib);
+                        }
+                        ++dst_k;
+                    }
+                }
+                if (expand_ok && static_cast<std::size_t>(dst_k) != nk_full) expand_ok = 0;
+            }
         }
         catch (...)
         {
             expand_ok = 0;
         }
         MPI_Allreduce(MPI_IN_PLACE, &expand_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
-        if (!expand_ok || !expanded) return false;
-        return check_full_k_projectors(expanded->meanfield, pbc.kfrac_list_full);
+        if (!expand_ok) return false;
+        return check_full_k_projectors(restored_mf, restored_kfracs);
     }
 
     if (!check_full_k_projectors(mf, kfrac_list)) return false;
@@ -3874,10 +3998,12 @@ bool thermal_gf_all_times_are_real(
     if (restore_symmetry_kstars_from_full_grid)
     {
         // Full-grid k-star restore can substitute rotated representative wavefunctions when
-        // they agree within 1e-6. Certify the rotated full-grid meanfield as well so real
-        // tensors are never selected if symmetry restoration introduces a complex gauge.
+        // they agree within 1e-6. Certify the rotated full-grid meanfield on the exact member
+        // target coordinates as well so real tensors are never selected if symmetry restoration
+        // introduces a complex gauge or distorted k-target phase.
         int rep_ok = 1;
         MeanField rep_mf;
+        std::vector<Vector3_Order<double>> rep_kfracs;
         try
         {
             const int nk_full = static_cast<int>(kfrac_list.size());
@@ -3887,6 +4013,7 @@ bool thermal_gf_all_times_are_real(
             rep_mf.set(ns, nk_full, nb, nao, 1);
             rep_mf.get_efermi() = mf.get_efermi();
             rep_mf.set_fermi_dirac_reference(fd);
+            rep_kfracs.resize(static_cast<std::size_t>(nk_full));
             const auto member_targets =
                 build_symmetry_full_grid_kstar_member_kfrac_targets(symmetry_context, kfrac_list);
             std::vector<char> filled(static_cast<std::size_t>(nk_full), 0);
@@ -3907,6 +4034,7 @@ bool thermal_gf_all_times_are_real(
                         break;
                     }
                     filled[static_cast<std::size_t>(target)] = 1;
+                    rep_kfracs[static_cast<std::size_t>(target)] = k_target;
                     for (int spin = 0; spin < ns; ++spin)
                     {
                         const auto *w = mf.find_wfc(spin, 0, ik_rep);
@@ -3935,7 +4063,7 @@ bool thermal_gf_all_times_are_real(
         }
         MPI_Allreduce(MPI_IN_PLACE, &rep_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
         if (!rep_ok) return false;
-        return check_full_k_projectors(rep_mf, kfrac_list);
+        return check_full_k_projectors(rep_mf, rep_kfracs);
     }
 
     return true;

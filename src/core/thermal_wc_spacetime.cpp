@@ -189,6 +189,31 @@ SpatialBatch choose_spatial_batch(std::size_t nq, std::size_t nr, std::size_t nb
     }
 }
 
+bool collective_wc_env_flag(const MpiCommHandler& comm, bool (*query)(), const char* name)
+{
+    int val = 0;
+    int err = 0;
+    std::string msg;
+    try
+    {
+        val = query() ? 1 : 0;
+    }
+    catch (const std::exception& caught)
+    {
+        err = 1;
+        msg = caught.what();
+    }
+    int state[3]{err, val, -val};
+    comm.allreduce(MPI_IN_PLACE, state, 3, MPI_MAX);
+    if (state[0] != 0)
+        throw std::invalid_argument(msg.empty()
+                                        ? (std::string(name) + " failed on another MPI rank")
+                                        : msg);
+    if (-state[2] != state[1])
+        throw std::invalid_argument(std::string(name) + " setting differs between MPI ranks");
+    return state[1] != 0;
+}
+
 bool tetra_q2r_requested()
 {
     const char* value = std::getenv("LIBRPA_TETRA_Q2R_DIAG");
@@ -363,13 +388,16 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> thermal_Wc_freq_q_to_tau_R(
     if (major_mask != (1 << ROW) && major_mask != (1 << COL))
         throw std::invalid_argument("thermal Wc storage major must agree on every MPI rank");
 
+    const bool use_tetra =
+        collective_wc_env_flag(comm_h, &tetra_q2r_requested, "LIBRPA_TETRA_Q2R_DIAG");
+    const bool isolate_gamma =
+        use_tetra && collective_wc_env_flag(comm_h, &tetra_gamma_cell_average_requested,
+                                            "LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
     std::map<double, std::map<Vector3_Order<int>, Matz>> result;
     try
     {
         const auto& times = transform.get_times();
         const auto& qlist = pbc.klist_full;
-        const bool use_tetra = tetra_q2r_requested();
-        const bool isolate_gamma = use_tetra && tetra_gamma_cell_average_requested();
         const auto gamma_index = isolate_gamma ? find_gamma_q_index(pbc) : qlist.size();
         if (comm_h.is_root())
             global::lib_printf_root("Thermal Wc q->R integration: %s\n",
@@ -495,77 +523,55 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     if (major_mask != (1 << ROW) && major_mask != (1 << COL))
         throw std::invalid_argument("thermal Wc storage major must agree on every MPI rank");
 
-    // Detect even frequency symmetry Wc(q, -iw) == Wc(q, +iw) dynamically so real-response
-    // systems halve both the q->R transform work and resident frequency_r memory.
-    const auto find_freq_key = [](const auto& map_ref, double target)
-    {
-        auto it = map_ref.lower_bound(target);
-        const double tol = 1.0e-12 * std::max(1.0, std::abs(target));
-        if (it != map_ref.end() && std::abs(it->first - target) <= tol) return it;
-        if (it != map_ref.begin())
-        {
-            --it;
-            if (std::abs(it->first - target) <= tol) return it;
-        }
-        return map_ref.end();
-    };
+    // Detect even frequency symmetry Wc(q, -iw) == Wc(q, +iw) elementwise using exact integer
+    // Matsubara indices (avoiding both intra-block masking and float frequency aliasing at huge beta).
+    const auto& bosonic_indices = transform.get_bosonic_indices();
+    std::map<long long, std::size_t> signed_idx_to_pos;
+    for (std::size_t m = 0; m < bosonic_indices.size(); ++m)
+        signed_idx_to_pos[static_cast<long long>(bosonic_indices[m])] = m;
     bool use_even_folding = positive_even_only;
     if (!use_even_folding)
     {
-        std::vector<double> neg_freqs;
-        for (double f : frequencies)
-            if (f < 0.0) neg_freqs.push_back(f);
-        bool all_paired = true;
+        int all_even_local = 1;
         const std::size_t n_q = pbc.klist_full.size();
-        std::vector<double> pair_stats(2 * neg_freqs.size() * n_q, 0.0);
-        for (std::size_t if_neg = 0; if_neg < neg_freqs.size(); ++if_neg)
+        for (std::size_t m = 0; m < bosonic_indices.size() && all_even_local; ++m)
         {
-            const double f = neg_freqs[if_neg];
-            auto it_neg = find_freq_key(Wc_freq_q, f);
-            auto it_pos = find_freq_key(Wc_freq_q, -f);
+            const long long b_idx = static_cast<long long>(bosonic_indices[m]);
+            if (b_idx >= 0) continue;
+            const auto pos_it = signed_idx_to_pos.find(-b_idx);
+            if (pos_it == signed_idx_to_pos.end())
+            {
+                all_even_local = 0;
+                break;
+            }
+            const auto it_neg = Wc_freq_q.find(frequencies[m]);
+            const auto it_pos = Wc_freq_q.find(frequencies[pos_it->second]);
             if (it_neg == Wc_freq_q.end() || it_pos == Wc_freq_q.end())
             {
-                all_paired = false;
+                all_even_local = 0;
                 break;
             }
             if (matrix_size == 0) continue;
-            for (std::size_t iq = 0; iq < n_q; ++iq)
+            for (std::size_t iq = 0; iq < n_q && all_even_local; ++iq)
             {
                 const auto& q = pbc.klist_full[iq];
                 const auto& m_neg = it_neg->second.at(q);
                 const auto& m_pos = it_pos->second.at(q);
                 const cplxdb* p_neg = m_neg.ptr();
                 const cplxdb* p_pos = m_pos.ptr();
-                double blk_diff = 0.0;
-                double blk_amp = 0.0;
                 for (std::size_t idx = 0; idx < matrix_size; ++idx)
                 {
-                    blk_diff = std::max(blk_diff, std::abs(p_neg[idx] - p_pos[idx]));
-                    blk_amp = std::max(blk_amp, std::abs(p_pos[idx]));
-                }
-                const std::size_t slot = 2 * (if_neg * n_q + iq);
-                pair_stats[slot] = blk_diff;
-                pair_stats[slot + 1] = blk_amp;
-            }
-        }
-        int paired_flag = all_paired ? 1 : 0;
-        comm_h.allreduce(MPI_IN_PLACE, &paired_flag, 1, MPI_MIN);
-        if (paired_flag && !pair_stats.empty())
-            comm_h.allreduce(MPI_IN_PLACE, pair_stats.data(),
-                             static_cast<int>(pair_stats.size()), MPI_MAX);
-        bool all_even = (paired_flag != 0);
-        if (all_even)
-        {
-            for (std::size_t slot = 0; slot < pair_stats.size(); slot += 2)
-            {
-                if (pair_stats[slot] > 1.0e-13 * pair_stats[slot + 1] + 1.0e-15)
-                {
-                    all_even = false;
-                    break;
+                    const double d = std::abs(p_neg[idx] - p_pos[idx]);
+                    if (d > 1.0e-13 * std::abs(p_pos[idx]) + 1.0e-15 || d > 1.0e-12)
+                    {
+                        all_even_local = 0;
+                        break;
+                    }
                 }
             }
         }
-        if (all_even)
+        comm_h.allreduce(MPI_IN_PLACE, &all_even_local, 1, MPI_MIN);
+        if (all_even_local != 0)
         {
             use_even_folding = true;
             for (auto it = Wc_freq_q.begin(); it != Wc_freq_q.end();)
@@ -578,13 +584,34 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
         }
     }
 
-    // Build folded bosonic transform coefficients matching unique resident frequencies.
+    // Build folded bosonic transform coefficients indexed strictly by exact integer |m|
+    // so arbitrarily large beta (small 2*pi/beta) can never alias distinct Matsubara modes.
     std::vector<double> unique_freqs;
+    std::vector<std::size_t> freq_to_unique(frequencies.size(), 0);
     if (use_even_folding)
     {
-        std::set<double> nonneg;
-        for (double f : frequencies) nonneg.insert(std::abs(f));
-        unique_freqs.assign(nonneg.begin(), nonneg.end());
+        std::map<long long, double> abs_idx_to_freq;
+        for (std::size_t m = 0; m < bosonic_indices.size(); ++m)
+        {
+            const long long b_idx = static_cast<long long>(bosonic_indices[m]);
+            const long long abs_idx = std::llabs(b_idx);
+            if (b_idx >= 0)
+                abs_idx_to_freq[abs_idx] = frequencies[m];
+            else
+                abs_idx_to_freq.emplace(abs_idx, std::abs(frequencies[m]));
+        }
+        std::map<long long, std::size_t> abs_idx_to_slot;
+        unique_freqs.reserve(abs_idx_to_freq.size());
+        for (const auto& [abs_idx, freq_val] : abs_idx_to_freq)
+        {
+            abs_idx_to_slot[abs_idx] = unique_freqs.size();
+            unique_freqs.push_back(freq_val);
+        }
+        for (std::size_t m = 0; m < bosonic_indices.size(); ++m)
+        {
+            const long long abs_idx = std::llabs(static_cast<long long>(bosonic_indices[m]));
+            freq_to_unique[m] = abs_idx_to_slot.at(abs_idx);
+        }
     }
     else
     {
@@ -596,23 +623,6 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     std::vector<cplxdb> bosonic_folded(n_times * n_unique, cplxdb{0.0, 0.0});
     if (use_even_folding)
     {
-        std::vector<std::size_t> freq_to_unique(frequencies.size(), 0);
-        for (std::size_t m = 0; m < frequencies.size(); ++m)
-        {
-            const double target = std::abs(frequencies[m]);
-            std::size_t found = n_unique;
-            for (std::size_t u = 0; u < n_unique; ++u)
-            {
-                if (std::abs(unique_freqs[u] - target) <= 1.0e-12 * std::max(1.0, target))
-                {
-                    found = u;
-                    break;
-                }
-            }
-            if (found == n_unique)
-                throw std::logic_error("thermal Wc even-frequency mapping failed");
-            freq_to_unique[m] = found;
-        }
         for (std::size_t it = 0; it < n_times; ++it)
             for (std::size_t m = 0; m < frequencies.size(); ++m)
                 bosonic_folded[it * n_unique + freq_to_unique[m]] += bosonic(it, m);
@@ -624,13 +634,16 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
                 bosonic_folded[it * n_unique + m] = bosonic(it, m);
     }
 
+    const bool use_tetra =
+        collective_wc_env_flag(comm_h, &tetra_q2r_requested, "LIBRPA_TETRA_Q2R_DIAG");
+    const bool isolate_gamma =
+        use_tetra && collective_wc_env_flag(comm_h, &tetra_gamma_cell_average_requested,
+                                            "LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
     using SpatialMap = std::map<Vector3_Order<int>, Matz>;
     std::map<double, SpatialMap> frequency_r;
     try
     {
         const auto& qlist = pbc.klist_full;
-        const bool use_tetra = tetra_q2r_requested();
-        const bool isolate_gamma = use_tetra && tetra_gamma_cell_average_requested();
         const auto gamma_index = isolate_gamma ? find_gamma_q_index(pbc) : qlist.size();
         if (comm_h.is_root())
             global::lib_printf_root("Thermal Wc q->R integration: %s (freqs=%zu%s)\n",
@@ -771,7 +784,7 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     std::vector<const cplxdb*> freq_ptrs(n_unique * n_r, nullptr);
     for (std::size_t u = 0; u < n_unique; ++u)
     {
-        auto it_f = find_freq_key(frequency_r, unique_freqs[u]);
+        auto it_f = frequency_r.find(unique_freqs[u]);
         if (it_f == frequency_r.end())
             throw std::logic_error("thermal Wc missing resident R-space frequency");
         const auto& rmap = it_f->second;
@@ -783,8 +796,10 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     }
 
     // Per-frequency stats layout: [3*u + 0] = max|Re|, [3*u + 1] = max|Im|, [3*u + 2] = max|abs|.
-    std::vector<double> freq_stats(3 * n_unique, 0.0);
-    if (matrix_size > 0)
+    constexpr std::size_t kIntMax = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const bool stats_fit_int = (n_unique <= kIntMax / 3);
+    std::vector<double> freq_stats(stats_fit_int ? 3 * n_unique : 0, 0.0);
+    if (stats_fit_int && matrix_size > 0)
     {
         for (std::size_t u = 0; u < n_unique; ++u)
         {
@@ -811,9 +826,9 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
         comm_h.allreduce(MPI_IN_PLACE, freq_stats.data(), static_cast<int>(freq_stats.size()),
                          MPI_MAX);
 
-    bool all_slices_real = true;
+    bool all_slices_real = stats_fit_int;
     bool need_direct_slice_real_check = false;
-    for (std::size_t it = 0; it < n_times; ++it)
+    for (std::size_t it = 0; it < n_times && all_slices_real; ++it)
     {
         double im_bound = 0.0;
         double term_sum = 0.0;
@@ -824,9 +839,9 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
                         std::abs(c.imag()) * freq_stats[3 * u + 0];
             term_sum += std::abs(c) * freq_stats[3 * u + 2];
         }
-        if (im_bound > 1.0e-12)
+        if (im_bound > 1.0e-12 * term_sum + 1.0e-15 || im_bound > 1.0e-12)
         {
-            if (im_bound <= 1.0e-11 * term_sum)
+            if (im_bound <= 1.0e-11 * term_sum + 1.0e-15)
                 need_direct_slice_real_check = true;
             else
             {
@@ -837,48 +852,54 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     }
     if (all_slices_real && need_direct_slice_real_check)
     {
-        std::vector<double> slice_stats(2 * n_times, 0.0);
+        int all_real_local = 1;
         if (matrix_size > 0)
         {
-            for (std::size_t it = 0; it < n_times; ++it)
+            for (std::size_t it = 0; it < n_times && all_real_local; ++it)
             {
                 const cplxdb* row_coeffs = bosonic_folded.data() + it * n_unique;
-                double s_im = 0.0;
-                double s_ab = 0.0;
-#pragma omp parallel for schedule(static) reduction(max : s_im, s_ab)
+                int slice_bad = 0;
+#pragma omp parallel for schedule(static) reduction(| : slice_bad)
                 for (std::size_t ir = 0; ir < n_r; ++ir)
                 {
+                    if (slice_bad) continue;
                     for (std::size_t k = 0; k < matrix_size; ++k)
                     {
                         cplxdb acc{0.0, 0.0};
                         for (std::size_t u = 0; u < n_unique; ++u)
                             acc += row_coeffs[u] * freq_ptrs[u * n_r + ir][k];
-                        s_im = std::max(s_im, std::abs(acc.imag()));
-                        s_ab = std::max(s_ab, std::abs(acc));
+                        const double im = std::abs(acc.imag());
+                        if (im > 1.0e-12 * std::abs(acc.real()) + 1.0e-15 || im > 1.0e-12)
+                        {
+                            slice_bad = 1;
+                            break;
+                        }
                     }
                 }
-                slice_stats[2 * it] = s_im;
-                slice_stats[2 * it + 1] = s_ab;
+                if (slice_bad) all_real_local = 0;
             }
         }
-        if (!slice_stats.empty())
-            comm_h.allreduce(MPI_IN_PLACE, slice_stats.data(),
-                             static_cast<int>(slice_stats.size()), MPI_MAX);
-        for (std::size_t it = 0; it < n_times; ++it)
-        {
-            if (slice_stats[2 * it] > 1.0e-12 * std::max(1.0, slice_stats[2 * it + 1]))
-            {
-                all_slices_real = false;
-                break;
-            }
-        }
+        comm_h.allreduce(MPI_IN_PLACE, &all_real_local, 1, MPI_MIN);
+        all_slices_real = (all_real_local != 0);
     }
 
     // Group time slices with equivalent bosonic_folded rows, weighting row differences by
-    // the actual per-frequency sample magnitudes so large samples can never incur output drift.
+    // both per-frequency sample magnitudes and the downstream fermionic transform L1 norm
+    // so large samples or large fermionic quadrature weights can never amplify output drift.
     std::vector<std::vector<std::size_t>> time_groups;
-    if (group_identical_times)
+    if (group_identical_times && stats_fit_int)
     {
+        double fermionic_scale = 1.0;
+        {
+            const auto fermionic = transform.copy_fermionic_time_to_frequency();
+            for (int ifreq = 0; ifreq < fermionic.nr; ++ifreq)
+            {
+                double row_l1 = 0.0;
+                for (int it = 0; it < fermionic.nc; ++it)
+                    row_l1 += std::abs(fermionic(ifreq, it));
+                fermionic_scale = std::max(fermionic_scale, row_l1);
+            }
+        }
         std::vector<char> assigned(n_times, 0);
         for (std::size_t it = 0; it < n_times; ++it)
         {
@@ -905,7 +926,7 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
                     }
                     weighted_diff += d * freq_stats[3 * u + 2];
                 }
-                if (same && weighted_diff <= 1.0e-13)
+                if (same && weighted_diff * fermionic_scale <= 1.0e-13)
                 {
                     assigned[jt] = 1;
                     grp.push_back(jt);

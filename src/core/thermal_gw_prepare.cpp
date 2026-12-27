@@ -17,7 +17,7 @@ bool finite(cplxdb value) { return std::isfinite(value.real()) && std::isfinite(
 auto find_frequency(const ThermalWcQMap &wc, double target)
 {
     auto found = wc.lower_bound(target);
-    const double tolerance = 1e-12 * std::max(1.0, std::abs(target));
+    const double tolerance = target == 0.0 ? 0.0 : 1e-12 * std::abs(target);
     if (found != wc.end() && std::abs(found->first - target) <= tolerance) return found;
     if (found != wc.begin())
     {
@@ -114,7 +114,7 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
             for (int j = 0; j < m.nc; ++j)
             {
                 const cplxdb target = (i == j) ? cplxdb{1.0, 0.0} : cplxdb{0.0, 0.0};
-                if (std::abs(m(i, j) - target) > 1.0e-13) return false;
+                if (m(i, j) != target) return false;
             }
         return true;
     };
@@ -157,15 +157,14 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
             unfolded_row[q] = std::move(unfolded);
         }
 
-        // Check Hermiticity per representative q-point so a large Hermitian block at one q
-        // can never mask a non-Hermitian block at another q. Unitary symmetry restoration
-        // preserves exact Hermiticity, so per-q Hermitian frequencies satisfy
-        // Wc(q, -iw) = Wc(q, +iw)^dagger = Wc(q, +iw) on the full BZ without running
-        // full-BZ ScaLAPACK pgeadd_f('C') collectives.
+        // Check Hermiticity elementwise with dual relative+absolute bounds across every
+        // representative q-point so neither another q-point nor a large diagonal entry
+        // within the same block can mask a non-Hermitian component. Keep ScaLAPACK
+        // pgeadd_f collective across all q-points before reducing one boolean int.
         bool freq_hermitian = false;
         if (frequency > 0)
         {
-            std::vector<double> q_stats(2 * input_q.size(), 0.0);
+            int freq_hermitian_local = 1;
             for (std::size_t iq = 0; iq < input_q.size(); ++iq)
             {
                 const auto &value = unfolded_row.at(input_q[iq]);
@@ -173,33 +172,23 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
                 ScalapackConnector::pgeadd_f('C', output_desc.m(), output_desc.n(), 1.0,
                                              value.ptr(), 1, 1, output_desc.desc, 0.0,
                                              adjoint.ptr(), 1, 1, output_desc.desc);
-                double q_diff = 0.0;
-                double q_amp = 0.0;
-                if (value.size() > 0)
+                if (freq_hermitian_local && value.size() > 0)
                 {
                     const cplxdb *v_ptr = value.ptr();
                     const cplxdb *a_ptr = adjoint.ptr();
                     for (std::size_t i = 0; i < value.size(); ++i)
                     {
-                        q_diff = std::max(q_diff, std::abs(a_ptr[i] - v_ptr[i]));
-                        q_amp = std::max(q_amp, std::abs(v_ptr[i]));
+                        const double d = std::abs(a_ptr[i] - v_ptr[i]);
+                        if (d > 1.0e-12 * std::abs(v_ptr[i]) + 1.0e-15 || d > 1.0e-12)
+                        {
+                            freq_hermitian_local = 0;
+                            break;
+                        }
                     }
                 }
-                q_stats[2 * iq] = q_diff;
-                q_stats[2 * iq + 1] = q_amp;
             }
-            if (!q_stats.empty())
-                MPI_Allreduce(MPI_IN_PLACE, q_stats.data(), static_cast<int>(q_stats.size()),
-                              MPI_DOUBLE, MPI_MAX, comm_h.comm);
-            freq_hermitian = true;
-            for (std::size_t iq = 0; iq < input_q.size(); ++iq)
-            {
-                if (q_stats[2 * iq] > 1.0e-12 * q_stats[2 * iq + 1] + 1.0e-15)
-                {
-                    freq_hermitian = false;
-                    break;
-                }
-            }
+            MPI_Allreduce(MPI_IN_PLACE, &freq_hermitian_local, 1, MPI_INT, MPI_MIN, comm_h.comm);
+            freq_hermitian = (freq_hermitian_local != 0);
         }
 
         if (restore_q)

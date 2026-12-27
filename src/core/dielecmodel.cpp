@@ -3894,8 +3894,16 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
     }
 
     profiler.start("Comm_wing");
-    MPI_Allreduce(MPI_IN_PLACE, local_wing_mu.data(), static_cast<int>(local_wing_mu.size()),
-                  MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+    {
+        constexpr std::size_t kChunkMax =
+            static_cast<std::size_t>(std::numeric_limits<int>::max());
+        for (std::size_t off = 0; off < local_wing_mu.size(); off += kChunkMax)
+        {
+            const int chunk = static_cast<int>(std::min(kChunkMax, local_wing_mu.size() - off));
+            MPI_Allreduce(MPI_IN_PLACE, local_wing_mu.data() + off, chunk,
+                          MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+        }
+    }
     if (fd_reference.enabled)
         MPI_Allreduce(MPI_IN_PLACE, local_static_intraband_wing_mu.data(), n_abf,
                       MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
@@ -4248,8 +4256,16 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
     }
 
     profiler.start("Comm_wing");
-    MPI_Allreduce(MPI_IN_PLACE, local_wing_mu.data(), static_cast<int>(local_wing_mu.size()),
-                  MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+    {
+        constexpr std::size_t kChunkMax =
+            static_cast<std::size_t>(std::numeric_limits<int>::max());
+        for (std::size_t off = 0; off < local_wing_mu.size(); off += kChunkMax)
+        {
+            const int chunk = static_cast<int>(std::min(kChunkMax, local_wing_mu.size() - off));
+            MPI_Allreduce(MPI_IN_PLACE, local_wing_mu.data() + off, chunk,
+                          MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+        }
+    }
     if (fd_reference.enabled)
         MPI_Allreduce(MPI_IN_PLACE, local_static_intraband_wing_mu.data(), n_abf,
                       MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);

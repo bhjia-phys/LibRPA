@@ -1933,23 +1933,26 @@ static void build_gf_libri_kserial(
             restore_symmetry_kstars_from_full_grid ? &full_grid_kstar_representatives : nullptr);
     };
     // Full-grid wavefunctions can carry a gauge that is not reproduced exactly from k-star
-    // metadata. Keep the representative route only when a cheap sample matches direct full-k.
+    // metadata. Keep the representative route only when every requested tau matches direct full-k
+    // on a probe cell (so paired {tau0, tau1} calls cannot pass on tau0 while failing on tau1).
     if (restore_symmetry_kstars_from_full_grid && !taus.empty() && !Rs_vec.empty())
     {
         constexpr double restore_check_tol = 1e-6;
-        const std::vector<double> tau_check{taus.front()};
         const std::vector<Vector3_Order<int>> R_check{Rs_vec.front()};
-        const auto restored_check =
-            restore_gf(tau_check, R_check).at(tau_check.front()).at(R_check.front());
-        const auto direct_check =
-            mf.get_gf_cplx_imagtimes_Rs(
-                  ispin, ispinor_bra, ispinor_ket, kfrac_list, tau_check, R_check)
-                .at(tau_check.front()).at(R_check.front());
-        const auto diff = restored_check - direct_check;
-        if (diff.get_max_abs() > restore_check_tol)
+        const auto restored_check = restore_gf(taus, R_check);
+        const auto direct_check = mf.get_gf_cplx_imagtimes_Rs(
+            ispin, ispinor_bra, ispinor_ket, kfrac_list, taus, R_check);
+        for (const double tau_c : taus)
         {
-            restore_symmetry_kstars_from_full_grid = false;
-            member_kfrac_targets.clear();
+            const auto diff =
+                restored_check.at(tau_c).at(R_check.front()) -
+                direct_check.at(tau_c).at(R_check.front());
+            if (diff.get_max_abs() > restore_check_tol)
+            {
+                restore_symmetry_kstars_from_full_grid = false;
+                member_kfrac_targets.clear();
+                break;
+            }
         }
     }
     auto gf = (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
@@ -2235,7 +2238,8 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
     if (request_gdla)
         throw LIBRPA_RUNTIME_ERROR("LibGDLA thermal CWCG requires LIBRPA_USE_LIBGDLA=ON");
 #endif
-    const bool use_tetra_unfolded_grid = tetrahedron_full_gw_requested();
+    const bool use_tetra_unfolded_grid = collective_tetrahedron_full_gw_requested(comm_h);
+    (void)collective_tetrahedron_source_g_requested(comm_h);
     const auto tetra_grid = use_tetra_unfolded_grid
                                 ? build_tetrahedron_unfolded_grid(
                                       pbc.period, tetrahedron_unfolded_image_factors())

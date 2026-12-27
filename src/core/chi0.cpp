@@ -1289,7 +1289,8 @@ void Chi0::build_impl(LibrpaParallelRouting routing, LibrpaMethod method, const 
     {
         Rlist_gf.clear();
         const bool use_tetra_unfolded_grid =
-            tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA && tetrahedron_full_gw_requested();
+            tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA &&
+            collective_tetrahedron_full_gw_requested(comm_h);
         const auto tetra_grid = use_tetra_unfolded_grid
                                     ? build_tetrahedron_unfolded_grid(
                                           this->pbc.period, tetrahedron_unfolded_image_factors())
@@ -1484,18 +1485,58 @@ static bool broadcast_env_not_zero(const MpiCommHandler &comm_h, const char *nam
     return enabled != 0;
 }
 
+static double thermal_kms_beta_tol(const double beta, const double max_abs_e_ha)
+{
+    const double exact_mirror_ulp =
+        4.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, beta);
+    const double energy_bound_tol = 1.0e-12 / std::max(1.0, 2.0 * max_abs_e_ha);
+    return std::min(1.0e-12 * std::max(1.0, beta), std::max(exact_mirror_ulp, energy_bound_tol));
+}
+
+static double thermal_max_abs_band_energy_ha(const MpiCommHandler &comm_h, const MeanField &mf,
+                                             const std::vector<bool> &band_mask)
+{
+    const auto &fd = mf.get_fermi_dirac_reference();
+    const double mu_ha = fd.chemical_potential_ha;
+    double max_abs_e = 0.0;
+    const auto &eskb = mf.get_eigenvals();
+    const int ns = mf.get_n_spins();
+    const int nk = mf.get_n_kpoints();
+    const int nb = mf.get_n_bands();
+    for (int ispin = 0; ispin < ns && static_cast<std::size_t>(ispin) < eskb.size(); ++ispin)
+    {
+        if (eskb[ispin].nr < nk || eskb[ispin].nc < nb || !eskb[ispin].c) continue;
+        for (int ik = 0; ik < nk; ++ik)
+        {
+            for (int ib = 0; ib < nb; ++ib)
+            {
+                if (!band_mask.empty() && static_cast<std::size_t>(ib) < band_mask.size() &&
+                    !band_mask[static_cast<std::size_t>(ib)])
+                    continue;
+                const double e = eskb[ispin](ik, ib);
+                if (std::isfinite(e))
+                    max_abs_e = std::max(max_abs_e, std::abs(e - mu_ha));
+            }
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &max_abs_e, 1, MPI_DOUBLE, MPI_MAX, comm_h.comm);
+    return max_abs_e;
+}
+
 // Deterministic, mutually-closest KMS pairing for tau + tau' == beta.
 // Distinct mirror pairs (it < jt) are always matched before self-pairing a midpoint
 // so near-midpoint symmetric pairs (beta/2 - eps, beta/2 + eps) pair cleanly with
-// each other rather than self-pairing.
+// each other rather than self-pairing. Tolerance scales with the active band energy
+// window so a shifted mirror node cannot drop exp(-2*E*delta_tau) accuracy.
 static std::size_t build_thermal_kms_pairs(const std::vector<double> &times, const double beta,
+                                           const double max_abs_e_ha,
                                            std::vector<int> &kms_mirror,
                                            std::vector<char> &kms_skip)
 {
     const std::size_t ntau = times.size();
     kms_mirror.assign(ntau, -1);
     kms_skip.assign(ntau, 0);
-    const double beta_tol = 1.0e-12 * std::max(1.0, beta);
+    const double beta_tol = thermal_kms_beta_tol(beta, max_abs_e_ha);
     std::vector<int> best_distinct(ntau, -1);
     for (std::size_t it = 0; it < ntau; ++it)
     {
@@ -1545,76 +1586,82 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
 {
     const bool finite_temperature = tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA;
     bool use_complex_tensor = mf.get_n_spinor() > 1 || finite_temperature;
-    if (finite_temperature && mf.get_n_spinor() == 1 && uses_libri_layout(routing))
+    if (finite_temperature)
     {
-        const bool env_allows_real =
-            broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_REAL_TENSOR") &&
-            broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_KMS_FOLD");
-        const auto &fd = mf.get_fermi_dirac_reference();
-        if (env_allows_real && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0 &&
-            !this->is_mf_eigvec_k_distributed_ && this->band_selection_.empty() &&
-            !tetrahedron_full_gw_requested() && tfg.get_n_time_grids() > 0 &&
-            tfg.get_n_grids() > 0 && !pbc.Rlist.empty())
+        const bool tetra_full_gw = collective_tetrahedron_full_gw_requested(comm_h);
+        const bool tetra_source_g = collective_tetrahedron_source_g_requested(comm_h);
+        if (mf.get_n_spinor() == 1 && uses_libri_layout(routing))
         {
-            const double beta = 1.0 / fd.kbt_ha;
-            const auto &times = tfg.get_time_nodes();
-            const std::size_t ntau = times.size();
-            const std::size_t nfreq = tfg.get_n_grids();
-            const double beta_tol = 1.0e-12 * std::max(1.0, beta);
-            std::vector<int> kms_mirror;
-            std::vector<char> kms_skip;
-            (void)build_thermal_kms_pairs(times, beta, kms_mirror, kms_skip);
-            bool grid_supports_real_kms = true;
-            for (std::size_t it = 0; it < ntau && grid_supports_real_kms; ++it)
+            const bool env_allows_real =
+                broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_REAL_TENSOR") &&
+                broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_KMS_FOLD");
+            const auto &fd = mf.get_fermi_dirac_reference();
+            if (env_allows_real && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0 &&
+                !this->is_mf_eigvec_k_distributed_ && this->band_selection_.empty() &&
+                !tetra_full_gw && !tetra_source_g && tfg.get_n_time_grids() > 0 &&
+                tfg.get_n_grids() > 0 && !pbc.Rlist.empty())
             {
-                if (kms_skip[it]) continue;
-                const int partner = kms_mirror[it];
-                if (partner < 0 && std::abs(2.0 * times[it] - beta) > beta_tol)
+                const double beta = 1.0 / fd.kbt_ha;
+                const auto &times = tfg.get_time_nodes();
+                const std::size_t ntau = times.size();
+                const std::size_t nfreq = tfg.get_n_grids();
+                const double max_abs_e = thermal_max_abs_band_energy_ha(comm_h, mf, this->band_mask);
+                const double beta_tol = thermal_kms_beta_tol(beta, max_abs_e);
+                std::vector<int> kms_mirror;
+                std::vector<char> kms_skip;
+                (void)build_thermal_kms_pairs(times, beta, max_abs_e, kms_mirror, kms_skip);
+                bool grid_supports_real_kms = true;
+                for (std::size_t it = 0; it < ntau && grid_supports_real_kms; ++it)
                 {
-                    grid_supports_real_kms = false;
-                    break;
-                }
-                for (std::size_t ifreq = 0; ifreq < nfreq; ++ifreq)
-                {
-                    const auto f1 = tfg.get_time_to_frequency_factor(ifreq, it);
-                    if (partner < 0)
+                    if (kms_skip[it]) continue;
+                    const int partner = kms_mirror[it];
+                    if (partner < 0 && std::abs(2.0 * times[it] - beta) > beta_tol)
                     {
-                        if (std::abs(f1.imag()) > 1.0e-12 * std::max(1.0, std::abs(f1)))
+                        grid_supports_real_kms = false;
+                        break;
+                    }
+                    for (std::size_t ifreq = 0; ifreq < nfreq; ++ifreq)
+                    {
+                        const auto f1 = tfg.get_time_to_frequency_factor(ifreq, it);
+                        if (partner < 0)
                         {
-                            grid_supports_real_kms = false;
-                            break;
+                            if (std::abs(f1.imag()) > 1.0e-12 * std::max(1.0, std::abs(f1)))
+                            {
+                                grid_supports_real_kms = false;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            const auto f2 = tfg.get_time_to_frequency_factor(
+                                ifreq, static_cast<std::size_t>(partner));
+                            const double scale = std::max(1.0, std::abs(f1) + std::abs(f2));
+                            if (std::abs((f1 + f2).imag()) > 1.0e-12 * scale)
+                            {
+                                grid_supports_real_kms = false;
+                                break;
+                            }
                         }
                     }
-                    else
+                }
+                if (grid_supports_real_kms)
+                {
+                    std::vector<double> all_taus;
+                    all_taus.reserve(2 * ntau);
+                    for (const double t : times)
                     {
-                        const auto f2 = tfg.get_time_to_frequency_factor(
-                            ifreq, static_cast<std::size_t>(partner));
-                        const double scale = std::max(1.0, std::abs(f1) + std::abs(f2));
-                        if (std::abs((f1 + f2).imag()) > 1.0e-12 * scale)
-                        {
-                            grid_supports_real_kms = false;
-                            break;
-                        }
+                        all_taus.push_back(t);
+                        all_taus.push_back(-t);
                     }
-                }
-            }
-            if (grid_supports_real_kms)
-            {
-                std::vector<double> all_taus;
-                all_taus.reserve(2 * ntau);
-                for (const double t : times)
-                {
-                    all_taus.push_back(t);
-                    all_taus.push_back(-t);
-                }
-                const bool use_gf_symmetry =
-                    this->use_symmetry_context && !this->qstar_only_symmetry &&
-                    symmetry_allows_gf_reuse(mf, symmetry_context, pbc.kfrac_list);
-                if (thermal_gf_all_times_are_real(comm_h, mf, pbc, symmetry_context,
-                                                  use_gf_symmetry, atbasis_wfc, pbc.kfrac_list,
-                                                  all_taus, this->band_mask))
-                {
-                    use_complex_tensor = false;
+                    const bool use_gf_symmetry =
+                        this->use_symmetry_context && !this->qstar_only_symmetry &&
+                        symmetry_allows_gf_reuse(mf, symmetry_context, pbc.kfrac_list);
+                    if (thermal_gf_all_times_are_real(comm_h, mf, pbc, symmetry_context,
+                                                      use_gf_symmetry, atbasis_wfc, pbc.kfrac_list,
+                                                      all_taus, this->band_mask))
+                    {
+                        use_complex_tensor = false;
+                    }
                 }
             }
         }
@@ -2491,7 +2538,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 #else
     const bool use_shrink_chi = sinvS.size() > 0;
     const bool finite_temperature = tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA;
-    const bool use_tetra_unfolded_grid = finite_temperature && tetrahedron_full_gw_requested();
+    const bool use_tetra_unfolded_grid =
+        finite_temperature && collective_tetrahedron_full_gw_requested(comm_h);
     const auto tetra_grid = use_tetra_unfolded_grid
                                 ? build_tetrahedron_unfolded_grid(
                                       this->pbc.period, tetrahedron_unfolded_image_factors())
@@ -2892,7 +2940,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
         if (allow_kms_fold && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0)
         {
             const double beta = 1.0 / fd.kbt_ha;
-            n_tau_eval = build_thermal_kms_pairs(tfg.get_time_nodes(), beta, kms_mirror, kms_skip);
+            const double max_abs_e = thermal_max_abs_band_energy_ha(comm_h, mf, this->band_mask);
+            n_tau_eval = build_thermal_kms_pairs(tfg.get_time_nodes(), beta, max_abs_e, kms_mirror,
+                                                 kms_skip);
         }
         printf_comm_root(
             comm_h,
