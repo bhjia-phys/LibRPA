@@ -355,7 +355,7 @@ static void validate_input_parameters()
             && params.sf_state_end <= params.sf_state_start)
             throw std::runtime_error("sf_state_end must be greater than sf_state_start");
     }
-    if (task == "g0w0" || task == "g0w0_band" || task == "crpa")
+    if (task == "g0w0" || task == "g0w0_band" || task == "crpa" || task == "wc_rf" || task == "pairing_w")
     {
         if (params.option_velocity != "pyatb" && params.option_velocity != "native")
             throw std::runtime_error("option_velocity must be pyatb or native");
@@ -627,6 +627,22 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_string(driver_params, fn_vxc_scf);
     _parse_string(driver_params, prefix_velocity);
     _parse_string(driver_params, fn_band_kpath_info);
+    _parse_bool(driver_params, wc_export_rspace_mtx);
+    _parse_bool(driver_params, wc_export_qspace_npz);
+    _parse_bool(driver_params, wc_export_qspace_ibz_only);
+    _parse_bool(driver_params, wc_gamma_use_cut_coulomb);
+    _parse_double(driver_params, pairing_energy_min_ev);
+    _parse_double(driver_params, pairing_energy_max_ev);
+    _parse_double(driver_params, pairing_energy_step_ev);
+    _parse_double(driver_params, pairing_energy_broadening_ev);
+    _parse_double(driver_params, pairing_dos_floor_per_ev);
+    _parse_double(driver_params, pairing_bare_mode_floor_ha);
+    _parse_int(driver_params, pairing_ifreq);
+    _parse_bool(driver_params, pairing_use_q_symmetry);
+    _parse_bool(driver_params, pairing_gamma_use_cut_coulomb);
+    _parse_bool(driver_params, pairing_export_wc_rf);
+    _parse_bool(driver_params, pairing_export_qspace_npz);
+    _parse_bool(driver_params, pairing_check_reciprocity);
     std::string task_normalized = driver_params.task;
     std::transform(task_normalized.begin(), task_normalized.end(),
                    task_normalized.begin(), [](const unsigned char ch) {
@@ -648,7 +664,8 @@ void parse_inputfile_to_params(const std::string &fn)
         }
         parse_crpa_parameters(parser, driver_params);
     }
-    if (task_normalized == "g0w0" || task_normalized == "g0w0_band" || task_normalized == "crpa")
+    if (task_normalized == "g0w0" || task_normalized == "g0w0_band" || task_normalized == "crpa" ||
+        task_normalized == "wc_rf" || task_normalized == "pairing_w")
     {
         parse_qsgw_string(parser, "option_velocity", driver_params.option_velocity);
         parse_qsgw_string(parser, "g0w0_fn_hr", driver_params.g0w0_fn_hr);

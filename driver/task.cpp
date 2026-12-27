@@ -19,6 +19,7 @@ static std::map<std::string, task_t> map_lowstr_task{
     {"hartree", task_t::Hartree},
     {"exx_band", task_t::EXX_band},
     {"wc_rf", task_t::Wc_Rf},
+    {"pairing_w", task_t::Pairing_W},
     {"print_minimax", task_t::print_minimax},
     {"qsgw", task_t::QSGW},
     {"qsgwa", task_t::QSGWA},
@@ -38,6 +39,7 @@ static std::map<task_t, std::string> map_task_lowstr{
     {task_t::Hartree, "Periodic Hartree AO operator from the current physical density"},
     {task_t::EXX_band, "Non-self-consistent exact-exchange (EXX) calculation for band structure"},
     {task_t::Wc_Rf, "Real-space frequency-domain screened Coulomb (correlation part)"},
+    {task_t::Pairing_W, "Cooper-channel screened interaction W(E, E') for superconductivity"},
     {task_t::print_minimax, "Printing minimax time-frequency grids"},
     {task_t::QSGW, "QSGW"},
     {task_t::QSGWA, "QSGW, mode A"},
@@ -79,6 +81,8 @@ static std::map<task_t, std::function<void(void)>> map_task_func_impl{
     {task_t::EXX, task_exx},
     {task_t::Hartree, task_hartree},
     {task_t::EXX_band, task_exx_band},
+    {task_t::Wc_Rf, task_screened_coulomb_real_freq},
+    {task_t::Pairing_W, task_pairing_w},
     {task_t::QSGW, task_qsgw},
 };
 

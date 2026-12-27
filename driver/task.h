@@ -15,6 +15,7 @@ enum class task_t
     G0W0,
     G0W0_band,
     Wc_Rf,
+    Pairing_W,
     print_minimax,
     QSGW,
     QSGWA,
@@ -37,6 +38,7 @@ void task_exx();
 void task_hartree();
 void task_exx_band();
 void task_screened_coulomb_real_freq();
+void task_pairing_w();
 void task_print_minimax();
 void task_qsgw();
 void task_test();

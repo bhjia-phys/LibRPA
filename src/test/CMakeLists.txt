@@ -561,6 +561,14 @@ if(LIBRPA_USE_LIBRI)
   add_test(NAME test_thermal_gw_prepare_mpi4
     COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_gw_prepare>)
   config_test(test_thermal_sigc_projection 1)
+  config_test(test_wc_export_and_pairing 1)
+  add_test(NAME test_wc_export_and_pairing_mpi2
+    COMMAND mpirun -np 2 $<TARGET_FILE:test_wc_export_and_pairing>)
+  add_test(NAME test_wc_export_and_pairing_mpi4
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_wc_export_and_pairing>)
+  set_tests_properties(test_wc_export_and_pairing test_wc_export_and_pairing_mpi2
+    test_wc_export_and_pairing_mpi4 PROPERTIES
+    TIMEOUT 180 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
   add_test(NAME test_generic_thermal_gw_api_mpi4
     COMMAND mpirun -np 4 $<TARGET_FILE:test_generic_thermal_gw_api>)
   add_test(NAME test_thermal_sigc_projection_mpi4
@@ -571,7 +579,8 @@ if(LIBRPA_USE_LIBRI)
     ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
   foreach(target test_thermal_gw_spacetime test_thermal_sigc_symmetry
       test_thermal_sigc_symmetry_api test_generic_thermal_gw_api
-      test_thermal_gw_prepare test_thermal_headwing_cache test_thermal_sigc_projection)
+      test_thermal_gw_prepare test_thermal_headwing_cache test_thermal_sigc_projection
+      test_wc_export_and_pairing)
     target_compile_options(${target} PRIVATE -UNDEBUG)
   endforeach()
   if(LIBRPA_USE_LIBGDLA)

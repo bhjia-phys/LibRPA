@@ -124,6 +124,8 @@ list(APPEND lib_sources
         api/compute_helper.cpp
         api/compute_g0w0.cpp
         api/compute_qsgw.cpp
+        api/compute_wc.cpp
+        api/compute_pairing.cpp
         core/qsgw/task.cpp
         core/qsgw/checkpoint.cpp
         core/qsgw/fine_optics.cpp
@@ -161,6 +163,8 @@ list(APPEND lib_sources
         core/dielecmodel.cpp
         core/gamma_cell_quad.cpp
         core/epsilon.cpp
+        core/wc_export.cpp
+        core/pairing_screening.cpp
         core/exx.cpp
         core/hartree.cpp
         core/qsgw/hartree_kernel.cpp

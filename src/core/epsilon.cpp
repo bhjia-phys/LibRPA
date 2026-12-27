@@ -5654,6 +5654,17 @@ static void export_dense_Wc_freq_R(
     global::profiler.stop("write_Wc_freq_R");
 }
 
+void export_dense_Wc_freq_R_complex(
+    const std::map<double, std::map<Vector3_Order<int>, Matz>> &Wc_freq_R,
+    const PeriodicBoundaryData &pbc, const TFGrids &tfg, MAJOR major_orig,
+    int ifreq_output_wc_start, int ifreq_output_wc_end, bool output_wc_rf_atom_pair,
+    const std::string &output_dir, const ArrayDesc &ad_Wc, const AtomicBasis *atbasis_Wc)
+{
+    export_dense_Wc_freq_R(Wc_freq_R, pbc, tfg, major_orig,
+                           ifreq_output_wc_start, ifreq_output_wc_end, output_wc_rf_atom_pair,
+                           output_dir, ad_Wc, atbasis_Wc);
+}
+
 std::map<double, std::map<Vector3_Order<int>, Matz>> CT_FT_Wc_freq_q(
     const MpiCommHandler &comm_h,
     std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,

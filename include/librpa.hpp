@@ -76,6 +76,15 @@ struct G0W0SpectralFunctionResult
     std::vector<double> spectral_function;   ///< Spectral-function values.
 };
 
+/** @brief Cooper-channel static/finite-T RPA screening result for IsoME.jl. */
+struct PairingWResult
+{
+    std::vector<double> energy_grid_ev;  ///< Fermi-relative energy grid in eV [n_E].
+    std::vector<double> dos_per_ev;      ///< Per-spin DOS in eV^-1 [n_E].
+    std::vector<double> weep_ev;         ///< Row-major W(E, E') in eV [n_E * n_E].
+    LibrpaPairingSummary summary{};      ///< Scalar Fermi-level and reciprocity diagnostics.
+};
+
 
 /* Options */
 /**
@@ -787,6 +796,17 @@ public:
      * @param[in] opts  Runtime options.
      * */
     void build_g0w0_sigma(const Options &opts);
+
+    /**
+     * @brief Build and export screened Coulomb correlation Wc(R/q, iw) without EXX or Sigma_c.
+     */
+    void compute_wc_rf(const Options &opts, const LibrpaWcExportControls *controls = nullptr);
+
+    /**
+     * @brief Compute Cooper-channel screened interaction W(E, E') and per-spin DOS(E) for IsoME.jl.
+     */
+    PairingWResult compute_pairing_w(const Options &opts,
+                                     const LibrpaPairingControls *controls = nullptr);
 
     /** Build GW Sigma and U from one full-response build of the current state. */
     CrpaResult build_g0w0_sigma_crpa(const Options &opts, const LibrpaCrpaInput &input);

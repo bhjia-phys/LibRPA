@@ -110,7 +110,23 @@ DriverParams::DriverParams():
     crpa_pdos_min_ev(-10),
     crpa_pdos_max_ev(14),
     crpa_pdos_step_ev(0.02),
-    crpa_pdos_sigma_ev(0.15)
+    crpa_pdos_sigma_ev(0.15),
+    wc_export_rspace_mtx(true),
+    wc_export_qspace_npz(false),
+    wc_export_qspace_ibz_only(false),
+    wc_gamma_use_cut_coulomb(false),
+    pairing_energy_min_ev(-3.0),
+    pairing_energy_max_ev(3.0),
+    pairing_energy_step_ev(0.1),
+    pairing_energy_broadening_ev(0.25),
+    pairing_dos_floor_per_ev(1.0e-5),
+    pairing_bare_mode_floor_ha(-1.0),
+    pairing_ifreq(0),
+    pairing_use_q_symmetry(true),
+    pairing_gamma_use_cut_coulomb(false),
+    pairing_export_wc_rf(false),
+    pairing_export_qspace_npz(false),
+    pairing_check_reciprocity(true)
 {
 }
 
@@ -238,7 +254,8 @@ std::string DriverParams::format()
         ss << "hartree_reference_scale = " << hartree_reference_scale << '\n';
         ss << "hartree_check_tolerance = " << hartree_check_tolerance << '\n';
     }
-    if (normalized_task == "g0w0" || normalized_task == "g0w0_band")
+    if (normalized_task == "g0w0" || normalized_task == "g0w0_band" ||
+        normalized_task == "wc_rf" || normalized_task == "pairing_w")
     {
         ss << "option_velocity = " << option_velocity << std::endl;
         if (option_velocity == "native")
@@ -340,6 +357,28 @@ std::string DriverParams::format()
         ss << "\ncrpa_orbital_bands =";
         for (const int value : crpa_orbital_bands) ss << ' ' << value;
         ss << '\n';
+    }
+    if (normalized_task == "wc_rf")
+    {
+        ss << "wc_export_rspace_mtx = " << std::boolalpha << wc_export_rspace_mtx << '\n';
+        ss << "wc_export_qspace_npz = " << std::boolalpha << wc_export_qspace_npz << '\n';
+        ss << "wc_export_qspace_ibz_only = " << std::boolalpha << wc_export_qspace_ibz_only << '\n';
+        ss << "wc_gamma_use_cut_coulomb = " << std::boolalpha << wc_gamma_use_cut_coulomb << '\n';
+    }
+    if (normalized_task == "pairing_w")
+    {
+        ss << "pairing_energy_min_ev = " << pairing_energy_min_ev << '\n';
+        ss << "pairing_energy_max_ev = " << pairing_energy_max_ev << '\n';
+        ss << "pairing_energy_step_ev = " << pairing_energy_step_ev << '\n';
+        ss << "pairing_energy_broadening_ev = " << pairing_energy_broadening_ev << '\n';
+        ss << "pairing_dos_floor_per_ev = " << pairing_dos_floor_per_ev << '\n';
+        ss << "pairing_bare_mode_floor_ha = " << pairing_bare_mode_floor_ha << '\n';
+        ss << "pairing_ifreq = " << pairing_ifreq << '\n';
+        ss << "pairing_use_q_symmetry = " << std::boolalpha << pairing_use_q_symmetry << '\n';
+        ss << "pairing_gamma_use_cut_coulomb = " << std::boolalpha << pairing_gamma_use_cut_coulomb << '\n';
+        ss << "pairing_export_wc_rf = " << std::boolalpha << pairing_export_wc_rf << '\n';
+        ss << "pairing_export_qspace_npz = " << std::boolalpha << pairing_export_qspace_npz << '\n';
+        ss << "pairing_check_reciprocity = " << std::boolalpha << pairing_check_reciprocity << '\n';
     }
     return ss.str();
 }

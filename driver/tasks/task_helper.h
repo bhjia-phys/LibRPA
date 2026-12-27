@@ -32,3 +32,10 @@ void write_energy_qp(const librpa_int::MeanField &mf,
                      int i_state_low,
                      int n_states_calc,
                      const std::vector<double> &kpoint_weights);
+
+namespace driver
+{
+//! Load optical head/wing inputs (native H/S/r, velocity files, or dielecfunc_out)
+//! according to driver::opts and driver::driver_params.
+void prepare_driver_gw_optics();
+}  // namespace driver

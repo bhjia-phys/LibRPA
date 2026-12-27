@@ -200,8 +200,9 @@ int main(int argc, char **argv)
         task_t task = get_task(driver_params.task);
         const bool gw_task =
             task == task_t::G0W0 || task == task_t::G0W0_band || task == task_t::QSGW;
-        if (!driver_params.fn_thermal_tau_grid.empty() && task != task_t::RPA && !gw_task)
-            throw std::runtime_error("fn_thermal_tau_grid requires an RPA or GW task");
+        const bool wc_task = task == task_t::Wc_Rf || task == task_t::Pairing_W;
+        if (!driver_params.fn_thermal_tau_grid.empty() && task != task_t::RPA && !gw_task && !wc_task)
+            throw std::runtime_error("fn_thermal_tau_grid requires an RPA, Wc, or GW task");
         if (gw_task && !driver_params.fn_thermal_tau_grid.empty() &&
             driver_params.fn_thermal_gw_grid.empty())
             throw std::runtime_error("thermal GW also requires fn_thermal_gw_grid");
@@ -358,7 +359,7 @@ int main(int argc, char **argv)
                 // Direct k-BLACS eigenvector input is a LibRI path.  Resolve AUTO before
                 // reading wave functions so the reader can choose the final ownership
                 // layout instead of first materializing dense matrices on k-group roots.
-                if (gw_task && driver::opts.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA &&
+                if ((gw_task || wc_task) && driver::opts.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA &&
                     driver::opts.parallel_routing == LIBRPA_ROUTING_AUTO)
                 {
                     driver::opts.parallel_routing = LIBRPA_ROUTING_LIBRI;

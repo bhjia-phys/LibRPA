@@ -3,6 +3,7 @@
 #include <cmath>
 #include <complex>
 #include <exception>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -11,10 +12,12 @@
 #include <vector>
 
 #include "../io/global_io.h"
+#include "../math/lapack_connector.h"
 #include "../mpi/base_mpi.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
 #include "chi0.h"
+#include "thermal_occupation.h"
 
 namespace librpa_int
 {
@@ -244,13 +247,47 @@ FourierCs fourier_cs(const std::vector<CsBlock> &cs, const AtomicBasis &ao, cons
     return result;
 }
 
+// Overflow-free Fermi-Dirac difference f(e1) - f(e2) using tail weights expit(-|e|/kBT).
+double fermi_dirac_diff(const double e1_rel, const double e2_rel, const double kbt_ha)
+{
+    const double fl_tail = fermi_dirac_occupation(std::abs(e1_rel), kbt_ha);
+    const double fr_tail = fermi_dirac_occupation(std::abs(e2_rel), kbt_ha);
+    if (e1_rel < 0.0)
+        return e2_rel < 0.0 ? (fr_tail - fl_tail) : (1.0 - fl_tail - fr_tail);
+    return e2_rel < 0.0 ? (fl_tail + fr_tail - 1.0) : (fl_tail - fr_tail);
+}
+
+// Exact finite-temperature Lindhard response prefactor:
+//   (max_occ / nk) * (f(e1) - f(e2)) / (e1 - e2 + i*omega),
+// with the exact midpoint derivative limit -(max_occ / nk) * beta * f*(1-f) at omega = 0, e1 == e2.
+Complex thermal_fd_lindhard_factor(const double e1_ha, const double e2_ha, const double omega_ha,
+                                   const FermiDiracReference &fd, const int nk)
+{
+    const double e1 = e1_ha - fd.chemical_potential_ha;
+    const double e2 = e2_ha - fd.chemical_potential_ha;
+    const double de = e1 - e2;
+    const double scale = fd.max_occupation_per_band / static_cast<double>(nk);
+    const double near_tol = std::cbrt(std::numeric_limits<double>::epsilon()) * fd.kbt_ha;
+    if (omega_ha == 0.0)
+    {
+        if (std::abs(de) <= near_tol)
+            return Complex{scale * fermi_dirac_derivative(0.5 * (e1 + e2), fd.kbt_ha), 0.0};
+        return Complex{scale * fermi_dirac_diff(e1, e2, fd.kbt_ha) / de, 0.0};
+    }
+    const double diff = fermi_dirac_diff(e1, e2, fd.kbt_ha);
+    if (diff == 0.0) return Complex{0.0, 0.0};
+    return Complex{scale * diff, 0.0} / Complex{de, omega_ha};
+}
+
 // For a fixed initial band, build the transition densities of the final bands
 // in the columns of right_transpose:
 // D_mu(nk,mkq) = sum C_mu(Ii,Jj,R) [conj(c_nk,Ii) c_mkq,Jj exp(ikq.R)
 //                                 +conj(c_nk,Jj) c_mkq,Ii exp(-ik.R)].
 // The two AO orderings must be retained even for I == J.
+// When conjugate_reverse is true, cs_reverse holds fourier_cs(+k) and is conjugated on the fly.
 std::map<int, ComplexMatrix> transition_vertices(const FourierCs &cs_kq,
-                                                 const FourierCs &cs_minus_k,
+                                                 const FourierCs &cs_reverse,
+                                                 const bool conjugate_reverse,
                                                  const std::set<int> &atoms, const AtomicBasis &ao,
                                                  const AtomicBasis &aux, const ComplexMatrix &left,
                                                  const ComplexMatrix &right_transpose, int band)
@@ -264,7 +301,7 @@ std::map<int, ComplexMatrix> transition_vertices(const FourierCs &cs_kq,
             for (const auto &[J, cs_forward] : found->second)
             {
                 const ComplexMatrix &forward = cs_forward;
-                const auto &reverse = cs_minus_k.at(I).at(J);
+                const auto &reverse = cs_reverse.at(I).at(J);
                 const int ni = ao[I], nj = ao[J];
                 const int i0 = ao.get_part_range()[I], j0 = ao.get_part_range()[J];
 #pragma omp parallel for schedule(static)
@@ -272,10 +309,13 @@ std::map<int, ComplexMatrix> transition_vertices(const FourierCs &cs_kq,
                     for (int i = 0; i < ni; ++i)
                         for (int j = 0; j < nj; ++j)
                         {
+                            const int ij = i * nj + j;
                             half(mu, j0 + j) +=
-                                std::conj(left(band, i0 + i)) * forward(mu, i * nj + j);
+                                std::conj(left(band, i0 + i)) * forward(mu, ij);
+                            const Complex rev =
+                                conjugate_reverse ? std::conj(reverse(mu, ij)) : reverse(mu, ij);
                             half(mu, i0 + i) +=
-                                std::conj(left(band, j0 + j)) * reverse(mu, i * nj + j);
+                                std::conj(left(band, j0 + j)) * rev;
                         }
             }
         result.emplace(I, half * right_transpose);
@@ -293,6 +333,8 @@ void Chi0::build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI
     const auto &energies = mf.get_eigenvals();
     const auto &weights = mf.get_weight();
     const auto &wfc = mf.get_eigenvectors();
+    const auto &fd = mf.get_fermi_dirac_reference();
+    const bool thermal_fd = fd.enabled && tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA;
     std::vector<std::vector<int>> kq_indices(qpoints.size(), std::vector<int>(nk));
     std::string error;
     try
@@ -303,8 +345,15 @@ void Chi0::build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI
         if (nk != pbc.get_n_cells_bvk() || static_cast<int>(pbc.klist.size()) != nk)
             throw LIBRPA_RUNTIME_ERROR("requires an unreduced full k mesh");
         for (const double omega : frequencies)
-            if (!std::isfinite(omega) || omega <= 0)
-                throw LIBRPA_RUNTIME_ERROR("requires strictly positive imaginary frequencies");
+        {
+            if (!std::isfinite(omega) || (thermal_fd ? (omega < 0.0) : (omega <= 0.0)))
+            {
+                const std::string msg =
+                    thermal_fd ? "requires non-negative Matsubara frequencies"
+                               : "requires strictly positive imaginary frequencies";
+                throw LIBRPA_RUNTIME_ERROR(msg);
+            }
+        }
         std::vector<int> loaded_at_mesh(nk, -1);
         for (int k = 0; k < nk; ++k) loaded_at_mesh[mesh_index(pbc, pbc.kfrac_list[k])] = k;
         for (std::size_t iq = 0; iq < qpoints.size(); ++iq)
@@ -361,8 +410,87 @@ void Chi0::build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI
     const auto cs = collect_cs(comm_h, Cs, needed_atoms, atbasis_wfc, atbasis_abf);
     if (comm_h.is_root()) global::lib_printf("Build chi0 by direct k-space band summation\n");
 
-    // Process one q and one initial band at a time. Only pairs with different
-    // weights enter the products, which removes the unoccupied-unoccupied block.
+    // Pre-contract X[s][I][k] of row-major shape (ni, nb * na_I) when it fits within 768 MiB/rank:
+    //   X[s][I][k](i, m * na_I + mu) = sum_{J, j} c_{m k, Jj} * forward(k; I, J)[mu, i, j].
+    // This turns all transition vertices for (k, k+q) into two BLAS-3 ZGEMMs and avoids
+    // O(N_q * N_k * N_R) repeated Fourier sums and scalar inner loops.
+    const int n_spins = mf.get_n_spins();
+    std::size_t one_sk_bytes = 0;
+    for (const int I : needed_atoms)
+        one_sk_bytes += atbasis_wfc[I] * static_cast<std::size_t>(nb) * atbasis_abf[I] * sizeof(Complex);
+    constexpr std::size_t max_x_cache_bytes = 768ULL * 1024ULL * 1024ULL;
+    const std::size_t total_sk = static_cast<std::size_t>(n_spins) * static_cast<std::size_t>(nk);
+    const bool use_x_k_cache =
+        !local_iqs.empty() && one_sk_bytes > 0 && total_sk > 0 &&
+        total_sk <= max_x_cache_bytes / one_sk_bytes;
+
+    // x_cache[s][I][k] has size ni * nb * na_I (row-major: row = i, col = m * na_I + mu).
+    std::vector<std::map<int, std::vector<std::vector<Complex>>>> x_cache;
+    if (use_x_k_cache)
+    {
+        x_cache.resize(static_cast<std::size_t>(n_spins));
+        for (int s = 0; s < n_spins; ++s)
+            for (const int I : needed_atoms)
+            {
+                const std::size_t elems =
+                    atbasis_wfc[I] * static_cast<std::size_t>(nb) * atbasis_abf[I];
+                x_cache[static_cast<std::size_t>(s)][I].assign(
+                    static_cast<std::size_t>(nk), std::vector<Complex>(elems, Complex{0.0, 0.0}));
+            }
+
+        const Complex c_one{1.0, 0.0}, c_zero{0.0, 0.0};
+        for (int k = 0; k < nk; ++k)
+        {
+            const auto fwd_k = fourier_cs(cs, atbasis_wfc, atbasis_abf, pbc, pbc.klist[k]);
+            for (const int I : needed_atoms)
+            {
+                const auto it_i = fwd_k.find(I);
+                if (it_i == fwd_k.end()) continue;
+                const int ni = static_cast<int>(atbasis_wfc[I]);
+                const int na_i = static_cast<int>(atbasis_abf[I]);
+                for (const auto &[J, fwd] : it_i->second)
+                {
+                    const int nj = static_cast<int>(atbasis_wfc[J]);
+                    const int j0 = static_cast<int>(atbasis_wfc.get_part_range()[J]);
+                    // Transpose fwd(mu, i*nj + j) -> F_j_imu(j, i*na_i + mu).
+                    std::vector<Complex> f_j_imu(
+                        static_cast<std::size_t>(nj) * ni * na_i, Complex{0.0, 0.0});
+                    for (int mu = 0; mu < na_i; ++mu)
+                        for (int i = 0; i < ni; ++i)
+                            for (int j = 0; j < nj; ++j)
+                                f_j_imu[(static_cast<std::size_t>(j) * ni + i) * na_i + mu] =
+                                    fwd(mu, i * nj + j);
+
+                    std::vector<Complex> w_mj(static_cast<std::size_t>(nb) * nj);
+                    std::vector<Complex> tmp_m_imu(
+                        static_cast<std::size_t>(nb) * ni * na_i, Complex{0.0, 0.0});
+                    for (int s = 0; s < n_spins; ++s)
+                    {
+                        const auto &wk = wfc.at(s).at(0).at(k);
+                        for (int m = 0; m < nb; ++m)
+                            for (int j = 0; j < nj; ++j)
+                                w_mj[static_cast<std::size_t>(m) * nj + j] = wk(m, j0 + j);
+                        LapackConnector::gemm(
+                            'N', 'N', nb, ni * na_i, nj, c_one, w_mj.data(), nj, f_j_imu.data(),
+                            ni * na_i, c_zero, tmp_m_imu.data(), ni * na_i);
+                        auto &dst = x_cache[static_cast<std::size_t>(s)][I][static_cast<std::size_t>(k)];
+                        for (int m = 0; m < nb; ++m)
+                            for (int i = 0; i < ni; ++i)
+                            {
+                                const Complex *src_ptr =
+                                    tmp_m_imu.data() + (static_cast<std::size_t>(m) * ni + i) * na_i;
+                                Complex *dst_ptr =
+                                    dst.data() + (static_cast<std::size_t>(i) * nb + m) * na_i;
+                                for (int mu = 0; mu < na_i; ++mu) dst_ptr[mu] += src_ptr[mu];
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    // Process one q at a time. Only pairs with nonzero transition prefactors enter
+    // the products, removing deep-core/high-virtual blocks.
     const std::size_t nw = frequencies.size();
     std::vector<double> odd_max(qpoints.size(), 0.0), even_max(qpoints.size(), 0.0);
     error.clear();
@@ -380,68 +508,239 @@ void Chi0::build_chi0_q_conventional(LibrpaParallelRouting routing, const Cs_LRI
                 for (const auto &[I, J] : pairs)
                     blocks[I][J].create(atbasis_abf[I], atbasis_abf[J]);
             }
-        for (int k = 0; k < nk; ++k)
+
+        if (use_x_k_cache)
         {
-            const int kq = kq_indices[iq][k];
-            // The transforms are made only when a transition needs them.
-            std::optional<FourierCs> forward, reverse;
-            for (int s = 0; s < mf.get_n_spins(); ++s)
+            const Complex c_one{1.0, 0.0}, c_zero{0.0, 0.0};
+            for (int k = 0; k < nk; ++k)
             {
-                const auto &left = wfc.at(s).at(0).at(k);
-                const auto &right = wfc.at(s).at(0).at(kq);
-                for (int n = 0; n < nb; ++n)
+                const int kq = kq_indices[iq][k];
+                for (int s = 0; s < n_spins; ++s)
                 {
-                    if (!band_mask.empty() && !band_mask[n]) continue;
-                    std::vector<int> final_bands;
-                    for (int m = 0; m < nb; ++m)
-                        if ((band_mask.empty() || band_mask[m]) &&
-                            weights[s](k, n) != weights[s](kq, m))
-                            final_bands.push_back(m);
-                    if (final_bands.empty()) continue;
-                    if (!forward)
+                    std::vector<std::pair<int, int>> active_pairs;
+                    std::vector<Complex> factors_by_pair;
+                    for (int n = 0; n < nb; ++n)
                     {
-                        forward = fourier_cs(cs, atbasis_wfc, atbasis_abf, pbc, pbc.klist[kq]);
-                        reverse = fourier_cs(cs, atbasis_wfc, atbasis_abf, pbc, -pbc.klist[k]);
-                    }
-
-                    const int n_final = static_cast<int>(final_bands.size());
-                    ComplexMatrix right_transpose(right.nc, n_final);
-                    for (int a = 0; a < right.nc; ++a)
-                        for (int im = 0; im < n_final; ++im)
-                            right_transpose(a, im) = right(final_bands[im], a);
-                    const auto vertices =
-                        transition_vertices(*forward, *reverse, needed_atoms, atbasis_wfc,
-                                            atbasis_abf, left, right_transpose, n);
-
-                    // Stored weights already include spin multiplicity and 1/Nk;
-                    // eigenvalues and omega are both in Hartree.
-                    std::vector<Complex> factors(nw * n_final);
-                    for (std::size_t iw = 0; iw < nw; ++iw)
-                        for (int im = 0; im < n_final; ++im)
+                        if (!band_mask.empty() && !band_mask[n]) continue;
+                        for (int m = 0; m < nb; ++m)
                         {
-                            const int m = final_bands[im];
-                            factors[iw * n_final + im] =
-                                (weights[s](k, n) - weights[s](kq, m)) /
-                                Complex(energies[s](k, n) - energies[s](kq, m), frequencies[iw]);
+                            if (!band_mask.empty() && !band_mask[m]) continue;
+                            if (thermal_fd)
+                            {
+                                bool active = false;
+                                std::vector<Complex> row_fac(nw);
+                                for (std::size_t iw = 0; iw < nw; ++iw)
+                                {
+                                    const Complex fac = thermal_fd_lindhard_factor(
+                                        energies[s](k, n), energies[s](kq, m),
+                                        frequencies[iw], fd, nk);
+                                    row_fac[iw] = fac;
+                                    if (std::abs(fac) > 1.0e-30) active = true;
+                                }
+                                if (active)
+                                {
+                                    active_pairs.emplace_back(n, m);
+                                    factors_by_pair.insert(factors_by_pair.end(),
+                                                           row_fac.begin(), row_fac.end());
+                                }
+                            }
+                            else if (weights[s](k, n) != weights[s](kq, m))
+                            {
+                                active_pairs.emplace_back(n, m);
+                                for (std::size_t iw = 0; iw < nw; ++iw)
+                                    factors_by_pair.push_back(
+                                        (weights[s](k, n) - weights[s](kq, m)) /
+                                        Complex(energies[s](k, n) - energies[s](kq, m),
+                                                frequencies[iw]));
+                            }
                         }
+                    }
+                    if (active_pairs.empty()) continue;
+
+                    const int n_pairs = static_cast<int>(active_pairs.size());
+                    const auto &left = wfc.at(s).at(0).at(k);
+                    const auto &right = wfc.at(s).at(0).at(kq);
+
+                    // Build D_act[I] of row-major shape (na_I, n_pairs) via two BLAS-3 ZGEMMs.
+                    std::map<int, std::vector<Complex>> d_act;
+                    for (const int I : needed_atoms)
+                    {
+                        const int ni = static_cast<int>(atbasis_wfc[I]);
+                        const int na_i = static_cast<int>(atbasis_abf[I]);
+                        const int i0 = static_cast<int>(atbasis_wfc.get_part_range()[I]);
+                        const auto &x_kp = x_cache[static_cast<std::size_t>(s)][I][static_cast<std::size_t>(kq)];
+                        const auto &x_k = x_cache[static_cast<std::size_t>(s)][I][static_cast<std::size_t>(k)];
+
+                        std::vector<Complex> c_left_conj(static_cast<std::size_t>(nb) * ni);
+                        std::vector<Complex> c_right_conj(static_cast<std::size_t>(nb) * ni);
+                        for (int b = 0; b < nb; ++b)
+                            for (int i = 0; i < ni; ++i)
+                            {
+                                c_left_conj[static_cast<std::size_t>(b) * ni + i] = std::conj(left(b, i0 + i));
+                                c_right_conj[static_cast<std::size_t>(b) * ni + i] = std::conj(right(b, i0 + i));
+                            }
+
+                        const int nb_na = nb * na_i;
+                        std::vector<Complex> d_fwd(static_cast<std::size_t>(nb) * nb_na);
+                        std::vector<Complex> d_rev_conj(static_cast<std::size_t>(nb) * nb_na);
+                        LapackConnector::gemm(
+                            'N', 'N', nb, nb_na, ni, c_one, c_left_conj.data(), ni,
+                            x_kp.data(), nb_na, c_zero, d_fwd.data(), nb_na);
+                        LapackConnector::gemm(
+                            'N', 'N', nb, nb_na, ni, c_one, c_right_conj.data(), ni,
+                            x_k.data(), nb_na, c_zero, d_rev_conj.data(), nb_na);
+
+                        auto &mat = d_act[I];
+                        mat.resize(static_cast<std::size_t>(na_i) * n_pairs);
+                        for (int p = 0; p < n_pairs; ++p)
+                        {
+                            const int n = active_pairs[static_cast<std::size_t>(p)].first;
+                            const int m = active_pairs[static_cast<std::size_t>(p)].second;
+                            const Complex *fwd_p =
+                                d_fwd.data() + (static_cast<std::size_t>(n) * nb + m) * na_i;
+                            const Complex *rev_p =
+                                d_rev_conj.data() + (static_cast<std::size_t>(m) * nb + n) * na_i;
+                            for (int mu = 0; mu < na_i; ++mu)
+                                mat[static_cast<std::size_t>(mu) * n_pairs + p] =
+                                    fwd_p[mu] + std::conj(rev_p[mu]);
+                        }
+                    }
 
                     for (const auto &[I, J] : pairs)
                     {
-                        const auto &vertex = vertices.at(I);
-                        const auto dagger = transpose(vertices.at(J), true);
-                        ComplexMatrix scaled(vertex.nr, vertex.nc);
+                        const int na_i = static_cast<int>(atbasis_abf[I]);
+                        const int na_j = static_cast<int>(atbasis_abf[J]);
+                        const auto &di = d_act.at(I);
+                        const auto &dj = d_act.at(J);
+                        std::vector<Complex> scaled(static_cast<std::size_t>(na_i) * n_pairs);
                         for (std::size_t iw = 0; iw < nw; ++iw)
                         {
+                            for (int mu = 0; mu < na_i; ++mu)
+                                for (int p = 0; p < n_pairs; ++p)
+                                    scaled[static_cast<std::size_t>(mu) * n_pairs + p] =
+                                        di[static_cast<std::size_t>(mu) * n_pairs + p] *
+                                        factors_by_pair[static_cast<std::size_t>(p) * nw + iw].real();
+                            LapackConnector::gemm(
+                                'N', 'C', na_i, na_j, n_pairs, c_one, scaled.data(), n_pairs,
+                                dj.data(), n_pairs, c_one,
+                                chi0_q[frequencies[iw]][q][I][J].c, na_j);
+                        }
+                        if (frequencies[0] != 0.0)
+                        {
+                            for (int mu = 0; mu < na_i; ++mu)
+                                for (int p = 0; p < n_pairs; ++p)
+                                    scaled[static_cast<std::size_t>(mu) * n_pairs + p] =
+                                        di[static_cast<std::size_t>(mu) * n_pairs + p] *
+                                        factors_by_pair[static_cast<std::size_t>(p) * nw].imag();
+                            LapackConnector::gemm(
+                                'N', 'C', na_i, na_j, n_pairs, c_one, scaled.data(), n_pairs,
+                                dj.data(), n_pairs, c_one, odd[I][J].c, na_j);
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (int k = 0; k < nk; ++k)
+            {
+                const int kq = kq_indices[iq][k];
+                // The transforms are made only when a transition needs them.
+                std::optional<FourierCs> forward, reverse;
+                for (int s = 0; s < n_spins; ++s)
+                {
+                    const auto &left = wfc.at(s).at(0).at(k);
+                    const auto &right = wfc.at(s).at(0).at(kq);
+                    for (int n = 0; n < nb; ++n)
+                    {
+                        if (!band_mask.empty() && !band_mask[n]) continue;
+                        std::vector<int> final_bands;
+                        std::vector<Complex> factors_by_band;
+                        if (thermal_fd)
+                        {
+                            for (int m = 0; m < nb; ++m)
+                            {
+                                if (!band_mask.empty() && !band_mask[m]) continue;
+                                bool active = false;
+                                std::vector<Complex> row_fac(nw);
+                                for (std::size_t iw = 0; iw < nw; ++iw)
+                                {
+                                    const Complex fac = thermal_fd_lindhard_factor(
+                                        energies[s](k, n), energies[s](kq, m), frequencies[iw], fd, nk);
+                                    row_fac[iw] = fac;
+                                    if (std::abs(fac) > 1.0e-30) active = true;
+                                }
+                                if (active)
+                                {
+                                    final_bands.push_back(m);
+                                    factors_by_band.insert(factors_by_band.end(),
+                                                           row_fac.begin(), row_fac.end());
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int m = 0; m < nb; ++m)
+                                if ((band_mask.empty() || band_mask[m]) &&
+                                    weights[s](k, n) != weights[s](kq, m))
+                                    final_bands.push_back(m);
+                        }
+                        if (final_bands.empty()) continue;
+
+                        if (!forward)
+                        {
+                            forward = fourier_cs(cs, atbasis_wfc, atbasis_abf, pbc, pbc.klist[kq]);
+                            reverse = fourier_cs(cs, atbasis_wfc, atbasis_abf, pbc, -pbc.klist[k]);
+                        }
+
+                        const int n_final = static_cast<int>(final_bands.size());
+                        ComplexMatrix right_transpose(right.nc, n_final);
+                        for (int a = 0; a < right.nc; ++a)
+                            for (int im = 0; im < n_final; ++im)
+                                right_transpose(a, im) = right(final_bands[im], a);
+                        const auto vertices =
+                            transition_vertices(*forward, *reverse, false, needed_atoms, atbasis_wfc,
+                                                atbasis_abf, left, right_transpose, n);
+
+                        // Stored weights already include spin multiplicity and 1/Nk;
+                        // eigenvalues and omega are both in Hartree.
+                        std::vector<Complex> factors(nw * n_final);
+                        if (thermal_fd)
+                        {
+                            for (std::size_t iw = 0; iw < nw; ++iw)
+                                for (int im = 0; im < n_final; ++im)
+                                    factors[iw * n_final + im] = factors_by_band[im * nw + iw];
+                        }
+                        else
+                        {
+                            for (std::size_t iw = 0; iw < nw; ++iw)
+                                for (int im = 0; im < n_final; ++im)
+                                {
+                                    const int m = final_bands[im];
+                                    factors[iw * n_final + im] =
+                                        (weights[s](k, n) - weights[s](kq, m)) /
+                                        Complex(energies[s](k, n) - energies[s](kq, m), frequencies[iw]);
+                                }
+                        }
+
+                        for (const auto &[I, J] : pairs)
+                        {
+                            const auto &vertex = vertices.at(I);
+                            const auto dagger = transpose(vertices.at(J), true);
+                            ComplexMatrix scaled(vertex.nr, vertex.nc);
+                            for (std::size_t iw = 0; iw < nw; ++iw)
+                            {
+                                for (int mu = 0; mu < vertex.nr; ++mu)
+                                    for (int im = 0; im < n_final; ++im)
+                                        scaled(mu, im) =
+                                            vertex(mu, im) * factors[iw * n_final + im].real();
+                                chi0_q[frequencies[iw]][q][I][J] += scaled * dagger;
+                            }
                             for (int mu = 0; mu < vertex.nr; ++mu)
                                 for (int im = 0; im < n_final; ++im)
-                                    scaled(mu, im) =
-                                        vertex(mu, im) * factors[iw * n_final + im].real();
-                            chi0_q[frequencies[iw]][q][I][J] += scaled * dagger;
+                                    scaled(mu, im) = vertex(mu, im) * factors[im].imag();
+                            odd[I][J] += scaled * dagger;
                         }
-                        for (int mu = 0; mu < vertex.nr; ++mu)
-                            for (int im = 0; im < n_final; ++im)
-                                scaled(mu, im) = vertex(mu, im) * factors[im].imag();
-                        odd[I][J] += scaled * dagger;
                     }
                 }
             }

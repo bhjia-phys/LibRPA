@@ -37,6 +37,7 @@
 #endif
 
 #include "../core/thermal_gw_prepare.h"
+#include "../core/wc_export.h"
 #include "../io/fs.h"
 #include "../io/global_io.h"
 #include "../math/complexmatrix.h"
@@ -893,6 +894,17 @@ void librpa_int::api::build_gw_sigma_for_task(
                                    pds->desc_abf, use_shrink_abfs ? &pds->sinvS : nullptr,
                                    &chi0.qpoint_view(), &pds->symmetry_context, &pds->basis_aux);
             Wc_freq_q.clear();
+            if (opts.output_wc_rf == LIBRPA_SWITCH_ON)
+            {
+                const int ifreq_end = checked_wc_ifreq_end(
+                    opts.ifreq_output_wc_start, opts.ifreq_output_wc_end,
+                    static_cast<int>(pds->tfg.get_n_grids()));
+                export_dense_wc_rspace_mtx(
+                    pds->comm_h, signed_wc, pds->pbc, pds->tfg,
+                    opts.ifreq_output_wc_start, ifreq_end,
+                    opts.output_wc_rf_atom_pair == LIBRPA_SWITCH_ON,
+                    opts.output_dir, pds->desc_abf, pds->basis_aux);
+            }
             auto sigma = pds->p_g0w0->build_thermal_spacetime(
                 pds->basis_aux, pds->cs_data, std::move(signed_wc), pds->desc_abf, transform,
                 opts.use_gpu == LIBRPA_SWITCH_ON, routing);

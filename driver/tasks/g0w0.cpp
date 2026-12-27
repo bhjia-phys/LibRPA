@@ -113,6 +113,47 @@ static void prepare_g0w0_native_velocity(bool prepare_optical = true)
                                       prepare_optical);
 }
 
+static void write_g0w0_headwing_diagnostics();
+
+void driver::prepare_driver_gw_optics()
+{
+    using namespace librpa_int;
+    using namespace librpa_int::global;
+
+    const auto file_df = driver_params.input_dir + driver_params.fn_dielfunc;
+    const auto optical = gw_optics(opts);
+    if (optical.head)
+    {
+        if (driver_params.option_velocity == "native")
+            prepare_g0w0_native_velocity();
+        else
+            read_headwing_input(driver_params.input_dir, optical.wing);
+        write_g0w0_headwing_diagnostics();
+    }
+    else if (driver::get_bool(opts.replace_w_head) && librpa_int::path_exists(file_df.c_str()))
+    {
+        if (mpi_comm_global_h.is_root() && should_output())
+            std::cout << "Reading dielectric function for head correction" << std::endl;
+        std::vector<double> omegas_dielect;
+        std::vector<double> dielect_func;
+        read_dielec_func(file_df, omegas_dielect, dielect_func);
+        ofs_myid << "Dielectric functions read:" << std::endl;
+        ofs_myid << "omegas_dielect: " << omegas_dielect << std::endl;
+        ofs_myid << "dielect_func:   " << dielect_func << std::endl;
+        h.set_dielect_func_imagfreq(omegas_dielect, dielect_func);
+    }
+    else if (driver::get_bool(opts.replace_w_head))
+    {
+        // replace_w_head asks for a corrected head, but neither optical input is
+        // available: options 3/4/53 need a velocity source, and the remaining
+        // options need dielecfunc_out. Fail instead of computing an uncorrected W.
+        throw LIBRPA_RUNTIME_ERROR(
+            "replace_w_head = true needs an optical input: options 3, 4, and 53 build the "
+            "head/wing from a velocity source, while options 0, 1, 2, and 5 read " +
+            file_df + "; none is available");
+    }
+}
+
 void driver::prepare_crpa_optical_velocity()
 {
     if (driver_params.option_velocity == "native")

@@ -731,6 +731,43 @@ void librpa_get_meanfield_dimensions(const LibrpaHandler *h, int band_path, int 
     const char* librpa_crpa_result_orbital_label(const LibrpaCrpaResult* result, int atom,
                                                  int orbital);
 
+/**
+ * @brief Build and export static or imaginary-frequency screened Coulomb correlation Wc(R/q, iw).
+ *
+ * Collective on the handler communicator. Supports both zero-temperature grids and
+ * finite-temperature metallic fd_matsubara grids (including nfreq = 1 static nu_0 = 0)
+ * without requiring EXX, external thermal GW transforms, or correlation self-energy.
+ * Respects output_wc_rf_atom_pair, ifreq_output_wc_start, ifreq_output_wc_end,
+ * replace_w_head / option_dielect_func, use_shrink_abfs, and use_symmetry_rpa.
+ *
+ * @param[in] h        Handler.
+ * @param[in] p_opts   Runtime options.
+ * @param[in] controls Optional export controls; nullptr uses defaults (real-space MatrixMarket).
+ */
+void librpa_compute_wc_rf(LibrpaHandler *h, const LibrpaOptions *p_opts,
+                          const LibrpaWcExportControls *controls);
+
+/**
+ * @brief Compute energy-shell averaged Cooper-channel screened interaction W(E, E') for IsoME.jl.
+ *
+ * Collective on the handler communicator. Computes static (or selected ifreq) Wc(q, iw)
+ * via chi0 + RPA screening (supporting finite-temperature fd_matsubara metals, optional
+ * metallic static Gamma complete Wc, and optional cut-Gamma hybrid Coulomb), then directly
+ * contracts atom-local sparse LRI Cs and BLACS W(q, iw) = V_{wc,+}(q) + Wc(q, iw) over
+ * active bands in the target energy window to return Fermi-relative energy_grid_ev [n_E],
+ * per-spin dos_per_ev [n_E], and row-major W(E, E') weep_ev [n_E * n_E] in eV.
+ *
+ * Caller output buffers may be nullptr if only summary or optional Wc export is needed;
+ * when non-null, n_energies_max must be at least round((e_max - e_min) / e_step) + 1.
+ */
+void librpa_compute_pairing_w(LibrpaHandler *h, const LibrpaOptions *p_opts,
+                              const LibrpaPairingControls *controls,
+                              int n_energies_max,
+                              double *energy_grid_ev,
+                              double *dos_per_ev,
+                              double *weep_ev,
+                              LibrpaPairingSummary *summary);
+
 #ifdef __cplusplus
 }
 #endif

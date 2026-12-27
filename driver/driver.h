@@ -19,7 +19,7 @@ struct DriverParams
 
     //! Task type.
     //! @par Default
-    //! required (`rpa`, `g0w0`, `exx`, `exx_band`, `hartree`)
+    //! required (`rpa`, `g0w0`, `exx`, `exx_band`, `hartree`, `wc_rf`, `pairing_w`)
     std::string task;
 
     //! Physical constants source.
@@ -1027,6 +1027,134 @@ struct DriverParams
     //! Experimental
     //! @since Unreleased
     double crpa_pdos_sigma_ev;
+
+    //! Write real-space MatrixMarket Wc(R, iw) files during task=wc_rf.
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool wc_export_rspace_mtx;
+
+    //! Write compact binary ZIP64 NumPy Wc(q, iw) .npz files during task=wc_rf.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool wc_export_qspace_npz;
+
+    //! Store reduced q-star representatives instead of full-BZ q blocks in Wc .npz exports.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool wc_export_qspace_ibz_only;
+
+    //! Use truncated Coulomb (vq_cut) at Gamma while using full Coulomb (vq) at finite q during task=wc_rf.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool wc_gamma_use_cut_coulomb;
+
+    //! Minimum Fermi-relative energy grid endpoint in eV for task=pairing_w.
+    //! @par Default
+    //! -3.0
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double pairing_energy_min_ev;
+
+    //! Maximum Fermi-relative energy grid endpoint in eV for task=pairing_w.
+    //! @par Default
+    //! 3.0
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double pairing_energy_max_ev;
+
+    //! Uniform energy grid spacing in eV for task=pairing_w.
+    //! @par Default
+    //! 0.1
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double pairing_energy_step_ev;
+
+    //! Gaussian isoenergy shell broadening in eV for task=pairing_w.
+    //! @par Default
+    //! 0.25
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double pairing_energy_broadening_ev;
+
+    //! Minimum per-spin DOS floor in eV^-1 for task=pairing_w.
+    //! @par Default
+    //! 1e-5
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double pairing_dos_floor_per_ev;
+
+    //! Bare Coulomb positive-mode floor in Ha for task=pairing_w; negative uses sqrt_coulomb_threshold.
+    //! @par Default
+    //! -1.0
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    double pairing_bare_mode_floor_ha;
+
+    //! Zero-based bosonic frequency index to project during task=pairing_w.
+    //! @par Default
+    //! 0
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    int pairing_ifreq;
+
+    //! Use reduced q-star weights instead of expanding full BZ q during task=pairing_w.
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool pairing_use_q_symmetry;
+
+    //! Use truncated Coulomb (vq_cut) at Gamma while using full Coulomb (vq) at finite q during task=pairing_w.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool pairing_gamma_use_cut_coulomb;
+
+    //! Also export Wc(R/q, iw) before Cooper projection during task=pairing_w.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool pairing_export_wc_rf;
+
+    //! Export compact binary Wc(q, iw) .npz when pairing_export_wc_rf is enabled.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool pairing_export_qspace_npz;
+
+    //! Verify W(E, E') = W(E', E) reciprocity before symmetrizing during task=pairing_w.
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    //! @since Unreleased
+    bool pairing_check_reciprocity;
 
     std::string format();
 

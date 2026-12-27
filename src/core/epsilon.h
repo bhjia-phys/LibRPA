@@ -260,6 +260,13 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> FT_Wc_freq_q(
     const AtomicBasis *atbasis_Wc = nullptr,
     const ArrayDesc *ad_Wc = nullptr);
 
+//! Export dense Wc(R, iw) complex matrices in MatrixMarket format (atom-pair or full).
+void export_dense_Wc_freq_R_complex(
+    const std::map<double, std::map<Vector3_Order<int>, Matz>> &Wc_freq_R,
+    const PeriodicBoundaryData &pbc, const TFGrids &tfg, MAJOR major_orig,
+    int ifreq_output_wc_start, int ifreq_output_wc_end, bool output_wc_rf_atom_pair,
+    const std::string &output_dir, const ArrayDesc &ad_Wc, const AtomicBasis *atbasis_Wc);
+
 //! Check both map keys collectively before building or transforming Wc.
 void validate_wc_transform_grid(const TFGrids &tfg, MPI_Comm comm);
 

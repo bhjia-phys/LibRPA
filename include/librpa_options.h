@@ -273,8 +273,10 @@ typedef struct
      * `space_time` uses the real-space Green's function at the time nodes, and needs a grid
      * with time nodes.
      *
-     * `conventional` sums over band transitions at the frequency nodes of any grid.
-     * It is available for RPA energies only. It requires replicated scalar or collinear
+     * `conventional` sums over band transitions at the frequency nodes of any grid,
+     * including finite-temperature Fermi-Dirac Matsubara (`fd_matsubara`, including
+     * static nu_0 = 0). It is available for RPA energies, standalone Wc (`wc_rf`),
+     * and Cooper pairing (`pairing_w`). It requires replicated scalar or collinear
      * eigenvectors on the full k mesh, `use_symmetry_rpa = false`, and
      * `use_shrink_abfs = false`.
      *
@@ -907,6 +909,54 @@ void librpa_init_qsgw_controls(LibrpaQsgwControls *);
     } LibrpaQsgwCrpaControls;
 
     void librpa_init_qsgw_crpa_controls(LibrpaQsgwCrpaControls* controls);
+
+/** Controls for standalone screened Coulomb correlation Wc(R/q, iw) export.
+ * Initialize with librpa_init_wc_export_controls before assigning fields. */
+typedef struct
+{
+    int export_rspace_mtx;      //!< Write real-space MatrixMarket Wc(R, iw) files (default: 1)
+    int export_qspace_npz;      //!< Write compact ZIP64 NumPy Wc(q, iw) .npz files (default: 0)
+    int export_qspace_ibz_only; //!< Keep reduced q representatives in .npz instead of restoring full BZ (default: 0)
+    int gamma_use_cut_coulomb;  //!< Use vq_cut at q=0 while using vq at q!=0 (default: 0)
+} LibrpaWcExportControls;
+
+void librpa_init_wc_export_controls(LibrpaWcExportControls *controls);
+
+/** Controls for native MPI Cooper-channel screened interaction W(E, E') projection.
+ * Initialize with librpa_init_pairing_controls before assigning fields. */
+typedef struct
+{
+    double energy_min_ev;        //!< Minimum Fermi-relative energy grid endpoint in eV (default: -3.0)
+    double energy_max_ev;        //!< Maximum Fermi-relative energy grid endpoint in eV (default: 3.0)
+    double energy_step_ev;       //!< Uniform energy grid spacing in eV (default: 0.1)
+    double energy_broadening_ev; //!< Gaussian isoenergy shell broadening in eV (default: 0.25)
+    double dos_floor_per_ev;     //!< Minimum per-spin DOS floor in eV^-1 (default: 1e-5)
+    double bare_mode_floor_ha;   //!< Bare Coulomb positive-mode floor in Ha; <0 uses opts->sqrt_coulomb_threshold (default: -1.0)
+    int ifreq;                   //!< Zero-based bosonic frequency index to project (default: 0)
+    int use_q_symmetry;          //!< Use reduced q-star weights instead of expanding full BZ q when available (default: 1)
+    int gamma_use_cut_coulomb;   //!< Use vq_cut at q=0 while using vq at q!=0 (default: 0)
+    int export_wc_rf;            //!< Also export Wc(R/q, iw) before Cooper projection (default: 0)
+    int export_qspace_npz;       //!< Export compact .npz instead of MatrixMarket when export_wc_rf is set (default: 0)
+    int check_reciprocity;       //!< Verify W(E, E') = W(E', E) reciprocity before symmetrizing (default: 1)
+} LibrpaPairingControls;
+
+void librpa_init_pairing_controls(LibrpaPairingControls *controls);
+
+/** Summary diagnostics returned by librpa_compute_pairing_w. */
+typedef struct
+{
+    int n_energies;                  //!< Number of energy grid points
+    double fermi_ha;                 //!< Chemical potential / Fermi level in Ha
+    double omega_ha;                 //!< Projected bosonic frequency in Ha
+    double fermi_dos_per_ev;         //!< Per-spin DOS at E_F in eV^-1
+    double fermi_weep_ev;            //!< W(E_F, E_F) in eV
+    double fermi_mu;                 //!< Dimensionless Coulomb pseudopotential mu = N_sigma(E_F) * W(E_F, E_F)
+    double gamma_fermi_weep_ev;      //!< Gamma-point (q=0) contribution to W(E_F, E_F) in eV
+    double max_reciprocity_error_ev; //!< Max |W(E, E') - W(E', E)| before symmetrization in eV
+    int n_q_evaluated;               //!< Number of q points explicitly evaluated
+    int n_q_full;                    //!< Full BZ q-point count
+    int used_metallic_static_gamma;  //!< 1 if 3D/2D metallic static complete Gamma Wc was applied
+} LibrpaPairingSummary;
 
 #ifdef __cplusplus
 }

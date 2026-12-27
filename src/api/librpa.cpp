@@ -4,6 +4,7 @@
 #include "librpa_input.h"
 #include "librpa_compute.h"
 
+#include <cmath>
 #include <cstddef>
 #include <complex>
 #include <limits>
@@ -624,6 +625,49 @@ std::vector<double> Handler::get_exx_pot_band_k(const Options& opts, const int n
 void Handler::build_g0w0_sigma(const Options &opts)
 {
     ::librpa_build_g0w0_sigma(this->h_, &opts);
+}
+
+void Handler::compute_wc_rf(const Options &opts, const LibrpaWcExportControls *controls)
+{
+    ::librpa_compute_wc_rf(this->h_, &opts, controls);
+}
+
+PairingWResult Handler::compute_pairing_w(const Options &opts,
+                                          const LibrpaPairingControls *controls)
+{
+    LibrpaPairingControls eff{};
+    if (controls)
+        eff = *controls;
+    else
+        ::librpa_init_pairing_controls(&eff);
+
+    int n_energies = 0;
+    if (std::isfinite(eff.energy_min_ev) && std::isfinite(eff.energy_max_ev) &&
+        std::isfinite(eff.energy_step_ev) && eff.energy_step_ev > 0.0 &&
+        eff.energy_min_ev < 0.0 && eff.energy_max_ev > 0.0)
+    {
+        const double intervals_f = (eff.energy_max_ev - eff.energy_min_ev) / eff.energy_step_ev;
+        if (std::isfinite(intervals_f) && intervals_f >= 1.0 && intervals_f <= 1.0e6)
+        {
+            const long long intervals = std::llround(intervals_f);
+            if (std::abs(intervals_f - static_cast<double>(intervals)) <= 1e-8)
+                n_energies = static_cast<int>(intervals + 1);
+        }
+    }
+    PairingWResult out;
+    if (n_energies > 0)
+    {
+        out.energy_grid_ev.resize(static_cast<std::size_t>(n_energies));
+        out.dos_per_ev.resize(static_cast<std::size_t>(n_energies));
+        out.weep_ev.resize(static_cast<std::size_t>(n_energies) * n_energies);
+    }
+    ::librpa_compute_pairing_w(
+        this->h_, &opts, &eff, n_energies,
+        out.energy_grid_ev.empty() ? nullptr : out.energy_grid_ev.data(),
+        out.dos_per_ev.empty() ? nullptr : out.dos_per_ev.data(),
+        out.weep_ev.empty() ? nullptr : out.weep_ev.data(),
+        &out.summary);
+    return out;
 }
 
 std::vector<std::complex<double>> Handler::get_g0w0_sigc_kgrid(

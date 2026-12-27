@@ -488,6 +488,22 @@ blocks:
       - api.output_wc_rf_atom_pair
       - api.ifreq_output_wc_start
       - api.ifreq_output_wc_end
+      - driver.wc_export_rspace_mtx
+      - driver.wc_export_qspace_npz
+      - driver.wc_export_qspace_ibz_only
+      - driver.wc_gamma_use_cut_coulomb
+      - driver.pairing_energy_min_ev
+      - driver.pairing_energy_max_ev
+      - driver.pairing_energy_step_ev
+      - driver.pairing_energy_broadening_ev
+      - driver.pairing_dos_floor_per_ev
+      - driver.pairing_bare_mode_floor_ha
+      - driver.pairing_ifreq
+      - driver.pairing_use_q_symmetry
+      - driver.pairing_gamma_use_cut_coulomb
+      - driver.pairing_export_wc_rf
+      - driver.pairing_export_qspace_npz
+      - driver.pairing_check_reciprocity
       - api.output_chi0_rf
       - api.output_chi0_static
     markdown: |
