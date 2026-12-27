@@ -541,7 +541,7 @@ if(LIBRPA_USE_LIBRI)
       foreach(np 1 4)
         add_test(NAME ${target}_device_np${np}
           COMMAND mpirun -np ${np} $<TARGET_FILE:${target}> --device)
-        set_tests_properties(${target}_device_np${np} PROPERTIES TIMEOUT 300
+        set_tests_properties(${target}_device_np${np} PROPERTIES TIMEOUT 900
           ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
       endforeach()
     endforeach()

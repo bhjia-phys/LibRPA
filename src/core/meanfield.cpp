@@ -13,6 +13,7 @@
 #include <string>
 
 #include "symmetry_context.h"
+#include "sparse_symmetry_rotation.h"
 #include "pbc.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
@@ -1044,7 +1045,19 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
     for (const auto& entry : restore_entries) n_members += entry.star->members.size();
     if (n_ao2 == 0 || n_members == 0) return gf_tau_R;
 
-    // Precompute phase matrix (n_members x n_R, column-major) once across all taus.
+    // Precompute sparse orbital transforms and gauge phases once across all taus.
+    struct SpinorMemberPlan
+    {
+        std::size_t ientry = 0;
+        SymmetrySpinOperation op;
+        SparseSymmetryRotation sparse;
+        bool apply_gauge = false;
+        std::vector<cplxdb> gauge_phases;
+    };
+    const bool apply_target_gauge =
+        member_kfrac_targets != nullptr && !member_kfrac_targets->empty();
+    std::vector<SpinorMemberPlan> member_plans;
+    member_plans.reserve(n_members);
     std::vector<cplxdb> phases_col(n_members * n_R);
     std::size_t im_flat = 0;
     for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
@@ -1062,6 +1075,22 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
                 phases_col[im_flat + iR * n_members] =
                     entry.star_factor * cplxdb(std::cos(angle), std::sin(angle));
             }
+            // Orbital transform built once per member, shared across all four
+            // source blocks and all taus. Gauge phases are applied after the
+            // kernel so that antiunitary Theta remap conjugates only the
+            // spatial-rotation part (report section 6.7).
+            const ComplexMatrix transform = build_symmetry_kspace_operator_transform_matrix(
+                ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
+            member_plans.push_back(SpinorMemberPlan{
+                ientry,
+                resolve_symmetry_kstar_member_spin_operation(ctx, member),
+                SparseSymmetryRotation(transform),
+                apply_target_gauge,
+                apply_target_gauge
+                    ? build_symmetry_kstar_member_target_gauge_phases(
+                          ctx, member, atom_nw.size(), &k_bz_target)
+                    : std::vector<cplxdb>{},
+            });
         }
     }
 
@@ -1074,10 +1103,65 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
     for (const auto tau : imagtimes)
     {
         std::fill(G_R.begin(), G_R.end(), cplxdb(0.0, 0.0));
-        std::size_t n_act = 0;
-        std::size_t tile_start = 0;
-        auto flush_tile = [&]() {
-            if (n_act == 0) return;
+
+        std::vector<SpinorBlocks4<ComplexMatrix>> gf_ibz_entries;
+        gf_ibz_entries.reserve(restore_entries.size());
+        for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+        {
+            const auto& entry = restore_entries[ientry];
+            const auto prefactors =
+                green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight);
+
+            // Four source blocks at the representative, zero-filled when a
+            // (bra, ket) wfc channel is missing.
+            gf_ibz_entries.push_back(SpinorBlocks4<ComplexMatrix>{
+                build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                    mf, ispin, 0, 0, entry.ik_mf, prefactors, band_mask),
+                build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                    mf, ispin, 0, 1, entry.ik_mf, prefactors, band_mask),
+                build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                    mf, ispin, 1, 0, entry.ik_mf, prefactors, band_mask),
+                build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                    mf, ispin, 1, 1, entry.ik_mf, prefactors, band_mask),
+            });
+        }
+
+        for (std::size_t tile_start = 0; tile_start < n_members; tile_start += k_tile_cap)
+        {
+            const std::size_t n_act = std::min(k_tile_cap, n_members - tile_start);
+#pragma omp parallel for schedule(static) if (n_act > 1)
+            for (std::size_t itile = 0; itile < n_act; ++itile)
+            {
+                const auto& plan = member_plans[tile_start + itile];
+                const auto& gf_ibz = gf_ibz_entries[plan.ientry];
+                std::vector<cplxdb> scratch(static_cast<std::size_t>(n_aos));
+                const auto orbit = [&plan, &scratch, n_aos](std::size_t spatial_id,
+                                                            const ComplexMatrix& block) {
+                    (void)spatial_id;
+                    ComplexMatrix result(n_aos, n_aos);
+                    for (int i = 0; i < n_aos; ++i)
+                    {
+                        plan.sparse.multiply_row(i, block.c, n_aos, scratch.data());
+                        for (int j = 0; j < n_aos; ++j)
+                            result(i, j) = plan.sparse.multiply_adjoint_column(scratch.data(), j);
+                    }
+                    return result;
+                };
+                auto gf_member = transform_spinor_bilinear(
+                    plan.op, gf_ibz, orbit, BilinearConvention::SourceToTarget_DXDdag);
+
+                if (plan.apply_gauge)
+                {
+                    apply_spinor_member_gauge_phases(gf_member, atom_nw, plan.gauge_phases);
+                }
+
+                auto* dst = G_tile.data() + itile * n_elem4;
+                std::memcpy(dst, gf_member.b00.c, n_ao2 * sizeof(cplxdb));
+                std::memcpy(dst + n_ao2, gf_member.b01.c, n_ao2 * sizeof(cplxdb));
+                std::memcpy(dst + 2 * n_ao2, gf_member.b10.c, n_ao2 * sizeof(cplxdb));
+                std::memcpy(dst + 3 * n_ao2, gf_member.b11.c, n_ao2 * sizeof(cplxdb));
+            }
+
             for (std::size_t iR = 0; iR != n_R; ++iR)
                 std::memcpy(P_tile.data() + iR * n_act,
                             phases_col.data() + iR * n_members + tile_start,
@@ -1087,70 +1171,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
                                     static_cast<int>(n_elem4), P_tile.data(),
                                     static_cast<int>(n_act), cplxdb(1.0, 0.0), G_R.data(),
                                     static_cast<int>(n_elem4));
-            tile_start += n_act;
-            n_act = 0;
-        };
-
-        for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
-        {
-            const auto& entry = restore_entries[ientry];
-            const auto& star = *entry.star;
-
-            const auto prefactors = green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight);
-
-            // Four source blocks at the representative, zero-filled when a
-            // (bra, ket) wfc channel is missing.
-            const SpinorBlocks4<ComplexMatrix> gf_ibz{
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 0, 0, entry.ik_mf, prefactors, band_mask),
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 0, 1, entry.ik_mf, prefactors, band_mask),
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 1, 0, entry.ik_mf, prefactors, band_mask),
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 1, 1, entry.ik_mf, prefactors, band_mask),
-            };
-
-            for (std::size_t imember = 0; imember != star.members.size(); ++imember)
-            {
-                const auto& member = star.members[imember];
-                const auto& op = resolve_symmetry_kstar_member_spin_operation(ctx, member);
-                const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
-                    member, member_kfrac_targets, ientry, imember);
-
-                // Orbital transform built once per member, shared by the four
-                // source blocks. The gauge phases are excluded here and
-                // applied after the kernel so that the antiunitary Theta remap
-                // conjugates only the spatial-rotation part (report section
-                // 6.7: spatial unitary first, Theta last).
-                const ComplexMatrix transform = build_symmetry_kspace_operator_transform_matrix(
-                    ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
-                const ComplexMatrix transform_dag = transpose(transform, true);
-                const auto orbit = [&transform, &transform_dag](std::size_t spatial_id,
-                                                                const ComplexMatrix& block) {
-                    (void)spatial_id;  // the transform is resolved per member, not per spatial_id
-                    return transform * block * transform_dag;
-                };
-                auto gf_member = transform_spinor_bilinear(
-                    op, gf_ibz, orbit, BilinearConvention::SourceToTarget_DXDdag);
-
-                // Plain unitary re-gauging to the target k-point basis.
-                if (member_kfrac_targets != nullptr && !member_kfrac_targets->empty())
-                {
-                    const auto phases = build_symmetry_kstar_member_target_gauge_phases(
-                        ctx, member, atom_nw.size(), &k_bz_target);
-                    apply_spinor_member_gauge_phases(gf_member, atom_nw, phases);
-                }
-
-                auto* dst = G_tile.data() + n_act * n_elem4;
-                std::memcpy(dst, gf_member.b00.c, n_ao2 * sizeof(cplxdb));
-                std::memcpy(dst + n_ao2, gf_member.b01.c, n_ao2 * sizeof(cplxdb));
-                std::memcpy(dst + 2 * n_ao2, gf_member.b10.c, n_ao2 * sizeof(cplxdb));
-                std::memcpy(dst + 3 * n_ao2, gf_member.b11.c, n_ao2 * sizeof(cplxdb));
-                if (++n_act == k_tile_cap) flush_tile();
-            }
         }
-        flush_tile();
 
         auto& tau_map = gf_tau_R[tau];
         for (std::size_t iR = 0; iR != n_R; ++iR)
