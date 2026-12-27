@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -914,8 +915,58 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
         return gf_tau_R;
     }
 
+    const int n_aos = mf.get_n_aos();
+    const std::size_t n_ao2 = static_cast<std::size_t>(n_aos) * static_cast<std::size_t>(n_aos);
+    const std::size_t n_R = Rs.size();
+    std::size_t n_members = 0;
+    for (const auto& entry : restore_entries) n_members += entry.star->members.size();
+    if (n_ao2 == 0 || n_members == 0) return gf_tau_R;
+
+    std::vector<cplxdb> phases_col(n_members * n_R);
+    std::size_t im_flat = 0;
+    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+    {
+        const auto& entry = restore_entries[ientry];
+        const auto& star = *entry.star;
+        for (std::size_t imember = 0; imember != star.members.size(); ++imember, ++im_flat)
+        {
+            const auto& member = star.members[imember];
+            const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
+                member, member_kfrac_targets, ientry, imember);
+            for (std::size_t iR = 0; iR != n_R; ++iR)
+            {
+                const double angle = -(k_bz_target * Rs[iR]) * TWO_PI;
+                phases_col[im_flat + iR * n_members] =
+                    entry.star_factor * cplxdb(std::cos(angle), std::sin(angle));
+            }
+        }
+    }
+
+    const std::size_t k_tile_cap = std::max<std::size_t>(
+        1, std::min<std::size_t>(n_members, (32ULL << 20) / (n_ao2 * sizeof(cplxdb))));
+    std::vector<cplxdb> G_tile(n_ao2 * k_tile_cap);
+    std::vector<cplxdb> P_tile(k_tile_cap * n_R);
+    std::vector<cplxdb> G_R(n_ao2 * n_R);
+
     for (const auto tau : imagtimes)
     {
+        std::fill(G_R.begin(), G_R.end(), cplxdb(0.0, 0.0));
+        std::size_t n_act = 0;
+        std::size_t tile_start = 0;
+        auto flush_tile = [&]() {
+            if (n_act == 0) return;
+            for (std::size_t iR = 0; iR != n_R; ++iR)
+                std::memcpy(P_tile.data() + iR * n_act,
+                            phases_col.data() + iR * n_members + tile_start,
+                            n_act * sizeof(cplxdb));
+            LapackConnector::gemm_f('N', 'N', static_cast<int>(n_ao2), static_cast<int>(n_R),
+                                    static_cast<int>(n_act), cplxdb(1.0, 0.0), G_tile.data(),
+                                    static_cast<int>(n_ao2), P_tile.data(), static_cast<int>(n_act),
+                                    cplxdb(1.0, 0.0), G_R.data(), static_cast<int>(n_ao2));
+            tile_start += n_act;
+            n_act = 0;
+        };
+
         for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
         {
             const auto& entry = restore_entries[ientry];
@@ -933,17 +984,18 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
                 const auto gf_member = librpa_int::rotate_symmetry_kspace_matrix(
                     ctx, wfc_layouts, member, gf_ibz, atom_nw, entry.k_source,
                     member.time_reversal, &k_bz_target);
-                for (const auto& R : Rs)
-                {
-                    const double angle = -(k_bz_target * R) * TWO_PI;
-                    const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-                    if (gf_tau_R.at(tau).count(R) == 0)
-                    {
-                        gf_tau_R[tau][R].create(mf.get_n_aos(), mf.get_n_aos());
-                    }
-                    gf_tau_R[tau][R] += (entry.star_factor * kphase) * gf_member;
-                }
+                std::memcpy(G_tile.data() + n_act * n_ao2, gf_member.c, n_ao2 * sizeof(cplxdb));
+                if (++n_act == k_tile_cap) flush_tile();
             }
+        }
+        flush_tile();
+
+        auto& tau_map = gf_tau_R[tau];
+        for (std::size_t iR = 0; iR != n_R; ++iR)
+        {
+            auto& mat = tau_map[Rs[iR]];
+            mat.create(n_aos, n_aos);
+            std::memcpy(mat.c, G_R.data() + iR * n_ao2, n_ao2 * sizeof(cplxdb));
         }
     }
 
@@ -985,9 +1037,60 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
     }
 
     const int n_aos = mf.get_n_aos();
+    const std::size_t n_ao2 = static_cast<std::size_t>(n_aos) * static_cast<std::size_t>(n_aos);
+    const std::size_t n_elem4 = 4 * n_ao2;
+    const std::size_t n_R = Rs.size();
+    std::size_t n_members = 0;
+    for (const auto& entry : restore_entries) n_members += entry.star->members.size();
+    if (n_ao2 == 0 || n_members == 0) return gf_tau_R;
+
+    // Precompute phase matrix (n_members x n_R, column-major) once across all taus.
+    std::vector<cplxdb> phases_col(n_members * n_R);
+    std::size_t im_flat = 0;
+    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+    {
+        const auto& entry = restore_entries[ientry];
+        const auto& star = *entry.star;
+        for (std::size_t imember = 0; imember != star.members.size(); ++imember, ++im_flat)
+        {
+            const auto& member = star.members[imember];
+            const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
+                member, member_kfrac_targets, ientry, imember);
+            for (std::size_t iR = 0; iR != n_R; ++iR)
+            {
+                const double angle = -(k_bz_target * Rs[iR]) * TWO_PI;
+                phases_col[im_flat + iR * n_members] =
+                    entry.star_factor * cplxdb(std::cos(angle), std::sin(angle));
+            }
+        }
+    }
+
+    const std::size_t k_tile_cap = std::max<std::size_t>(
+        1, std::min<std::size_t>(n_members, (32ULL << 20) / (n_elem4 * sizeof(cplxdb))));
+    std::vector<cplxdb> G_tile(n_elem4 * k_tile_cap);
+    std::vector<cplxdb> P_tile(k_tile_cap * n_R);
+    std::vector<cplxdb> G_R(n_elem4 * n_R);
 
     for (const auto tau : imagtimes)
     {
+        std::fill(G_R.begin(), G_R.end(), cplxdb(0.0, 0.0));
+        std::size_t n_act = 0;
+        std::size_t tile_start = 0;
+        auto flush_tile = [&]() {
+            if (n_act == 0) return;
+            for (std::size_t iR = 0; iR != n_R; ++iR)
+                std::memcpy(P_tile.data() + iR * n_act,
+                            phases_col.data() + iR * n_members + tile_start,
+                            n_act * sizeof(cplxdb));
+            LapackConnector::gemm_f('N', 'N', static_cast<int>(n_elem4), static_cast<int>(n_R),
+                                    static_cast<int>(n_act), cplxdb(1.0, 0.0), G_tile.data(),
+                                    static_cast<int>(n_elem4), P_tile.data(),
+                                    static_cast<int>(n_act), cplxdb(1.0, 0.0), G_R.data(),
+                                    static_cast<int>(n_elem4));
+            tile_start += n_act;
+            n_act = 0;
+        };
+
         for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
         {
             const auto& entry = restore_entries[ientry];
@@ -1039,25 +1142,29 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
                     apply_spinor_member_gauge_phases(gf_member, atom_nw, phases);
                 }
 
-                for (const auto& R : Rs)
-                {
-                    const double angle = -(k_bz_target * R) * TWO_PI;
-                    const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-                    const auto factor = entry.star_factor * kphase;
-                    auto& gf_R = gf_tau_R[tau][R];
-                    if (gf_R.b00.nr == 0)
-                    {
-                        gf_R.b00.create(n_aos, n_aos);
-                        gf_R.b01.create(n_aos, n_aos);
-                        gf_R.b10.create(n_aos, n_aos);
-                        gf_R.b11.create(n_aos, n_aos);
-                    }
-                    gf_R.b00 += factor * gf_member.b00;
-                    gf_R.b01 += factor * gf_member.b01;
-                    gf_R.b10 += factor * gf_member.b10;
-                    gf_R.b11 += factor * gf_member.b11;
-                }
+                auto* dst = G_tile.data() + n_act * n_elem4;
+                std::memcpy(dst, gf_member.b00.c, n_ao2 * sizeof(cplxdb));
+                std::memcpy(dst + n_ao2, gf_member.b01.c, n_ao2 * sizeof(cplxdb));
+                std::memcpy(dst + 2 * n_ao2, gf_member.b10.c, n_ao2 * sizeof(cplxdb));
+                std::memcpy(dst + 3 * n_ao2, gf_member.b11.c, n_ao2 * sizeof(cplxdb));
+                if (++n_act == k_tile_cap) flush_tile();
             }
+        }
+        flush_tile();
+
+        auto& tau_map = gf_tau_R[tau];
+        for (std::size_t iR = 0; iR != n_R; ++iR)
+        {
+            auto& gf_R = tau_map[Rs[iR]];
+            gf_R.b00.create(n_aos, n_aos);
+            gf_R.b01.create(n_aos, n_aos);
+            gf_R.b10.create(n_aos, n_aos);
+            gf_R.b11.create(n_aos, n_aos);
+            const auto* src = G_R.data() + iR * n_elem4;
+            std::memcpy(gf_R.b00.c, src, n_ao2 * sizeof(cplxdb));
+            std::memcpy(gf_R.b01.c, src + n_ao2, n_ao2 * sizeof(cplxdb));
+            std::memcpy(gf_R.b10.c, src + 2 * n_ao2, n_ao2 * sizeof(cplxdb));
+            std::memcpy(gf_R.b11.c, src + 3 * n_ao2, n_ao2 * sizeof(cplxdb));
         }
     }
 
@@ -1503,20 +1610,73 @@ static std::map<Vector3_Order<int>, ComplexMatrix> transform_mean_field(
         }
     }
 
-    // Stream k blocks for local R subsets and nonuniform sampling.
-    for (int ik = 0; ik < nk; ++ik)
+    // Batched zgemm transform for local R subsets and nonuniform sampling.
+    if (nk <= 0) return result;
+    const std::size_t n_R = result.size();
+    std::vector<ComplexMatrix *> out_ptrs;
+    std::vector<Vector3_Order<int>> out_rs;
+    out_ptrs.reserve(n_R);
+    out_rs.reserve(n_R);
+    for (auto &entry : result)
+    {
+        out_rs.push_back(entry.first);
+        out_ptrs.push_back(&entry.second);
+    }
+    const ComplexMatrix first_block = build(0);
+    const int nr = first_block.nr;
+    const int nc = first_block.nc;
+    const std::size_t n_elem = static_cast<std::size_t>(first_block.size);
+    for (auto *p : out_ptrs) p->create(nr, nc);
+    if (n_elem == 0) return result;
+
+    const std::size_t k_tile_cap = std::max<std::size_t>(
+        1, std::min<std::size_t>(static_cast<std::size_t>(nk),
+                                 (32ULL << 20) / (n_elem * sizeof(cplxdb))));
+    std::vector<cplxdb> G_tile(n_elem * k_tile_cap);
+    std::vector<cplxdb> P_tile(k_tile_cap * n_R);
+    std::vector<cplxdb> G_R(n_elem * n_R, cplxdb(0.0, 0.0));
+
+    std::size_t n_act = 0;
+    int tile_k0 = 0;
+    auto flush_tile = [&]() {
+        if (n_act == 0) return;
+        for (std::size_t iR = 0; iR != n_R; ++iR)
+        {
+            const auto &r = out_rs[iR];
+            auto *p_col = P_tile.data() + iR * n_act;
+            if (tetra_weights.empty())
+            {
+                for (std::size_t a = 0; a != n_act; ++a)
+                    p_col[a] = std::polar(1.0, -TWO_PI * (ks[static_cast<std::size_t>(tile_k0) + a] * r));
+            }
+            else
+            {
+                const auto &tw = tetra_weights.at(r);
+                for (std::size_t a = 0; a != n_act; ++a)
+                    p_col[a] = tw.at(static_cast<std::size_t>(tile_k0) + a) * static_cast<double>(nk);
+            }
+        }
+        LapackConnector::gemm_f('N', 'N', static_cast<int>(n_elem), static_cast<int>(n_R),
+                                static_cast<int>(n_act), cplxdb(1.0, 0.0), G_tile.data(),
+                                static_cast<int>(n_elem), P_tile.data(), static_cast<int>(n_act),
+                                cplxdb(1.0, 0.0), G_R.data(), static_cast<int>(n_elem));
+        tile_k0 += static_cast<int>(n_act);
+        n_act = 0;
+    };
+
+    std::memcpy(G_tile.data(), first_block.c, n_elem * sizeof(cplxdb));
+    n_act = 1;
+    if (n_act == k_tile_cap) flush_tile();
+    for (int ik = 1; ik < nk; ++ik)
     {
         const ComplexMatrix block = build(ik);
-        for (std::pair<const Vector3_Order<int>, ComplexMatrix> &entry : result)
-        {
-            const Vector3_Order<int> &r = entry.first;
-            ComplexMatrix &out = entry.second;
-            if (!ik) out.create(block.nr, block.nc);
-            const auto phase = tetra_weights.empty() ? std::polar(1., -TWO_PI * (ks[ik] * r))
-                                                     : tetra_weights.at(r).at(ik) * static_cast<double>(nk);
-            out += phase * block;
-        }
+        std::memcpy(G_tile.data() + n_act * n_elem, block.c, n_elem * sizeof(cplxdb));
+        if (++n_act == k_tile_cap) flush_tile();
     }
+    flush_tile();
+
+    for (std::size_t iR = 0; iR != n_R; ++iR)
+        std::memcpy(out_ptrs[iR]->c, G_R.data() + iR * n_elem, n_elem * sizeof(cplxdb));
     return result;
 }
 

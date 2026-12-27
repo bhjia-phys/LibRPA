@@ -2064,6 +2064,140 @@ static void build_gf_libri_kserial(
     global::profiler.stop("g0w0_build_gf_libri_kserial");
 }
 
+static void build_gf_libri_kserial_spinor_all4(
+    const MeanField &mf,
+    const AtomicBasis &atbasis_wfc,
+    int ispin,
+    const PeriodicBoundaryData &pbc,
+    const SymmetryContext &symmetry_context,
+    const bool use_symmetry_context,
+    const vector<Vector3_Order<double>> &kfrac_list,
+    double tau,
+    const std::vector<std::pair<atpair_t, Vector3_Order<int>>> &IJRs,
+    std::array<std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>, 4>
+        &gf_all4,
+    std::optional<bool> *full_grid_restore_cache = nullptr)
+{
+    global::profiler.start("g0w0_build_gf_libri_kserial");
+    std::set<Vector3_Order<int>> Rs_local;
+    for (const auto &IJR : IJRs) Rs_local.insert(IJR.second);
+    const std::vector<Vector3_Order<int>> Rs_vec{Rs_local.cbegin(), Rs_local.cend()};
+    const auto atom_nw = atbasis_wfc.get_atom_nb_map();
+    const auto wfc_layouts = atbasis_wfc.has_l_shells()
+        ? atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type)
+        : std::vector<SpeciesBasisLayout>{};
+    const bool can_try_symmetry_kstar_restore =
+        use_symmetry_context && !wfc_layouts.empty() && !tetrahedron_source_g_requested();
+    const auto full_grid_kstar_representatives =
+        can_try_symmetry_kstar_restore
+            ? build_symmetry_full_grid_kstar_representative_indices(symmetry_context, kfrac_list)
+            : symmetry_kstar_representative_indices_t{};
+    bool restore_symmetry_kstars_from_full_grid = !full_grid_kstar_representatives.empty();
+    const bool restore_symmetry_kstars =
+        can_try_symmetry_kstar_restore && !restore_symmetry_kstars_from_full_grid &&
+        can_restore_symmetry_kstar_meanfield(symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw);
+    auto member_kfrac_targets = restore_symmetry_kstars_from_full_grid
+        ? build_symmetry_full_grid_kstar_member_kfrac_targets(symmetry_context, kfrac_list)
+        : restore_symmetry_kstars
+        ? build_symmetry_kstar_member_kfrac_targets(symmetry_context, pbc)
+        : symmetry_kstar_member_kfrac_targets_t{};
+
+    if (restore_symmetry_kstars_from_full_grid && !Rs_vec.empty())
+    {
+        if (full_grid_restore_cache && full_grid_restore_cache->has_value())
+        {
+            restore_symmetry_kstars_from_full_grid = full_grid_restore_cache->value();
+            if (!restore_symmetry_kstars_from_full_grid) member_kfrac_targets.clear();
+        }
+        else
+        {
+            constexpr double restore_check_tol = 1e-6;
+            const std::vector<double> tau_check{tau};
+            const std::vector<Vector3_Order<int>> R_check{Rs_vec.front()};
+            const auto restored_all = get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
+                symmetry_context, wfc_layouts, mf, ispin, kfrac_list, tau_check, R_check, atom_nw,
+                std::vector<bool>{}, &member_kfrac_targets, &full_grid_kstar_representatives);
+            const auto &rb = restored_all.at(tau).at(R_check.front());
+            const std::array<const ComplexMatrix *, 4> rptrs{&rb.b00, &rb.b01, &rb.b10, &rb.b11};
+            bool ok = true;
+            for (int is1 = 0; is1 < 2 && ok; ++is1)
+                for (int is2 = 0; is2 < 2 && ok; ++is2)
+                {
+                    const auto direct_check =
+                        mf.get_gf_cplx_imagtimes_Rs(ispin, is1, is2, kfrac_list, tau_check, R_check)
+                            .at(tau)
+                            .at(R_check.front());
+                    if ((*rptrs[static_cast<std::size_t>(is1 * 2 + is2)] - direct_check)
+                            .get_max_abs() > restore_check_tol)
+                        ok = false;
+                }
+            if (!ok)
+            {
+                restore_symmetry_kstars_from_full_grid = false;
+                member_kfrac_targets.clear();
+            }
+            if (full_grid_restore_cache) *full_grid_restore_cache = ok;
+        }
+    }
+
+    for (auto &ch : gf_all4) ch.clear();
+    const std::vector<double> taus{tau};
+    auto pack_block = [&](int ch, const ComplexMatrix &gf_global, const atpair_t &IJ,
+                          const Vector3_Order<int> &R) {
+        const auto I = IJ.first, J = IJ.second;
+        const auto n_I = atbasis_wfc.get_atom_nb(I), n_J = atbasis_wfc.get_atom_nb(J);
+        auto mat_ptr = std::make_shared<std::valarray<cplxdb>>(n_I * n_J);
+        for (size_t i = 0; i != n_I; ++i)
+        {
+            const auto gi = atbasis_wfc.get_global_index(I, i);
+            for (size_t j = 0; j != n_J; ++j)
+                (*mat_ptr)[i * n_J + j] = gf_global(gi, atbasis_wfc.get_global_index(J, j));
+        }
+        gf_all4[static_cast<std::size_t>(ch)][as_int(I)][{as_int(J), {R.x, R.y, R.z}}] =
+            RI::Tensor<cplxdb>({n_I, n_J}, mat_ptr);
+    };
+
+    if (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
+    {
+        auto gf_spinor = get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
+            symmetry_context, wfc_layouts, mf, ispin, kfrac_list, taus, Rs_vec, atom_nw,
+            std::vector<bool>{}, &member_kfrac_targets,
+            restore_symmetry_kstars_from_full_grid ? &full_grid_kstar_representatives : nullptr);
+        const auto it_tau = gf_spinor.find(tau);
+        if (it_tau != gf_spinor.end())
+        {
+            for (const auto &IJR : IJRs)
+            {
+                const auto it_R = it_tau->second.find(IJR.second);
+                if (it_R == it_tau->second.end()) continue;
+                const auto &blk = it_R->second;
+                pack_block(0, blk.b00, IJR.first, IJR.second);
+                pack_block(1, blk.b01, IJR.first, IJR.second);
+                pack_block(2, blk.b10, IJR.first, IJR.second);
+                pack_block(3, blk.b11, IJR.first, IJR.second);
+            }
+        }
+    }
+    else
+    {
+        for (int is1 = 0; is1 < 2; ++is1)
+            for (int is2 = 0; is2 < 2; ++is2)
+            {
+                const int ch = is1 * 2 + is2;
+                auto gf = mf.get_gf_cplx_imagtimes_Rs(ispin, is1, is2, kfrac_list, taus, Rs_vec);
+                const auto it_tau = gf.find(tau);
+                if (it_tau == gf.end()) continue;
+                for (const auto &IJR : IJRs)
+                {
+                    const auto it_R = it_tau->second.find(IJR.second);
+                    if (it_R == it_tau->second.end()) continue;
+                    pack_block(ch, it_R->second, IJR.first, IJR.second);
+                }
+            }
+    }
+    global::profiler.stop("g0w0_build_gf_libri_kserial");
+}
+
 template <typename Tdata>
 static void build_gf_libri_kblacs_para(
     const MeanField &mf,
@@ -2575,6 +2709,7 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
     const auto &labels = transform.get_fermionic_indices();
     ThermalSigcRspace result{
         transform.get_fermionic_grid(), {}, mf.get_fermi_dirac_reference().chemical_potential_ha};
+    std::optional<bool> full_grid_spinor_restore_cache;
     thermal_Wc_freq_q_to_tau_R_stream(
         comm_h, wc_freq_q, pbc, transform, thermal_rlist,
         [&](const std::size_t itau, const double tau, std::map<Vector3_Order<int>, Matz> &&wc_tau_r)
@@ -2675,31 +2810,34 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                 else
                 {
                     const double g_start_time = MPI_Wtime();
-                    double g_total = 0.0, contract_total = 0.0;
+                    std::array<TensorMap, 4> gs_all4;
+                    collective_check(
+                        [&]
+                        {
+                            build_gf_libri_kserial_spinor_all4(
+                                mf, atbasis_wfc, spin, pbc, symmetry_context,
+                                this->use_symmetry_context, pbc.kfrac_list, tau, ijrs, gs_all4,
+                                &full_grid_spinor_restore_cache);
+                        });
+                    double g_total = MPI_Wtime() - g_start_time;
+                    double contract_total = 0.0;
                     gw_spinor_ztensor_maps_t channels;
                     for (int is1 = 0; is1 < n_spinor; ++is1)
                     {
                         for (int is2 = 0; is2 < n_spinor; ++is2)
                         {
+                            const std::size_t ch_idx = static_cast<std::size_t>(is1 * 2 + is2);
                             const double t0 = MPI_Wtime();
-                            std::map<double, TensorMap> gs;
-                            collective_check(
-                                [&]
-                                {
-                                    build_gf_libri_kserial(
-                                        mf, atbasis_wfc, spin, is1, is2, pbc, symmetry_context,
-                                        this->use_symmetry_context, pbc.kfrac_list, {tau}, ijrs,
-                                        gs);
-                                });
                             with_gw_solver([&](auto &solver) {
-                                solver.set_Gs(gs.at(tau), libri_threshold_G);
+                                solver.set_Gs(gs_all4[ch_idx], libri_threshold_G);
                             });
+                            gs_all4[ch_idx].clear();
                             const double t1 = MPI_Wtime();
                             with_gw_solver([](auto &solver) { solver.cal_Sigmas(); });
                             const double t2 = MPI_Wtime();
                             g_total += t1 - t0;
                             contract_total += t2 - t1;
-                            channels[static_cast<std::size_t>(is1 * 2 + is2)] = with_gw_solver(
+                            channels[ch_idx] = with_gw_solver(
                                 [](auto &solver) -> TensorMap { return std::move(solver.Sigmas); });
                             with_gw_solver([](auto &solver) {
                                 solver.free_Gs();
