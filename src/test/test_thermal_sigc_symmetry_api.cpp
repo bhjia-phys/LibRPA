@@ -5,12 +5,14 @@
 #include <cstdlib>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
 #include "../api/dataset_helper.h"
 #include "../api/instance_manager.h"
 #include "../core/meanfield_mpi.h"
+#include "../io/global_io.h"
 #include "../utils/dev_options.h"
 #include "../utils/profiler.h"
 #include "librpa.hpp"
@@ -887,14 +889,67 @@ int main(int argc, char **argv)
                 opts.use_fullcoul_wc = opts.use_fullcoul_exx = LIBRPA_SWITCH_OFF;
                 opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
                 opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G = opts.libri_g0w0_threshold_Wc = 0;
-                h.build_g0w0_sigma(opts);
+                std::ostringstream ofs_capture;
+                struct ScopedOfsCapture
+                {
+                    std::streambuf *prev = nullptr;
+                    std::ios_base::iostate prev_state = std::ios_base::goodbit;
+                    explicit ScopedOfsCapture(std::ostringstream &oss)
+                        : prev(global::ofs_myid.rdbuf()), prev_state(global::ofs_myid.rdstate())
+                    {
+                        global::ofs_myid.std::basic_ios<char>::rdbuf(oss.rdbuf());
+                        global::ofs_myid.clear();
+                    }
+                    ~ScopedOfsCapture()
+                    {
+                        global::ofs_myid.std::basic_ios<char>::rdbuf(prev);
+                        global::ofs_myid.clear(prev_state);
+                    }
+                };
+                {
+                    ScopedOfsCapture cap(ofs_capture);
+                    h.build_g0w0_sigma(opts);
+                }
                 if (ds->p_chi0->qpoint_view().representatives.size() != 2)
                     throw std::runtime_error("reduced-q shrink test did not reduce 3 q to 2");
-                if (routing == LIBRPA_ROUTING_LIBGDLA &&
-                    global::profiler.get_profile_string(LIBRPA_VERBOSE_DEBUG)
-                            .find("chi0_q_batch") == std::string::npos)
-                    throw std::runtime_error(
-                        "reduced-q complex scalar test did not exercise chi0_q_batch");
+                if (routing == LIBRPA_ROUTING_LIBGDLA)
+                {
+                    const std::string captured = ofs_capture.str();
+                    const bool timer_hit =
+                        global::profiler.get_cpu_time_last("chi0_q_batch") >= 0.0 &&
+                        global::profiler.get_profile_string(LIBRPA_VERBOSE_DEBUG)
+                                .find("Batched Fourier transform and ABF shrink") !=
+                            std::string::npos;
+                    const std::size_t pos =
+                        captured.find("chi0 q batch: spinor Fourier and shrink");
+                    if (!timer_hit || pos == std::string::npos)
+                        throw std::runtime_error(
+                            "reduced-q complex scalar test did not exercise chi0_q_batch::transform_spinor");
+                    int local_dev_panels = 0;
+                    int local_gpu_flag = 0;
+                    const std::size_t dp = captured.find("device panels=", pos);
+                    if (dp != std::string::npos)
+                        local_dev_panels = std::atoi(captured.c_str() + dp + 14);
+                    const std::size_t gp = captured.find("GPU=", pos);
+                    if (gp != std::string::npos)
+                        local_gpu_flag = std::atoi(captured.c_str() + gp + 4);
+                    int total_dev_panels = 0, total_gpu_ranks = 0;
+                    MPI_Allreduce(&local_dev_panels, &total_dev_panels, 1, MPI_INT, MPI_SUM,
+                                  MPI_COMM_WORLD);
+                    MPI_Allreduce(&local_gpu_flag, &total_gpu_ranks, 1, MPI_INT, MPI_SUM,
+                                  MPI_COMM_WORLD);
+                    if (device && (total_dev_panels <= 0 || total_gpu_ranks <= 0))
+                        throw std::runtime_error(
+                            "reduced-q complex scalar GPU test did not execute device panels in chi0_q_batch::transform_spinor");
+                    if (rank == 0)
+                    {
+                        const std::size_t eol = captured.find('\n', pos);
+                        const std::string line = captured.substr(
+                            pos, eol == std::string::npos ? std::string::npos : eol - pos);
+                        std::cout << line << " total_device_panels=" << total_dev_panels
+                                  << " gpu_ranks=" << total_gpu_ranks << '\n';
+                    }
+                }
                 ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
                 std::vector<Z> out;
                 if (rank == 0)
