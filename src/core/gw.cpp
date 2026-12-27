@@ -2286,7 +2286,8 @@ static void prepare_dense_wc_libri(
 ThermalSigcRspace G0W0::build_thermal_spacetime(
     const AtomicBasis &atbasis_abf, const Cs_LRI &lri_cs,
     std::map<double, std::map<Vector3_Order<double>, Matz>> wc_freq_q, const ArrayDesc &ad_wc,
-    const ThermalGWTransform &transform, bool use_gpu) const
+    const ThermalGWTransform &transform, bool use_gpu,
+    LibrpaParallelRouting parallel_routing) const
 {
 #ifndef LIBRPA_USE_LIBRI
     throw std::runtime_error("thermal spacetime requires LibRI");
@@ -2491,6 +2492,31 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
             tetra_grid.period.x, tetra_grid.period.y, tetra_grid.period.z, n_tetrahedron_blocks,
             pbc.period.x, pbc.period.y, pbc.period.z);
 
+    const bool request_gdla = parallel_routing == LIBRPA_ROUTING_LIBGDLA;
+    collective_check(
+        [&]
+        {
+            if (!uses_libri_layout(parallel_routing))
+                throw std::invalid_argument(
+                    "thermal spacetime requires LibRI or LibGDLA routing");
+            if (request_gdla)
+            {
+#ifndef LIBRPA_USE_LIBGDLA
+                throw std::invalid_argument(
+                    "thermal LibGDLA contractions require LIBRPA_USE_LIBGDLA=ON");
+#else
+                using PeriodicThermalGW = gdla::contractions::PeriodicGW<cplxdb>;
+                const bool supported =
+                    (gdla_periodic_grid(pbc) || gdla_gamma_grid(pbc)) &&
+                    atbasis_wfc.n_atoms > 0 &&
+                    (!use_rspace_symmetry || gdla_output_sectors<PeriodicThermalGW>);
+                if (!supported)
+                    throw std::invalid_argument(
+                        "LibGDLA thermal CWCG requires a supported grid and symmetry layout");
+#endif
+            }
+        });
+
     const auto distribution =
         get_balanced_ap_distribution_for_consec_descriptor(atbasis_abf, atbasis_abf, ad_wc);
     const auto major = wc_freq_q.begin()->second.begin()->second.major();
@@ -2498,25 +2524,50 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
     sched_wc.init(distribution, atbasis_abf, atbasis_abf, ad_wc, major == MAJOR::ROW);
     using TensorMap =
         std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>;
-    RI::GW<int, int, 3, cplxdb> gw_libri;
-    // Preserve the reference CPU distribution. The device must be selected
-    // before set_parallel so LibRI builds the matching contraction schedule.
-    if (use_gpu && !configure_libri_contraction_device(
-                       gw_libri.lri, atbasis_wfc.get_atom_nb_map<int>(), true))
-        throw std::runtime_error("thermal GPU contraction requires LIBRPA_USE_LIBRI_GPU");
-    printf_comm_root(comm_h, "Thermal LibRI CWCG backend=%s\n", use_gpu ? "GPU" : "CPU");
     std::map<int, std::array<double, 3>> atoms_pos;
     for (int i = 0; i < atbasis_wfc.n_atoms; ++i) atoms_pos[i] = {0, 0, 0};
-    gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, libri_period);
-    gw_libri.set_symmetry(false, {});
-    if (use_rspace_symmetry)
-        gw_libri.lri.filter_atom =
-            std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
-                gw_libri.lri.period, irreducible_sector);
+    RI::GW<int, int, 3, cplxdb> gw_libri;
+#ifdef LIBRPA_USE_LIBGDLA
+    using PeriodicThermalGW = gdla::contractions::PeriodicGW<cplxdb>;
+    std::optional<PeriodicThermalGW> gw_gdla_cplx;
+    if (request_gdla)
+    {
+        gw_gdla_cplx.emplace(atbasis_wfc.get_atom_nb_map<int>(),
+                             atbasis_abf.get_atom_nb_map<int>());
+        gw_gdla_cplx->use_gpu(use_gpu);
+        gw_gdla_cplx->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, libri_period);
+        if (use_rspace_symmetry)
+            gw_gdla_cplx->set_symmetry(true, irreducible_sector);
+        printf_comm_root(comm_h, "Thermal LibGDLA periodic CWCG backend=%s (%d MPI ranks)\n",
+                         gdla_contraction_device(use_gpu), comm_h.nprocs);
+    }
+    if (!gw_gdla_cplx)
+#endif
+    {
+        // Preserve the reference CPU distribution. The device must be selected
+        // before set_parallel so LibRI builds the matching contraction schedule.
+        if (use_gpu && !configure_libri_contraction_device(
+                           gw_libri.lri, atbasis_wfc.get_atom_nb_map<int>(), true))
+            throw std::runtime_error("thermal GPU contraction requires LIBRPA_USE_LIBRI_GPU");
+        printf_comm_root(comm_h, "Thermal LibRI CWCG backend=%s\n", use_gpu ? "GPU" : "CPU");
+        gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, libri_period);
+        gw_libri.set_symmetry(false, {});
+        if (use_rspace_symmetry)
+            gw_libri.lri.filter_atom =
+                std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
+                    gw_libri.lri.period, irreducible_sector);
+    }
+    const auto with_gw_solver = [&](const auto &operation) -> decltype(auto) {
+#ifdef LIBRPA_USE_LIBGDLA
+        if (gw_gdla_cplx) return operation(*gw_gdla_cplx);
+#endif
+        return operation(gw_libri);
+    };
+    const char *solver_label = request_gdla ? "LibGDLA" : "LibRI";
     TensorMap cs;
     for (const auto &[i, jrmap] : lri_cs.data_libri)
         for (const auto &[jr, c] : jrmap) cs[i][jr] = RI::Global_Func::convert<cplxdb>(c);
-    gw_libri.set_Cs(cs, libri_threshold_C);
+    with_gw_solver([&](auto &solver) { solver.set_Cs(cs, libri_threshold_C); });
     const auto pairs = generate_atom_pair_from_nat(atbasis_wfc.n_atoms, true);
     const auto ijrs = dispatch_vector_prod(pairs, thermal_rlist, comm_h.myid, comm_h.nprocs, true,
                                            false);
@@ -2542,7 +2593,7 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                         block.sptr());
                 }
             }
-            gw_libri.set_Ws(ws, libri_threshold_Wc);
+            with_gw_solver([&](auto &solver) { solver.set_Ws(ws, libri_threshold_Wc); });
             const double w_ready_time = MPI_Wtime();
             const int n_spinor = mf.get_n_spinor();
             const auto accumulate_channel =
@@ -2586,39 +2637,40 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                                                    symmetry_context, this->use_symmetry_context,
                                                    pbc.kfrac_list, {tau}, ijrs, gs);
                         });
-                    gw_libri.set_Gs(gs.at(tau), libri_threshold_G);
+                    with_gw_solver(
+                        [&](auto &solver) { solver.set_Gs(gs.at(tau), libri_threshold_G); });
                     const double g_ready_time = MPI_Wtime();
-                    gw_libri.cal_Sigmas();
+                    with_gw_solver([](auto &solver) { solver.cal_Sigmas(); });
                     const double contracted_time = MPI_Wtime();
+                    TensorMap sigmas = with_gw_solver(
+                        [](auto &solver) -> TensorMap { return std::move(solver.Sigmas); });
+                    with_gw_solver([](auto &solver) {
+                        solver.free_Gs();
+                        solver.Sigmas.clear();
+                    });
                     if (use_rspace_symmetry)
                         collective_check(
                             [&]
                             {
-                                gw_libri.Sigmas = restore_symmetry_ao_rspace_tensor_map_gw(
-                                    gw_libri.Sigmas, symmetry_context,
+                                sigmas = restore_symmetry_ao_rspace_tensor_map_gw(
+                                    sigmas, symmetry_context,
                                     symmetry_context.rspace_sector_stars, atbasis_wfc);
                             });
                     if (use_tetra_unfolded_grid)
                         collective_check(
-                            [&]
-                            {
-                                gw_libri.Sigmas =
-                                    fold_tetrahedron_sigc_R(gw_libri.Sigmas, pbc.period);
-                            });
+                            [&] { sigmas = fold_tetrahedron_sigc_R(sigmas, pbc.period); });
                     const double restored_time = MPI_Wtime();
-                    gw_libri.free_Gs();
-                    // LibRI contracts time-ordered G with Wc. Apply the minus in Sigma_c = -G Wc here.
-                    collective_check(
-                        [&] { accumulate_channel(gw_libri.Sigmas, result.blocks[spin]); });
+                    // Contraction produces time-ordered G Wc. Apply the minus in Sigma_c = -G Wc here.
+                    collective_check([&] { accumulate_channel(sigmas, result.blocks[spin]); });
                     if (comm_h.is_root())
                         global::lib_printf(
                             "Thermal Sigma tau %zu/%zu spin %d: W setup %.6fs G setup %.6fs "
-                            "LibRI contraction %.6fs symmetry restore %.6fs frequency accumulation "
+                            "%s contraction %.6fs symmetry restore %.6fs frequency accumulation "
                             "%.6fs\n",
                             itau + 1, transform.get_times().size(), spin, w_ready_time - start_time,
-                            g_ready_time - g_start_time, contracted_time - g_ready_time,
-                            restored_time - contracted_time, MPI_Wtime() - restored_time);
-                    gw_libri.Sigmas.clear();
+                            g_ready_time - g_start_time, solver_label,
+                            contracted_time - g_ready_time, restored_time - contracted_time,
+                            MPI_Wtime() - restored_time);
                 }
                 else
                 {
@@ -2639,16 +2691,20 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                                         this->use_symmetry_context, pbc.kfrac_list, {tau}, ijrs,
                                         gs);
                                 });
-                            gw_libri.set_Gs(gs.at(tau), libri_threshold_G);
+                            with_gw_solver([&](auto &solver) {
+                                solver.set_Gs(gs.at(tau), libri_threshold_G);
+                            });
                             const double t1 = MPI_Wtime();
-                            gw_libri.cal_Sigmas();
+                            with_gw_solver([](auto &solver) { solver.cal_Sigmas(); });
                             const double t2 = MPI_Wtime();
                             g_total += t1 - t0;
                             contract_total += t2 - t1;
-                            channels[static_cast<std::size_t>(is1 * 2 + is2)] =
-                                std::move(gw_libri.Sigmas);
-                            gw_libri.free_Gs();
-                            gw_libri.Sigmas.clear();
+                            channels[static_cast<std::size_t>(is1 * 2 + is2)] = with_gw_solver(
+                                [](auto &solver) -> TensorMap { return std::move(solver.Sigmas); });
+                            with_gw_solver([](auto &solver) {
+                                solver.free_Gs();
+                                solver.Sigmas.clear();
+                            });
                         }
                     }
                     const double restore_start_time = MPI_Wtime();
@@ -2681,14 +2737,15 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                     if (comm_h.is_root())
                         global::lib_printf(
                             "Thermal SOC Sigma tau %zu/%zu spin %d: W setup %.6fs G setup %.6fs "
-                            "LibRI contraction %.6fs symmetry restore %.6fs frequency accumulation "
+                            "%s contraction %.6fs symmetry restore %.6fs frequency accumulation "
                             "%.6fs (elapsed %.6fs)\n",
                             itau + 1, transform.get_times().size(), spin, w_ready_time - start_time,
-                            g_total, contract_total, restored_time - restore_start_time,
-                            MPI_Wtime() - restored_time, MPI_Wtime() - g_start_time);
+                            g_total, solver_label, contract_total,
+                            restored_time - restore_start_time, MPI_Wtime() - restored_time,
+                            MPI_Wtime() - g_start_time);
                 }
             }
-            gw_libri.free_Ws();
+            with_gw_solver([](auto &solver) { solver.free_Ws(); });
         });
     return result;
 #endif

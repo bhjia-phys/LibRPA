@@ -23,7 +23,8 @@ void require(bool condition, const char *message)
 
 // Recreate the same immutable reference for a continuous run and a resumed one.
 std::vector<double> check_public_route(bool device = false, int steps = 0, const char *save = "none",
-                                      const char *restart = "none")
+                                      const char *restart = "none",
+                                      LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -85,7 +86,7 @@ std::vector<double> check_public_route(bool device = false, int steps = 0, const
     h.set_external_thermal_gw_grid(beta, 1, 2, 3, 1e-10, 4, 5, 8, times.data(), bosons.data(),
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -329,7 +330,8 @@ std::vector<double> check_soc_public_route(bool device = false, bool spin_mix = 
                                            int steps = 0, const char *save = "none",
                                            const char *restart = "none",
                                            std::vector<Z> *g0w0_diag_out = nullptr,
-                                           std::vector<double> *g0w0_eqp_out = nullptr)
+                                           std::vector<double> *g0w0_eqp_out = nullptr,
+                                           LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -426,7 +428,7 @@ std::vector<double> check_soc_public_route(bool device = false, bool spin_mix = 
     h.set_external_thermal_gw_grid(beta, 1, 2, 3, 1e-10, 4, 5, 8, times.data(), bosons.data(),
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -636,6 +638,46 @@ void check_soc_parity_and_restart(bool device)
     if (rank == 0)
         std::cout << "THERMAL_SOC_GW_QSGW_PASS device=" << device << " parity_mu=" << soc_parity_qsgw[0]
                   << " mix_mu1=" << first[0] << " mix_mu2=" << resumed[0] << '\n';
+
+#ifdef LIBRPA_USE_LIBGDLA
+    // 3. Exact LibGDLA vs LibRI parity on scalar and spin-mixing SOC thermal G0W0 and 2-step QSGW.
+    const auto gdla_scalar_qsgw = check_public_route(device, 2, "none", "none", LIBRPA_ROUTING_LIBGDLA);
+    double max_scalar_gdla = 0.0;
+    require(gdla_scalar_qsgw.size() == scalar_qsgw.size(), "LibGDLA scalar QSGW state size mismatch");
+    for (std::size_t i = 0; i < scalar_qsgw.size(); ++i)
+        max_scalar_gdla = std::max(max_scalar_gdla, std::abs(gdla_scalar_qsgw[i] - scalar_qsgw[i]));
+    require(max_scalar_gdla < 1e-11, "LibGDLA scalar thermal QSGW differs from LibRI reference");
+
+    std::vector<Z> diag_gdla;
+    std::vector<double> eqp_gdla;
+    (void)check_soc_public_route(device, true, 0, "none", "none", &diag_gdla, &eqp_gdla,
+                                 LIBRPA_ROUTING_LIBGDLA);
+    double max_soc_g0w0_gdla = 0.0;
+    if (rank == 0)
+    {
+        require(diag_gdla.size() == diag_soc.size(), "LibGDLA SOC G0W0 sigma size mismatch");
+        for (std::size_t i = 0; i < diag_soc.size(); ++i)
+            max_soc_g0w0_gdla = std::max(max_soc_g0w0_gdla, std::abs(diag_gdla[i] - diag_soc[i]));
+    }
+    require(eqp_gdla.size() == eqp_soc.size(), "LibGDLA SOC G0W0 QP size mismatch");
+    for (std::size_t i = 0; i < eqp_soc.size(); ++i)
+        max_soc_g0w0_gdla = std::max(max_soc_g0w0_gdla, std::abs(eqp_gdla[i] - eqp_soc[i]));
+    MPI_Bcast(&max_soc_g0w0_gdla, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    require(max_soc_g0w0_gdla < 1e-11, "LibGDLA SOC thermal G0W0 differs from LibRI reference");
+
+    const auto gdla_soc_qsgw = check_soc_public_route(device, true, 2, "none", "none", nullptr,
+                                                      nullptr, LIBRPA_ROUTING_LIBGDLA);
+    double max_soc_qsgw_gdla = 0.0;
+    require(gdla_soc_qsgw.size() == continuous.size(), "LibGDLA SOC QSGW state size mismatch");
+    for (std::size_t i = 0; i < continuous.size(); ++i)
+        max_soc_qsgw_gdla = std::max(max_soc_qsgw_gdla, std::abs(gdla_soc_qsgw[i] - continuous[i]));
+    require(max_soc_qsgw_gdla < 1e-11, "LibGDLA SOC thermal QSGW differs from LibRI reference");
+    if (rank == 0)
+        std::cout << "THERMAL_LIBGDLA_PARITY_PASS device=" << device
+                  << " scalar_qsgw_err=" << max_scalar_gdla
+                  << " soc_g0w0_err=" << max_soc_g0w0_gdla
+                  << " soc_qsgw_err=" << max_soc_qsgw_gdla << '\n';
+#endif
 }
 }  // namespace
 

@@ -1224,7 +1224,7 @@ void Chi0::build_impl(LibrpaParallelRouting routing, LibrpaMethod method, const 
     else if (method != LIBRPA_METHOD_AUTO && method != LIBRPA_METHOD_UNSET)
         method_error = "Unknown chi0_method";
     if (tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA &&
-        (!use_space_time || routing != LIBRPA_ROUTING_LIBRI))
+        (!use_space_time || !uses_libri_layout(routing)))
         method_error = "finite-temperature chi0 requires the LibRI space-time method";
     check_chi0_collective_error(comm_h, method_error);
 
@@ -3123,7 +3123,8 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         else global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
                     }
                 }
-                else if (batch_chi0 && gdla_periodic_rpa && qlist.size() < pbc.Rlist.size())
+                else if (batch_chi0 && gdla_periodic_rpa && spin_scale == 1.0 &&
+                         qlist.size() < pbc.Rlist.size())
                 {
                     profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
                     batched = chi0_q_batch::transform_spinor(

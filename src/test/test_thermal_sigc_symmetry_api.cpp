@@ -16,7 +16,8 @@ using namespace librpa_int;
 using Z = std::complex<double>;
 
 std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = false,
-                  bool irreducible_outputs = false)
+                  bool irreducible_outputs = false,
+                  LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -115,7 +116,7 @@ std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = fal
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
     opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -162,7 +163,8 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
                              bool symmetrize_hamiltonian = false,
                              const char* mixer = "none",
                              double mixing_beta = 1.0,
-                             int iterations = 2)
+                             int iterations = 2,
+                             LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -250,7 +252,7 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
     opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -319,7 +321,8 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
 //   H(k) = e0(k) I_4 + t(k) tau_x (x) I_2 + s(k) tau_z (x) (n_hat . sigma)
 // Verifies full-vs-reduced spinor real-space symmetry restore and magnetic-group QSGW.
 std::vector<Z> run_soc_g0w0(bool device, int symmetry_flags, bool ibz_input = false,
-                            bool irreducible_outputs = false)
+                            bool irreducible_outputs = false,
+                            LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -439,7 +442,7 @@ std::vector<Z> run_soc_g0w0(bool device, int symmetry_flags, bool ibz_input = fa
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
     opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -600,6 +603,26 @@ int main(int argc, char **argv)
                           << " max_state_error=" << sym_error << " mu=" << qsgw_pulay_sym[0]
                           << '\n';
             }
+#ifdef LIBRPA_USE_LIBGDLA
+            const auto qsgw_pulay_gdla = run_qsgw(device, 7, true, "live_eigenbasis", true,
+                                                  "pulay", 0.5, 3, LIBRPA_ROUTING_LIBGDLA);
+            if (rank == 0)
+            {
+                double gdla_err = 0.0;
+                if (qsgw_pulay_gdla.size() != qsgw_pulay_sym.size()) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < qsgw_pulay_sym.size(); ++i)
+                    {
+                        if (!std::isfinite(qsgw_pulay_gdla[i])) status = 1;
+                        gdla_err = std::max(gdla_err,
+                                            std::abs(qsgw_pulay_gdla[i] - qsgw_pulay_sym[i]));
+                    }
+                if (gdla_err > 1e-10) status = 1;
+                std::cout << "THERMAL_QSGW_IBZ_LIVE_SYM_PULAY_LIBGDLA device=" << device
+                          << " max_state_error=" << gdla_err << " mu=" << qsgw_pulay_gdla[0]
+                          << '\n';
+            }
+#endif
         }
         // SOC (n_spins=1, n_spinor=2) magnetic-group symmetry (I + antiunitary T) parity.
         {
@@ -655,6 +678,31 @@ int main(int argc, char **argv)
                           << " max_sigma_error=" << sig_err << " max_exx_error=" << exx_err
                           << " max_qp_error=" << qp_err << '\n';
             }
+#ifdef LIBRPA_USE_LIBGDLA
+            const auto soc_ibz_gdla = run_soc_g0w0(device, 7, true, true, LIBRPA_ROUTING_LIBGDLA);
+            if (rank == 0)
+            {
+                double sig_err = 0.0, exx_err = 0.0, qp_err = 0.0;
+                if (soc_ibz_gdla.size() != soc_ibz.size()) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < soc_ibz.size(); ++i)
+                    {
+                        if (!std::isfinite(soc_ibz_gdla[i].real()) ||
+                            !std::isfinite(soc_ibz_gdla[i].imag()))
+                            status = 1;
+                        if (i < 32)
+                            sig_err = std::max(sig_err, std::abs(soc_ibz_gdla[i] - soc_ibz[i]));
+                        else if (i < 40)
+                            exx_err = std::max(exx_err, std::abs(soc_ibz_gdla[i] - soc_ibz[i]));
+                        else
+                            qp_err = std::max(qp_err, std::abs(soc_ibz_gdla[i] - soc_ibz[i]));
+                    }
+                if (sig_err > 2e-12 || exx_err > 2e-12 || qp_err > 1e-10) status = 1;
+                std::cout << "THERMAL_SOC_SIGC_IBZ_LIBGDLA device=" << device
+                          << " max_sigma_error=" << sig_err << " max_exx_error=" << exx_err
+                          << " max_qp_error=" << qp_err << '\n';
+            }
+#endif
         }
     }
     catch (const std::exception &error)

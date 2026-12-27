@@ -519,17 +519,33 @@ void librpa_int::api::build_gw_sigma_for_task(
             if (opts.option_dielect_func == 4 ||
                 (!strict_2d && std::getenv("LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG")))
                 unsupported("use the screened-matrix route without unsupported diagnostics");
+            if (opts.parallel_routing != LIBRPA_ROUTING_AUTO &&
+                opts.parallel_routing != LIBRPA_ROUTING_LIBRI &&
+                opts.parallel_routing != LIBRPA_ROUTING_LIBGDLA)
+                unsupported("the thermal self-energy uses LibRI or LibGDLA routing");
+            if (opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+            {
+#ifndef LIBRPA_USE_LIBGDLA
+                unsupported("thermal LibGDLA contractions require LIBRPA_USE_LIBGDLA=ON");
+#endif
+            }
             if (opts.use_gpu == LIBRPA_SWITCH_ON)
             {
-#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)
-                unsupported("thermal GPU contractions require HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
+                if (opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+                {
+#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(LIBRPA_USE_LIBGDLA)
+                    unsupported("thermal LibGDLA GPU contractions require HIP, DDLA and LIBRPA_USE_LIBGDLA");
 #endif
+                }
+                else
+                {
+#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)
+                    unsupported("thermal GPU contractions require HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
+#endif
+                }
                 if (strict_2d || on_response || opts.read_sigc_mat_rf == LIBRPA_SWITCH_ON)
                     unsupported("thermal GPU execution requires a fresh 3D GW calculation without shared cRPA");
             }
-            if (opts.parallel_routing != LIBRPA_ROUTING_AUTO &&
-                opts.parallel_routing != LIBRPA_ROUTING_LIBRI)
-                unsupported("the thermal self-energy uses LibRI routing");
             validate_external_thermal_gw_grid_reference(*pds, *pds->external_thermal_gw_grid);
         }
         catch (const std::exception &error)
@@ -879,7 +895,7 @@ void librpa_int::api::build_gw_sigma_for_task(
             Wc_freq_q.clear();
             auto sigma = pds->p_g0w0->build_thermal_spacetime(
                 pds->basis_aux, pds->cs_data, std::move(signed_wc), pds->desc_abf, transform,
-                opts.use_gpu == LIBRPA_SWITCH_ON);
+                opts.use_gpu == LIBRPA_SWITCH_ON, routing);
             pds->p_g0w0->set_thermal_sigc(std::move(sigma));
         }
         catch (...)

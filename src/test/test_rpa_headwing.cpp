@@ -7438,23 +7438,38 @@ void test_full_bz_wing_fast_path_matches_reference(const BlacsCtxtHandler &blacs
         return cs;
     };
 
-    const auto run_case = [&](int n_spin, int n_spinor, bool root_only_cs)
+    const auto run_case = [&](int n_spin, int n_spinor, bool root_only_cs, bool finite_t)
     {
         const int n_bands = n_aos * n_spinor;
+        const std::vector<double> case_freqs =
+            finite_t ? std::vector<double>{0.0, 0.08, 0.45, 1.35} : frequencies;
         MeanField mf(n_spin, nk, n_bands, n_aos, n_spinor);
         librpa_int::velocity_matrix_t velocity;
         librpa_int::initialize_velocity_matrix(velocity, n_spin, nk, n_bands);
+        constexpr double kbt_ha = 0.15;
+        constexpr double mu_ha = 0.0;
+        const double max_occ = (n_spin == 1 && n_spinor == 1) ? 2.0 : 1.0;
+        if (finite_t)
+        {
+            mf.get_efermi() = mu_ha;
+            mf.set_fermi_dirac_reference(
+                librpa_int::make_fermi_dirac_reference(kbt_ha, mu_ha, max_occ, 1.0e-12));
+        }
         for (int is = 0; is != n_spin; ++is)
         {
             for (int ik = 0; ik != nk; ++ik)
             {
                 for (int ib = 0; ib != n_bands; ++ib)
                 {
-                    mf.get_eigenvals()[is](ik, ib) =
-                        -0.65 + 0.42 * ib + 0.09 * ik + 0.13 * is;
-                    // Fractional occupations test non-binary (f_m - f_n) handling.
-                    const double occ = ib == 0 ? 1.0 : (ib == 1 ? 0.35 : 0.0);
-                    mf.get_weight()[is](ik, ib) = (n_spin == 1 && n_spinor == 1 ? 2.0 : 1.0) * occ / nk;
+                    double eig = -0.65 + 0.42 * ib + 0.09 * ik + 0.13 * is;
+                    // For finite-T cases, create a metallic degenerate doublet across E_F
+                    // to exercise interband, dynamic intraband (off-diagonal v), and static intraband wings.
+                    if (finite_t && (ib == 1 || ib == 2)) eig = 0.04 * ik - 0.05 + 0.03 * is;
+                    mf.get_eigenvals()[is](ik, ib) = eig;
+                    const double occ =
+                        finite_t ? (1.0 / (1.0 + std::exp((eig - mu_ha) / kbt_ha)))
+                                 : (ib == 0 ? 1.0 : (ib == 1 ? 0.35 : 0.0));
+                    mf.get_weight()[is](ik, ib) = max_occ * occ / nk;
                 }
                 for (int sp = 0; sp != n_spinor; ++sp)
                 {
@@ -7489,27 +7504,34 @@ void test_full_bz_wing_fast_path_matches_reference(const BlacsCtxtHandler &blacs
         }
         const auto cs = make_cs(root_only_cs);
 
+        struct WingResult
+        {
+            std::vector<Matz> wing;
+            std::vector<std::complex<double>> static_wing;
+        };
         auto eval_wing = [&](const char *env_val)
         {
             ScopedFastWingEnv guard(env_val);
-            diele_func df(mf, velocity, pbc.kfrac_list, basis_wfc, basis_abf, frequencies,
+            diele_func df(mf, velocity, pbc.kfrac_list, basis_wfc, basis_abf, case_freqs,
                           n_aos, n_bands, n_spin, n_abf, pbc,
                           librpa_int::global::mpi_comm_global_h, blacs_h);
             df.use_soc = (n_spinor == 2);
             df.configure_strict_2d_coulomb_head(true, librpa_int::TWO_PI);
             df.init(0.0, empty_vq);
             df.cal_wing(cs, 0.0, empty_vq);
-            return df.get_wing_auxiliary();
+            return WingResult{df.get_wing_auxiliary(), df.get_static_intraband_chi0v_wing_mu()};
         };
 
-        const auto wing_ref = eval_wing("0");
-        const auto wing_fast = eval_wing("1");
-        require_condition(wing_ref.size() == frequencies.size() &&
-                              wing_fast.size() == frequencies.size(),
+        const auto res_ref = eval_wing("0");
+        const auto res_fast = eval_wing("1");
+        const auto &wing_ref = res_ref.wing;
+        const auto &wing_fast = res_fast.wing;
+        require_condition(wing_ref.size() == case_freqs.size() &&
+                              wing_fast.size() == case_freqs.size(),
                           "Unexpected wing_auxiliary frequency count");
         double max_diff = 0.0;
         double max_val = 0.0;
-        for (std::size_t f = 0; f != frequencies.size(); ++f)
+        for (std::size_t f = 0; f != case_freqs.size(); ++f)
         {
             require_condition(wing_ref[f].nr() == n_abf && wing_ref[f].nc() == 3 &&
                                   wing_fast[f].nr() == n_abf && wing_fast[f].nc() == 3,
@@ -7524,14 +7546,37 @@ void test_full_bz_wing_fast_path_matches_reference(const BlacsCtxtHandler &blacs
         }
         require_condition(max_val > 1e-3, "Expected non-trivial full-BZ wing reference magnitude");
         require_double_close(max_diff, 0.0, 1e-13);
+
+        double max_static_diff = 0.0;
+        double max_static_val = 0.0;
+        if (finite_t)
+        {
+            require_condition(static_cast<int>(res_ref.static_wing.size()) == n_abf &&
+                                  static_cast<int>(res_fast.static_wing.size()) == n_abf,
+                              "Unexpected static intraband wing size");
+            for (int mu = 0; mu != n_abf; ++mu)
+            {
+                max_static_val = std::max(max_static_val, std::abs(res_ref.static_wing[mu]));
+                max_static_diff = std::max(
+                    max_static_diff,
+                    std::abs(res_fast.static_wing[mu] - res_ref.static_wing[mu]));
+            }
+            require_condition(max_static_val > 1e-3,
+                              "Expected non-trivial static intraband wing magnitude");
+            require_double_close(max_static_diff, 0.0, 1e-13);
+        }
         if (blacs_h.myid == 0)
             std::cout << "FAST_FULL_BZ_WING_PASS n_spin=" << n_spin << " n_spinor=" << n_spinor
-                      << " root_only_cs=" << root_only_cs
-                      << " max_val=" << max_val << " max_diff=" << max_diff << '\n';
+                      << " root_only_cs=" << root_only_cs << " finite_t=" << finite_t
+                      << " max_val=" << max_val << " max_diff=" << max_diff
+                      << " max_static_val=" << max_static_val
+                      << " max_static_diff=" << max_static_diff << '\n';
     };
 
-    run_case(2, 1, false);
-    run_case(1, 2, true);
+    run_case(2, 1, false, false);
+    run_case(1, 2, true, false);
+    run_case(2, 1, false, true);
+    run_case(1, 2, false, true);
 }
 #endif
 
