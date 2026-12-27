@@ -481,6 +481,149 @@ void check_grouped_stream_even_and_asymmetric(const MpiCommHandler& comm)
         for (int c : seen) require(c == 1, "asymmetric grouped stream missed a tau index");
         require(input.empty(), "asymmetric grouped stream retained consumed q-space input");
     }
+    // Case 3: mixed-scale non-even Wc (-1e12 at q0, -1 +/- 0.25i at q1) must NOT false-fold.
+    {
+        const auto pbc2 = make_pbc(2, 1, 1);
+        const double beta = 2.7;
+        const auto transform = ThermalGWTransform::from_quadrature(
+            beta, {0.35, 1.35, 2.35}, {0.9, 0.9, 0.9}, {-1, 0, 1}, {0, -1});
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        WcFrequency wc;
+        const auto q0 = pbc2.klist_full.at(0);
+        const auto q1 = pbc2.klist_full.at(1);
+        for (double f : freqs)
+        {
+            Matz m0(1, 1, COL), m1(1, 1, COL);
+            m0(0, 0) = Complex(-1.0e12, 0.0);
+            m1(0, 0) = f == 0.0 ? Complex(-1.0, 0.0)
+                                : Complex(-1.0, f > 0.0 ? 0.25 : -0.25);
+            wc[f].emplace(q0, std::move(m0));
+            wc[f].emplace(q1, std::move(m1));
+        }
+        const auto ref = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc2, transform);
+        auto input = wc;
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc2, transform, pbc2.Rlist,
+            [&](const std::vector<std::size_t>& grp, bool,
+                std::map<Vector3_Order<int>, Matz>&& slice)
+            {
+                ++groups_seen;
+                for (const std::size_t idx : grp)
+                {
+                    const auto& expected = ref.at(transform.get_times()[idx]);
+                    for (const auto& [r, mat] : slice)
+                        for (std::size_t k = 0; k < mat.size(); ++k)
+                        {
+                            const auto actual = mat.ptr()[k];
+                            const auto exp = expected.at(r).ptr()[k];
+                            // False-folding errs by O(0.5) while 1e12 transform-order FP noise is ~1e-4.
+                            require(std::abs(actual - exp) < 1e-2,
+                                    "mixed-scale non-even grouped stream drifted from reference");
+                        }
+                }
+            },
+            false);
+        require(groups_seen == transform.get_times().size(),
+                "mixed-scale non-even Wc was falsely even-folded");
+    }
+    // Case 4: large-amplitude sample with near-identical time rows differing by 9e-14 must NOT merge.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 4.0;
+        const auto transform = ThermalGWTransform::from_quadrature(
+            beta, {1.0, 3.0 + 9.0e-14}, {2.0, 2.0}, {-1, 0, 1}, {0, -1});
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        WcFrequency wc;
+        for (double f : freqs)
+        {
+            Matz m(1, 1, COL);
+            m(0, 0) = Complex(1.0e12, 0.0);
+            wc[f].emplace(pbc1.klist_full.front(), std::move(m));
+        }
+        const auto ref = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc1, transform);
+        auto input = wc;
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>& grp, bool,
+                std::map<Vector3_Order<int>, Matz>&& slice)
+            {
+                ++groups_seen;
+                for (const std::size_t idx : grp)
+                {
+                    const auto& expected = ref.at(transform.get_times()[idx]);
+                    for (const auto& [r, mat] : slice)
+                        for (std::size_t k = 0; k < mat.size(); ++k)
+                            require(std::abs(mat.ptr()[k] - expected.at(r).ptr()[k]) < 1e-3,
+                                    "large-sample near-identical time rows lost accuracy");
+                }
+            },
+            false);
+        require(groups_seen == 2,
+                "near-identical time rows with 1e12 sample amplitude were falsely merged");
+    }
+    // Case 5: empty null-backed Matz() on zero-owner ranks + kChunk boundary sizes (0,1023,1024,1025).
+    {
+        const auto pbc2 = make_pbc(2, 1, 1);
+        const auto transform = make_transform();
+        for (const bool all_empty : {true, false})
+        {
+            const int r_loc = (all_empty || (comm.nprocs > 1 && comm.myid == comm.nprocs - 1)) ? 0 : 2;
+            const int c_loc = r_loc == 0 ? 0 : 3;
+            auto wc = make_samples(pbc2, transform, comm.myid, r_loc, c_loc, ROW, true);
+            if (r_loc == 0)
+                for (auto& [f, qmap] : wc)
+                    for (auto& [q, m] : qmap) m = Matz();
+            const auto ref = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc2, transform);
+            auto input = wc;
+            std::vector<int> seen(transform.get_times().size(), 0);
+            thermal_Wc_freq_q_to_tau_R_stream_grouped(
+                comm, input, pbc2, transform, pbc2.Rlist,
+                [&](const std::vector<std::size_t>& grp, bool,
+                    std::map<Vector3_Order<int>, Matz>&& slice)
+                {
+                    for (const std::size_t idx : grp)
+                    {
+                        seen.at(idx) += 1;
+                        const auto& expected = ref.at(transform.get_times()[idx]);
+                        require(slice.size() == expected.size(),
+                                "empty-rank grouped stream changed R count");
+                        for (const auto& [r, mat] : slice)
+                        {
+                            const auto& exp = expected.at(r);
+                            require(mat.nr() == exp.nr() && mat.nc() == exp.nc(),
+                                    "empty-rank grouped stream changed matrix shape");
+                            for (std::size_t k = 0; k < mat.size(); ++k)
+                                close(mat.ptr()[k], exp.ptr()[k]);
+                        }
+                    }
+                },
+                false);
+            for (int c : seen) require(c == 1, "empty-rank grouped stream missed a tau index");
+        }
+        for (const int ncols : {0, 1023, 1024, 1025})
+        {
+            const int nrows = ncols == 0 ? 0 : 1;
+            auto wc = make_samples(pbc2, transform, comm.myid, nrows, ncols, COL, true);
+            const auto ref = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc2, transform);
+            auto input = wc;
+            thermal_Wc_freq_q_to_tau_R_stream_grouped(
+                comm, input, pbc2, transform, pbc2.Rlist,
+                [&](const std::vector<std::size_t>& grp, bool,
+                    std::map<Vector3_Order<int>, Matz>&& slice)
+                {
+                    for (const std::size_t idx : grp)
+                    {
+                        const auto& expected = ref.at(transform.get_times()[idx]);
+                        for (const auto& [r, mat] : slice)
+                            for (std::size_t k = 0; k < mat.size(); ++k)
+                                close(mat.ptr()[k], expected.at(r).ptr()[k]);
+                    }
+                },
+                false);
+        }
+    }
 }
 
 void check_unfolded_rlist_preserves_bvk_values(const MpiCommHandler& comm)

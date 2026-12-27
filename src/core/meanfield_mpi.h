@@ -215,4 +215,18 @@ get_symmetry_restored_gf_real_imagtimes_Rs_kblacs_para(
     const SymmetryContext &symmetry_context, const PeriodicBoundaryData &pbc,
     const AtomicBasis &atbasis_wfc, const std::vector<bool> &band_mask = {});
 
+// Certify collectively that scalar finite-temperature G(R, tau) is strictly real
+// across every R in pbc.Rlist and every tau in all_taus via exact k/-k degenerate
+// spectral-projector time-reversal pairing (zero sampled-tau false positives).
+bool thermal_gf_all_times_are_real(
+    const MpiCommHandler &comm_h,
+    const MeanField &mf,
+    const PeriodicBoundaryData &pbc,
+    const SymmetryContext &symmetry_context,
+    bool use_symmetry_context,
+    const AtomicBasis &atbasis_wfc,
+    const std::vector<Vector3_Order<double>> &kfrac_list,
+    const std::vector<double> &all_taus,
+    const std::vector<bool> &band_mask = {});
+
 }  // namespace librpa_int

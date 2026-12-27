@@ -324,7 +324,8 @@ struct Projection
 using ComplexBlocks = std::map<int, std::map<libri_types<int, int>::TAC, RI::Tensor<Z>>>;
 
 inline int complex_fourier(const Block &b, int size, const Matrix3 &lat, const Q *qs, int nq,
-                           int stride, Z *send, Z *work, int tile_size, DeviceProjection *gpu)
+                           int stride, Z *send, Z *work, int tile_size, DeviceProjection *gpu,
+                           double spin_scale = 1.0)
 {
     const int nr = static_cast<int>(b.cells.size());
     if (!nr)
@@ -336,7 +337,7 @@ inline int complex_fourier(const Block &b, int size, const Matrix3 &lat, const Q
         for (int r = 0; r < nr; ++r)
         {
             const double arg = qs[k] * (b.cells[r] * lat) * TWO_PI;
-            work[k * nr + r] = Z(std::cos(arg), std::sin(arg));
+            work[k * nr + r] = spin_scale * Z(std::cos(arg), std::sin(arg));
         }
     Z *panel = work + nq * nr, *ft = panel + nr * tile_size;
     int device_panels = 0;
@@ -365,7 +366,8 @@ inline bool transform_spinor(const ComplexBlocks &input, const std::vector<Q> &q
                              const std::vector<atpair_t> &pairs, const Matrix3 &lat,
                              const std::map<Q, ComplexMatrix> &u, const AtomicBasis &large,
                              const AtomicBasis &small, const BlacsCtxtHandler &grid,
-                             std::size_t limit, QBlocks &output, bool device)
+                             std::size_t limit, QBlocks &output, bool device,
+                             double spin_scale = 1.0)
 {
     Projection plan(large, small, grid, false);
     // At most 16 MiB of host scratch, charged against the q batch limit.
@@ -408,7 +410,7 @@ inline bool transform_spinor(const ComplexBlocks &input, const std::vector<Q> &q
                     device_panels += complex_fourier(
                         b, large[b.i] * large[b.j], lat, qs.data() + begin, count,
                         plan.input.size[plan.rank], send + b.input_offset, work.data(),
-                        tile_size, plan.gpu.get());
+                        tile_size, plan.gpu.get(), spin_scale);
         });
     };
     plan.project_response(qs, output, pack);

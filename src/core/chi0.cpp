@@ -1472,6 +1472,69 @@ void Chi0::free_gf_Rt()
 }
 
 
+static bool broadcast_env_not_zero(const MpiCommHandler &comm_h, const char *name)
+{
+    int enabled = 1;
+    if (comm_h.is_root())
+    {
+        const char *val = std::getenv(name);
+        if (val && std::string_view(val) == "0") enabled = 0;
+    }
+    MPI_Bcast(&enabled, 1, MPI_INT, 0, comm_h.comm);
+    return enabled != 0;
+}
+
+// Deterministic, mutually-closest KMS pairing for tau + tau' == beta.
+// Distinct mirror pairs (it < jt) are always matched before self-pairing a midpoint
+// so near-midpoint symmetric pairs (beta/2 - eps, beta/2 + eps) pair cleanly with
+// each other rather than self-pairing.
+static std::size_t build_thermal_kms_pairs(const std::vector<double> &times, const double beta,
+                                           std::vector<int> &kms_mirror,
+                                           std::vector<char> &kms_skip)
+{
+    const std::size_t ntau = times.size();
+    kms_mirror.assign(ntau, -1);
+    kms_skip.assign(ntau, 0);
+    const double beta_tol = 1.0e-12 * std::max(1.0, beta);
+    std::vector<int> best_distinct(ntau, -1);
+    for (std::size_t it = 0; it < ntau; ++it)
+    {
+        int best_jt = -1;
+        double best_err = beta_tol;
+        int match_count = 0;
+        for (std::size_t jt = 0; jt < ntau; ++jt)
+        {
+            if (jt == it) continue;
+            const double err = std::abs(times[it] + times[jt] - beta);
+            if (err <= beta_tol)
+            {
+                ++match_count;
+                if (best_jt < 0 || err < best_err)
+                {
+                    best_jt = static_cast<int>(jt);
+                    best_err = err;
+                }
+            }
+        }
+        // Only accept an unambiguous mirror partner (reject near-coincident duplicate targets).
+        if (match_count == 1) best_distinct[it] = best_jt;
+    }
+    std::size_t n_eval = 0;
+    for (std::size_t it = 0; it < ntau; ++it)
+    {
+        if (kms_skip[it]) continue;
+        ++n_eval;
+        const int jt = best_distinct[it];
+        if (jt > static_cast<int>(it) && !kms_skip[static_cast<std::size_t>(jt)] &&
+            best_distinct[static_cast<std::size_t>(jt)] == static_cast<int>(it))
+        {
+            kms_mirror[it] = jt;
+            kms_skip[static_cast<std::size_t>(jt)] = 1;
+        }
+    }
+    return n_eval;
+}
+
 void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                                    const Cs_LRI &Cs,
                                    const vector<atpair_t> &atpairs_ABF,
@@ -1484,11 +1547,9 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
     bool use_complex_tensor = mf.get_n_spinor() > 1 || finite_temperature;
     if (finite_temperature && mf.get_n_spinor() == 1 && uses_libri_layout(routing))
     {
-        const char *real_env = std::getenv("LIBRPA_THERMAL_REAL_TENSOR");
-        const char *kms_env = std::getenv("LIBRPA_THERMAL_KMS_FOLD");
         const bool env_allows_real =
-            !(real_env && std::string_view(real_env) == "0") &&
-            !(kms_env && std::string_view(kms_env) == "0");
+            broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_REAL_TENSOR") &&
+            broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_KMS_FOLD");
         const auto &fd = mf.get_fermi_dirac_reference();
         if (env_allows_real && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0 &&
             !this->is_mf_eigvec_k_distributed_ && this->band_selection_.empty() &&
@@ -1499,20 +1560,16 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
             const auto &times = tfg.get_time_nodes();
             const std::size_t ntau = times.size();
             const std::size_t nfreq = tfg.get_n_grids();
-            const double beta_tol = 1.0e-10 * std::max(1.0, beta);
+            const double beta_tol = 1.0e-12 * std::max(1.0, beta);
+            std::vector<int> kms_mirror;
+            std::vector<char> kms_skip;
+            (void)build_thermal_kms_pairs(times, beta, kms_mirror, kms_skip);
             bool grid_supports_real_kms = true;
             for (std::size_t it = 0; it < ntau && grid_supports_real_kms; ++it)
             {
-                std::size_t partner = ntau;
-                for (std::size_t jt = 0; jt < ntau; ++jt)
-                {
-                    if (std::abs(times[it] + times[jt] - beta) <= beta_tol)
-                    {
-                        partner = jt;
-                        break;
-                    }
-                }
-                if (partner == ntau)
+                if (kms_skip[it]) continue;
+                const int partner = kms_mirror[it];
+                if (partner < 0 && std::abs(2.0 * times[it] - beta) > beta_tol)
                 {
                     grid_supports_real_kms = false;
                     break;
@@ -1520,7 +1577,7 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                 for (std::size_t ifreq = 0; ifreq < nfreq; ++ifreq)
                 {
                     const auto f1 = tfg.get_time_to_frequency_factor(ifreq, it);
-                    if (partner == it)
+                    if (partner < 0)
                     {
                         if (std::abs(f1.imag()) > 1.0e-12 * std::max(1.0, std::abs(f1)))
                         {
@@ -1530,7 +1587,8 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                     }
                     else
                     {
-                        const auto f2 = tfg.get_time_to_frequency_factor(ifreq, partner);
+                        const auto f2 = tfg.get_time_to_frequency_factor(
+                            ifreq, static_cast<std::size_t>(partner));
                         const double scale = std::max(1.0, std::abs(f1) + std::abs(f2));
                         if (std::abs((f1 + f2).imag()) > 1.0e-12 * scale)
                         {
@@ -1542,39 +1600,22 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
             }
             if (grid_supports_real_kms)
             {
-                std::vector<double> probe_taus{times.front(), -times.front()};
-                if (ntau > 1)
+                std::vector<double> all_taus;
+                all_taus.reserve(2 * ntau);
+                for (const double t : times)
                 {
-                    const double tmid = times[ntau / 2];
-                    if (std::abs(tmid - times.front()) > 1.0e-12)
-                    {
-                        probe_taus.push_back(tmid);
-                        probe_taus.push_back(-tmid);
-                    }
+                    all_taus.push_back(t);
+                    all_taus.push_back(-t);
                 }
-                std::vector<Vector3_Order<int>> my_Rs;
-                for (std::size_t i = static_cast<std::size_t>(comm_h.myid); i < pbc.Rlist.size();
-                     i += static_cast<std::size_t>(comm_h.nprocs))
-                    my_Rs.push_back(pbc.Rlist[i]);
-                double gf_stats[2] = {0.0, 0.0};
-                if (!my_Rs.empty())
+                const bool use_gf_symmetry =
+                    this->use_symmetry_context && !this->qstar_only_symmetry &&
+                    symmetry_allows_gf_reuse(mf, symmetry_context, pbc.kfrac_list);
+                if (thermal_gf_all_times_are_real(comm_h, mf, pbc, symmetry_context,
+                                                  use_gf_symmetry, atbasis_wfc, pbc.kfrac_list,
+                                                  all_taus, this->band_mask))
                 {
-                    for (int isp = 0; isp < mf.get_n_spins(); ++isp)
-                    {
-                        const auto probe = mf.get_gf_cplx_imagtimes_Rs(
-                            isp, 0, 0, pbc.kfrac_list, probe_taus, my_Rs, this->band_mask);
-                        for (const auto &[t_key, rmap] : probe)
-                            for (const auto &[r_key, mat] : rmap)
-                                for (int idx = 0; idx < mat.size; ++idx)
-                                {
-                                    gf_stats[0] = std::max(gf_stats[0], std::abs(mat.c[idx].imag()));
-                                    gf_stats[1] = std::max(gf_stats[1], std::abs(mat.c[idx]));
-                                }
-                    }
-                }
-                MPI_Allreduce(MPI_IN_PLACE, gf_stats, 2, MPI_DOUBLE, MPI_MAX, comm_h.comm);
-                if (gf_stats[0] <= 1.0e-12 * std::max(1.0, gf_stats[1]))
                     use_complex_tensor = false;
+                }
             }
         }
     }
@@ -2844,30 +2885,14 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     std::size_t n_tau_eval = n_tau_total;
     if (finite_temperature)
     {
-        const char *kms_env = std::getenv("LIBRPA_THERMAL_KMS_FOLD");
         const bool allow_kms_fold =
-            !(kms_env && std::string_view(kms_env) == "0") && this->band_selection_.empty();
+            broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_KMS_FOLD") &&
+            this->band_selection_.empty();
         const auto &fd = mf.get_fermi_dirac_reference();
         if (allow_kms_fold && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0)
         {
             const double beta = 1.0 / fd.kbt_ha;
-            const double beta_tol = 1.0e-10 * std::max(1.0, beta);
-            const auto &times = tfg.get_time_nodes();
-            n_tau_eval = 0;
-            for (std::size_t it = 0; it < n_tau_total; ++it)
-            {
-                if (kms_skip[it]) continue;
-                ++n_tau_eval;
-                for (std::size_t jt = it + 1; jt < n_tau_total; ++jt)
-                {
-                    if (!kms_skip[jt] && std::abs(times[it] + times[jt] - beta) <= beta_tol)
-                    {
-                        kms_mirror[it] = static_cast<int>(jt);
-                        kms_skip[jt] = 1;
-                        break;
-                    }
-                }
-            }
+            n_tau_eval = build_thermal_kms_pairs(tfg.get_time_nodes(), beta, kms_mirror, kms_skip);
         }
         printf_comm_root(
             comm_h,
@@ -3270,7 +3295,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         batched = chi0_q_batch::transform_spinor(
                             chi0s_IJR, qlist, atpairs_ABF, pbc.latvec, sinvS, abf_Cs,
                             atbasis_abf, blacs_ctxt_h, collect_max_bytes, chi0_tau_q[tau_target],
-                            device_batch);
+                            device_batch, spin_scale);
                         profiler.stop("chi0_q_batch");
                         if (batched && release_input) chi0s_IJR.clear();
                     }

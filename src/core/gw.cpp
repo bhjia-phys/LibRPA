@@ -2444,45 +2444,23 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
     ThermalSigcRspace result{
         transform.get_fermionic_grid(), {}, mf.get_fermi_dirac_reference().chemical_potential_ha};
 
-    // Runtime reality probe on G(R, tau) at particle and hole endpoints so real TR-symmetric
-    // scalar systems automatically use real double LibRI contractions (3-4x faster on GPU,
-    // 2x lower memory) while complex or broken-TR inputs stay on exact complex128 contractions.
-    const char *real_env = std::getenv("LIBRPA_THERMAL_REAL_TENSOR");
-    const bool allow_real_tensor = !(real_env && std::string_view(real_env) == "0");
-    bool gf_is_real = false;
-    if (allow_real_tensor && !times.empty())
+    // Certify collectively across all ranks whether scalar G(R, tau) is strictly real
+    // for every tau in times via exact k/-k degenerate spectral-projector TR pairing
+    // (zero sampled-tau false positives). Broadcast the env toggle from rank 0 so rank-local
+    // overrides can never diverge across MPI collectives.
+    int allow_real_flag = 1;
+    if (comm_h.is_root())
     {
-        std::vector<double> probe_taus{times.front()};
-        if (times.size() > 2 && std::abs(times[times.size() / 2] - times.front()) > 1.0e-12)
-            probe_taus.push_back(times[times.size() / 2]);
-        if (times.size() > 1 && std::abs(times.back() - times.front()) > 1.0e-12)
-            probe_taus.push_back(times.back());
-        double gf_stats[2] = {0.0, 0.0};
-        using CplxTensorMap =
-            std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>;
-        for (int spin = 0; spin < mf.get_n_spins(); ++spin)
-        {
-            std::map<double, CplxTensorMap> gs_probe;
-            collective_check(
-                [&]
-                {
-                    build_gf_libri_kserial(mf, atbasis_wfc, spin, 0, 0, pbc, symmetry_context,
-                                           this->use_symmetry_context, pbc.kfrac_list, probe_taus,
-                                           ijrs, gs_probe);
-                });
-            for (const auto &[t_key, tmap] : gs_probe)
-                for (const auto &[i, jrmap] : tmap)
-                    for (const auto &[jr, tensor] : jrmap)
-                        if (tensor.data)
-                            for (const cplxdb val : *tensor.data)
-                            {
-                                gf_stats[0] = std::max(gf_stats[0], std::abs(val.imag()));
-                                gf_stats[1] = std::max(gf_stats[1], std::abs(val));
-                            }
-        }
-        MPI_Allreduce(MPI_IN_PLACE, gf_stats, 2, MPI_DOUBLE, MPI_MAX, comm_h.comm);
-        gf_is_real = (gf_stats[0] <= 1.0e-12 * std::max(1.0, gf_stats[1]));
+        const char *real_env = std::getenv("LIBRPA_THERMAL_REAL_TENSOR");
+        if (real_env && std::string_view(real_env) == "0") allow_real_flag = 0;
     }
+    MPI_Bcast(&allow_real_flag, 1, MPI_INT, 0, comm_h.comm);
+    const bool allow_real_tensor = (allow_real_flag != 0);
+    const bool gf_is_real =
+        allow_real_tensor &&
+        thermal_gf_all_times_are_real(comm_h, mf, pbc, symmetry_context,
+                                      this->use_symmetry_context, atbasis_wfc, pbc.kfrac_list,
+                                      times);
 
     std::optional<RI::GW<int, int, 3, double>> gw_real;
     std::optional<RI::GW<int, int, 3, cplxdb>> gw_cplx;

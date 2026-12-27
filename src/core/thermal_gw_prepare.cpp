@@ -157,29 +157,49 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
             unfolded_row[q] = std::move(unfolded);
         }
 
-        // Check Hermiticity on the compact input_q representatives (e.g. IBZ q-stars).
-        // Unitary symmetry restoration preserves Hermiticity, so Hermitian frequencies
-        // satisfy Wc(q, -iw) = Wc(q, +iw)^dagger = Wc(q, +iw) on the entire full BZ
-        // without running full-BZ ScaLAPACK pgeadd_f('C') collectives.
+        // Check Hermiticity per representative q-point so a large Hermitian block at one q
+        // can never mask a non-Hermitian block at another q. Unitary symmetry restoration
+        // preserves exact Hermiticity, so per-q Hermitian frequencies satisfy
+        // Wc(q, -iw) = Wc(q, +iw)^dagger = Wc(q, +iw) on the full BZ without running
+        // full-BZ ScaLAPACK pgeadd_f('C') collectives.
         bool freq_hermitian = false;
         if (frequency > 0)
         {
-            double local_stats[2] = {0.0, 0.0};
-            for (const auto &q : input_q)
+            std::vector<double> q_stats(2 * input_q.size(), 0.0);
+            for (std::size_t iq = 0; iq < input_q.size(); ++iq)
             {
-                const auto &value = unfolded_row.at(q);
+                const auto &value = unfolded_row.at(input_q[iq]);
                 auto adjoint = init_local_mat<cplxdb>(output_desc, MAJOR::COL);
                 ScalapackConnector::pgeadd_f('C', output_desc.m(), output_desc.n(), 1.0,
                                              value.ptr(), 1, 1, output_desc.desc, 0.0,
                                              adjoint.ptr(), 1, 1, output_desc.desc);
-                for (std::size_t i = 0; i < value.size(); ++i)
+                double q_diff = 0.0;
+                double q_amp = 0.0;
+                if (value.size() > 0)
                 {
-                    local_stats[0] = std::max(local_stats[0], std::abs(adjoint.ptr()[i] - value.ptr()[i]));
-                    local_stats[1] = std::max(local_stats[1], std::abs(value.ptr()[i]));
+                    const cplxdb *v_ptr = value.ptr();
+                    const cplxdb *a_ptr = adjoint.ptr();
+                    for (std::size_t i = 0; i < value.size(); ++i)
+                    {
+                        q_diff = std::max(q_diff, std::abs(a_ptr[i] - v_ptr[i]));
+                        q_amp = std::max(q_amp, std::abs(v_ptr[i]));
+                    }
+                }
+                q_stats[2 * iq] = q_diff;
+                q_stats[2 * iq + 1] = q_amp;
+            }
+            if (!q_stats.empty())
+                MPI_Allreduce(MPI_IN_PLACE, q_stats.data(), static_cast<int>(q_stats.size()),
+                              MPI_DOUBLE, MPI_MAX, comm_h.comm);
+            freq_hermitian = true;
+            for (std::size_t iq = 0; iq < input_q.size(); ++iq)
+            {
+                if (q_stats[2 * iq] > 1.0e-12 * q_stats[2 * iq + 1] + 1.0e-15)
+                {
+                    freq_hermitian = false;
+                    break;
                 }
             }
-            MPI_Allreduce(MPI_IN_PLACE, local_stats, 2, MPI_DOUBLE, MPI_MAX, comm_h.comm);
-            freq_hermitian = (local_stats[0] <= 1.0e-12 * std::max(1.0, local_stats[1]));
         }
 
         if (restore_q)

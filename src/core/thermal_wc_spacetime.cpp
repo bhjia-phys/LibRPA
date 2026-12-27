@@ -512,11 +512,15 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     bool use_even_folding = positive_even_only;
     if (!use_even_folding)
     {
-        bool all_paired = true;
-        double local_stats[2] = {0.0, 0.0};
+        std::vector<double> neg_freqs;
         for (double f : frequencies)
+            if (f < 0.0) neg_freqs.push_back(f);
+        bool all_paired = true;
+        const std::size_t n_q = pbc.klist_full.size();
+        std::vector<double> pair_stats(2 * neg_freqs.size() * n_q, 0.0);
+        for (std::size_t if_neg = 0; if_neg < neg_freqs.size(); ++if_neg)
         {
-            if (f >= 0.0) continue;
+            const double f = neg_freqs[if_neg];
             auto it_neg = find_freq_key(Wc_freq_q, f);
             auto it_pos = find_freq_key(Wc_freq_q, -f);
             if (it_neg == Wc_freq_q.end() || it_pos == Wc_freq_q.end())
@@ -524,23 +528,44 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
                 all_paired = false;
                 break;
             }
-            for (const auto& q : pbc.klist_full)
+            if (matrix_size == 0) continue;
+            for (std::size_t iq = 0; iq < n_q; ++iq)
             {
+                const auto& q = pbc.klist_full[iq];
                 const auto& m_neg = it_neg->second.at(q);
                 const auto& m_pos = it_pos->second.at(q);
                 const cplxdb* p_neg = m_neg.ptr();
                 const cplxdb* p_pos = m_pos.ptr();
+                double blk_diff = 0.0;
+                double blk_amp = 0.0;
                 for (std::size_t idx = 0; idx < matrix_size; ++idx)
                 {
-                    local_stats[0] = std::max(local_stats[0], std::abs(p_neg[idx] - p_pos[idx]));
-                    local_stats[1] = std::max(local_stats[1], std::abs(p_pos[idx]));
+                    blk_diff = std::max(blk_diff, std::abs(p_neg[idx] - p_pos[idx]));
+                    blk_amp = std::max(blk_amp, std::abs(p_pos[idx]));
                 }
+                const std::size_t slot = 2 * (if_neg * n_q + iq);
+                pair_stats[slot] = blk_diff;
+                pair_stats[slot + 1] = blk_amp;
             }
         }
         int paired_flag = all_paired ? 1 : 0;
         comm_h.allreduce(MPI_IN_PLACE, &paired_flag, 1, MPI_MIN);
-        comm_h.allreduce(MPI_IN_PLACE, local_stats, 2, MPI_MAX);
-        if (paired_flag && local_stats[0] <= 1.0e-13 * std::max(1.0, local_stats[1]))
+        if (paired_flag && !pair_stats.empty())
+            comm_h.allreduce(MPI_IN_PLACE, pair_stats.data(),
+                             static_cast<int>(pair_stats.size()), MPI_MAX);
+        bool all_even = (paired_flag != 0);
+        if (all_even)
+        {
+            for (std::size_t slot = 0; slot < pair_stats.size(); slot += 2)
+            {
+                if (pair_stats[slot] > 1.0e-13 * pair_stats[slot + 1] + 1.0e-15)
+                {
+                    all_even = false;
+                    break;
+                }
+            }
+        }
+        if (all_even)
         {
             use_even_folding = true;
             for (auto it = Wc_freq_q.begin(); it != Wc_freq_q.end();)
@@ -616,16 +641,25 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
                 "Thermal Wc q->R Gamma treatment: isolated static Gamma-cell average\n");
         const auto spatial_batch =
             choose_spatial_batch(qlist.size(), rlist.size(), 1, 1, matrix_size);
-        // Keep per-thread work tiles compact (~1 MiB) for OpenMP q->R parallelization.
+        // Keep per-thread work tiles compact (~1 MiB) for OpenMP q->R parallelization,
+        // and stream spatial phase slabs if total phase storage would exceed 64 MiB/rank.
         const std::size_t tile_elements = std::max<std::size_t>(
             1, std::min<std::size_t>(
                    spatial_batch.elements,
                    (1024ULL * 1024ULL / sizeof(cplxdb)) /
                        std::max<std::size_t>(1, qlist.size() + spatial_batch.r_count)));
+        const bool cache_all_phases =
+            (rlist.size() <= (64ULL << 20) / std::max<std::size_t>(1, qlist.size() * sizeof(cplxdb)));
+        struct RSlab
+        {
+            std::size_t r_offset;
+            std::size_t r_count;
+        };
+        std::vector<RSlab> r_slabs;
         std::vector<ComplexMatrix> phase_batches;
         struct Q2RTile
         {
-            std::size_t phase_idx;
+            std::size_t slab_idx;
             std::size_t r_offset;
             std::size_t r_count;
             std::size_t offset;
@@ -637,15 +671,17 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
         {
             const auto r_count = std::min(spatial_batch.r_count, rlist.size() - r_offset);
             validate_dense_dimensions(r_count, qlist.size());
-            const std::size_t pidx = phase_batches.size();
-            phase_batches.emplace_back(
-                build_spatial_phases(pbc, rlist, r_offset, r_count, use_tetra));
+            const std::size_t sidx = r_slabs.size();
+            r_slabs.push_back({r_offset, r_count});
+            if (cache_all_phases && matrix_size > 0)
+                phase_batches.emplace_back(
+                    build_spatial_phases(pbc, rlist, r_offset, r_count, use_tetra));
             for (std::size_t offset = 0; offset < matrix_size; offset += tile_elements)
             {
                 const auto count = std::min(tile_elements, matrix_size - offset);
                 validate_dense_dimensions(qlist.size(), count);
                 validate_dense_dimensions(r_count, count);
-                q2r_tiles.push_back({pidx, r_offset, r_count, offset, count});
+                q2r_tiles.push_back({sidx, r_offset, r_count, offset, count});
             }
         }
         std::vector<const cplxdb*> q_ptrs(qlist.size(), nullptr);
@@ -659,27 +695,65 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
             for (std::size_t ir = 0; ir < rlist.size(); ++ir)
             {
                 auto inserted = rmap.emplace(rlist[ir], Matz(rows, columns, major)).first;
-                r_ptrs[ir] = inserted->second.ptr();
+                r_ptrs[ir] = matrix_size > 0 ? inserted->second.ptr() : nullptr;
             }
-            for (std::size_t q = 0; q < qlist.size(); ++q)
-                q_ptrs[q] = qmap.at(qlist[q]).ptr();
-
-            const std::size_t n_tiles = q2r_tiles.size();
-#pragma omp parallel for schedule(dynamic)
-            for (std::size_t itile = 0; itile < n_tiles; ++itile)
+            if (matrix_size > 0)
             {
-                const auto& tile = q2r_tiles[itile];
-                const auto& phases = phase_batches[tile.phase_idx];
-                ComplexMatrix qpack(static_cast<int>(qlist.size()), static_cast<int>(tile.count));
                 for (std::size_t q = 0; q < qlist.size(); ++q)
-                    std::copy_n(q_ptrs[q] + tile.offset, tile.count, qpack.c + q * tile.count);
-                auto spatial = phases * qpack;
-                if (isolate_gamma)
-                    isolate_static_gamma_cell_average(phases, qpack, spatial, pbc, rlist,
-                                                      tile.r_offset, gamma_index, frequency);
-                for (std::size_t ir = 0; ir < tile.r_count; ++ir)
-                    std::copy_n(spatial.c + ir * tile.count, tile.count,
-                                r_ptrs[tile.r_offset + ir] + tile.offset);
+                    q_ptrs[q] = qmap.at(qlist[q]).ptr();
+
+                if (cache_all_phases)
+                {
+                    const std::size_t n_tiles = q2r_tiles.size();
+#pragma omp parallel for schedule(dynamic)
+                    for (std::size_t itile = 0; itile < n_tiles; ++itile)
+                    {
+                        const auto& tile = q2r_tiles[itile];
+                        const auto& phases = phase_batches[tile.slab_idx];
+                        ComplexMatrix qpack(static_cast<int>(qlist.size()),
+                                            static_cast<int>(tile.count));
+                        for (std::size_t q = 0; q < qlist.size(); ++q)
+                            std::copy_n(q_ptrs[q] + tile.offset, tile.count,
+                                        qpack.c + q * tile.count);
+                        auto spatial = phases * qpack;
+                        if (isolate_gamma)
+                            isolate_static_gamma_cell_average(phases, qpack, spatial, pbc, rlist,
+                                                              tile.r_offset, gamma_index,
+                                                              frequency);
+                        for (std::size_t ir = 0; ir < tile.r_count; ++ir)
+                            std::copy_n(spatial.c + ir * tile.count, tile.count,
+                                        r_ptrs[tile.r_offset + ir] + tile.offset);
+                    }
+                }
+                else
+                {
+                    for (std::size_t sidx = 0; sidx < r_slabs.size(); ++sidx)
+                    {
+                        const auto& slab = r_slabs[sidx];
+                        const auto phases = build_spatial_phases(pbc, rlist, slab.r_offset,
+                                                                 slab.r_count, use_tetra);
+                        const std::size_t n_elem_tiles =
+                            (matrix_size + tile_elements - 1) / tile_elements;
+#pragma omp parallel for schedule(dynamic)
+                        for (std::size_t et = 0; et < n_elem_tiles; ++et)
+                        {
+                            const std::size_t offset = et * tile_elements;
+                            const std::size_t count = std::min(tile_elements, matrix_size - offset);
+                            ComplexMatrix qpack(static_cast<int>(qlist.size()),
+                                                static_cast<int>(count));
+                            for (std::size_t q = 0; q < qlist.size(); ++q)
+                                std::copy_n(q_ptrs[q] + offset, count, qpack.c + q * count);
+                            auto spatial = phases * qpack;
+                            if (isolate_gamma)
+                                isolate_static_gamma_cell_average(phases, qpack, spatial, pbc,
+                                                                  rlist, slab.r_offset,
+                                                                  gamma_index, frequency);
+                            for (std::size_t ir = 0; ir < slab.r_count; ++ir)
+                                std::copy_n(spatial.c + ir * count, count,
+                                            r_ptrs[slab.r_offset + ir] + offset);
+                        }
+                    }
+                }
             }
             Wc_freq_q.erase(frequency_node);
         }
@@ -691,7 +765,8 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     collective_rethrow(comm_h, error);
 
     // Pre-index flat source pointers once before the time loop (zero std::map lookups per tau)
-    // and check collectively whether every emitted Wc(R, tau) slice is guaranteed strictly real.
+    // and collect per-frequency global max |Re|, |Im|, |abs| to certify realness and time-row
+    // equivalence directly on the transformed output amplitude.
     const std::size_t n_r = rlist.size();
     std::vector<const cplxdb*> freq_ptrs(n_unique * n_r, nullptr);
     for (std::size_t u = 0; u < n_unique; ++u)
@@ -700,40 +775,107 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
         if (it_f == frequency_r.end())
             throw std::logic_error("thermal Wc missing resident R-space frequency");
         const auto& rmap = it_f->second;
-        for (std::size_t ir = 0; ir < n_r; ++ir)
-            freq_ptrs[u * n_r + ir] = rmap.at(rlist[ir]).ptr();
+        if (matrix_size > 0)
+        {
+            for (std::size_t ir = 0; ir < n_r; ++ir)
+                freq_ptrs[u * n_r + ir] = rmap.at(rlist[ir]).ptr();
+        }
     }
 
-    double real_stats[2] = {0.0, 0.0};
+    // Per-frequency stats layout: [3*u + 0] = max|Re|, [3*u + 1] = max|Im|, [3*u + 2] = max|abs|.
+    std::vector<double> freq_stats(3 * n_unique, 0.0);
+    if (matrix_size > 0)
     {
-        double max_im = 0.0;
-        double max_ab = 0.0;
-        const std::size_t total_blocks = n_unique * n_r;
-#pragma omp parallel for schedule(static) reduction(max : max_im, max_ab)
-        for (std::size_t blk = 0; blk < total_blocks; ++blk)
+        for (std::size_t u = 0; u < n_unique; ++u)
         {
-            const cplxdb* p = freq_ptrs[blk];
-            for (std::size_t k = 0; k < matrix_size; ++k)
+            double max_re = 0.0;
+            double max_im = 0.0;
+            double max_ab = 0.0;
+#pragma omp parallel for schedule(static) reduction(max : max_re, max_im, max_ab)
+            for (std::size_t ir = 0; ir < n_r; ++ir)
             {
-                max_im = std::max(max_im, std::abs(p[k].imag()));
-                max_ab = std::max(max_ab, std::abs(p[k]));
+                const cplxdb* p = freq_ptrs[u * n_r + ir];
+                for (std::size_t k = 0; k < matrix_size; ++k)
+                {
+                    max_re = std::max(max_re, std::abs(p[k].real()));
+                    max_im = std::max(max_im, std::abs(p[k].imag()));
+                    max_ab = std::max(max_ab, std::abs(p[k]));
+                }
+            }
+            freq_stats[3 * u + 0] = max_re;
+            freq_stats[3 * u + 1] = max_im;
+            freq_stats[3 * u + 2] = max_ab;
+        }
+    }
+    if (!freq_stats.empty())
+        comm_h.allreduce(MPI_IN_PLACE, freq_stats.data(), static_cast<int>(freq_stats.size()),
+                         MPI_MAX);
+
+    bool all_slices_real = true;
+    bool need_direct_slice_real_check = false;
+    for (std::size_t it = 0; it < n_times; ++it)
+    {
+        double im_bound = 0.0;
+        double term_sum = 0.0;
+        for (std::size_t u = 0; u < n_unique; ++u)
+        {
+            const cplxdb c = bosonic_folded[it * n_unique + u];
+            im_bound += std::abs(c.real()) * freq_stats[3 * u + 1] +
+                        std::abs(c.imag()) * freq_stats[3 * u + 0];
+            term_sum += std::abs(c) * freq_stats[3 * u + 2];
+        }
+        if (im_bound > 1.0e-12)
+        {
+            if (im_bound <= 1.0e-11 * term_sum)
+                need_direct_slice_real_check = true;
+            else
+            {
+                all_slices_real = false;
+                break;
             }
         }
-        real_stats[0] = max_im;
-        real_stats[1] = max_ab;
     }
-    comm_h.allreduce(MPI_IN_PLACE, real_stats, 2, MPI_MAX);
-    double b_max_im = 0.0, b_max_ab = 0.0;
-    for (const cplxdb c : bosonic_folded)
+    if (all_slices_real && need_direct_slice_real_check)
     {
-        b_max_im = std::max(b_max_im, std::abs(c.imag()));
-        b_max_ab = std::max(b_max_ab, std::abs(c));
+        std::vector<double> slice_stats(2 * n_times, 0.0);
+        if (matrix_size > 0)
+        {
+            for (std::size_t it = 0; it < n_times; ++it)
+            {
+                const cplxdb* row_coeffs = bosonic_folded.data() + it * n_unique;
+                double s_im = 0.0;
+                double s_ab = 0.0;
+#pragma omp parallel for schedule(static) reduction(max : s_im, s_ab)
+                for (std::size_t ir = 0; ir < n_r; ++ir)
+                {
+                    for (std::size_t k = 0; k < matrix_size; ++k)
+                    {
+                        cplxdb acc{0.0, 0.0};
+                        for (std::size_t u = 0; u < n_unique; ++u)
+                            acc += row_coeffs[u] * freq_ptrs[u * n_r + ir][k];
+                        s_im = std::max(s_im, std::abs(acc.imag()));
+                        s_ab = std::max(s_ab, std::abs(acc));
+                    }
+                }
+                slice_stats[2 * it] = s_im;
+                slice_stats[2 * it + 1] = s_ab;
+            }
+        }
+        if (!slice_stats.empty())
+            comm_h.allreduce(MPI_IN_PLACE, slice_stats.data(),
+                             static_cast<int>(slice_stats.size()), MPI_MAX);
+        for (std::size_t it = 0; it < n_times; ++it)
+        {
+            if (slice_stats[2 * it] > 1.0e-12 * std::max(1.0, slice_stats[2 * it + 1]))
+            {
+                all_slices_real = false;
+                break;
+            }
+        }
     }
-    const bool all_slices_real =
-        (real_stats[0] <= 1.0e-12 * std::max(1.0, real_stats[1])) &&
-        (b_max_im <= 1.0e-12 * std::max(1.0, b_max_ab));
 
-    // Group time slices with identical bosonic_folded rows (e.g. tau and beta - tau when even).
+    // Group time slices with equivalent bosonic_folded rows, weighting row differences by
+    // the actual per-frequency sample magnitudes so large samples can never incur output drift.
     std::vector<std::vector<std::size_t>> time_groups;
     if (group_identical_times)
     {
@@ -746,21 +888,24 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
             double row_max = 0.0;
             for (std::size_t u = 0; u < n_unique; ++u)
                 row_max = std::max(row_max, std::abs(bosonic_folded[it * n_unique + u]));
-            const double tol = 1.0e-13 * std::max(1.0, row_max);
+            const double raw_tol = 1.0e-13 * std::max(1.0, row_max);
             for (std::size_t jt = it + 1; jt < n_times; ++jt)
             {
                 if (assigned[jt]) continue;
                 bool same = true;
+                double weighted_diff = 0.0;
                 for (std::size_t u = 0; u < n_unique; ++u)
                 {
-                    if (std::abs(bosonic_folded[it * n_unique + u] -
-                                 bosonic_folded[jt * n_unique + u]) > tol)
+                    const double d = std::abs(bosonic_folded[it * n_unique + u] -
+                                              bosonic_folded[jt * n_unique + u]);
+                    if (d > raw_tol)
                     {
                         same = false;
                         break;
                     }
+                    weighted_diff += d * freq_stats[3 * u + 2];
                 }
-                if (same)
+                if (same && weighted_diff <= 1.0e-13)
                 {
                     assigned[jt] = 1;
                     grp.push_back(jt);
@@ -776,7 +921,7 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     }
 
     constexpr std::size_t kChunk = 1024;
-    const std::size_t n_chunks = (matrix_size + kChunk - 1) / kChunk;
+    const std::size_t n_chunks = matrix_size > 0 ? (matrix_size + kChunk - 1) / kChunk : 0;
     const std::size_t total_tasks = n_r * n_chunks;
     std::vector<cplxdb*> out_ptrs(n_r, nullptr);
     for (const auto& grp : time_groups)
@@ -789,27 +934,30 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
             for (std::size_t ir = 0; ir < n_r; ++ir)
             {
                 auto inserted = time_r.emplace(rlist[ir], Matz(rows, columns, major)).first;
-                out_ptrs[ir] = inserted->second.ptr();
+                out_ptrs[ir] = matrix_size > 0 ? inserted->second.ptr() : nullptr;
             }
             int nonfinite_found = 0;
-#pragma omp parallel for schedule(static) reduction(| : nonfinite_found)
-            for (std::size_t task = 0; task < total_tasks; ++task)
+            if (matrix_size > 0)
             {
-                const std::size_t ir = task / n_chunks;
-                const std::size_t k0 = (task % n_chunks) * kChunk;
-                const std::size_t len = std::min(kChunk, matrix_size - k0);
-                cplxdb* dst = out_ptrs[ir] + k0;
-                std::fill_n(dst, len, cplxdb{0.0, 0.0});
-                for (std::size_t u = 0; u < n_unique; ++u)
+#pragma omp parallel for schedule(static) reduction(| : nonfinite_found)
+                for (std::size_t task = 0; task < total_tasks; ++task)
                 {
-                    const cplxdb coeff = row_coeffs[u];
-                    if (coeff == cplxdb{0.0, 0.0}) continue;
-                    const cplxdb* src = freq_ptrs[u * n_r + ir] + k0;
+                    const std::size_t ir = task / n_chunks;
+                    const std::size_t k0 = (task % n_chunks) * kChunk;
+                    const std::size_t len = std::min(kChunk, matrix_size - k0);
+                    cplxdb* dst = out_ptrs[ir] + k0;
+                    std::fill_n(dst, len, cplxdb{0.0, 0.0});
+                    for (std::size_t u = 0; u < n_unique; ++u)
+                    {
+                        const cplxdb coeff = row_coeffs[u];
+                        if (coeff == cplxdb{0.0, 0.0}) continue;
+                        const cplxdb* src = freq_ptrs[u * n_r + ir] + k0;
+                        for (std::size_t j = 0; j < len; ++j)
+                            dst[j] += coeff * src[j];
+                    }
                     for (std::size_t j = 0; j < len; ++j)
-                        dst[j] += coeff * src[j];
+                        if (!finite(dst[j])) nonfinite_found = 1;
                 }
-                for (std::size_t j = 0; j < len; ++j)
-                    if (!finite(dst[j])) nonfinite_found = 1;
             }
             if (nonfinite_found)
                 throw std::overflow_error("thermal Wc time transform produced a nonfinite result");

@@ -285,6 +285,62 @@ void check_positive_hermitian_mode(bool shrink, bool hermitian_input)
                   << " hermitian=" << hermitian_input << " error=" << error << '\n';
 }
 
+void check_mixed_scale_non_hermitian()
+{
+    const int n = 2;
+    MpiCommHandler comm(MPI_COMM_WORLD, true);
+    BlacsCtxtHandler blacs(MPI_COMM_WORLD);
+    blacs.init();
+    blacs.set_square_grid();
+    ArrayDesc desc(blacs);
+    desc.init_square_blk(n, n, 0, 0);
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({3, 0, 0, 0, 4, 0, 0, 0, 5});
+    const double pi = std::acos(-1.0);
+    pbc.set_kgrids_kvec(2, 1, 1, {0, 0, 0, pi / 3, 0, 0});
+    const auto transform =
+        ThermalGWTransform::from_quadrature(8, {1, 3, 5, 7}, {2, 2, 2, 2}, {2, 0, -2}, {0, -1});
+    const auto frequencies = transform.get_bosonic_frequencies_ha();
+    const auto q0 = pbc.klist_full.at(0);
+    const auto q1 = pbc.klist_full.at(1);
+    ThermalWcQMap wc;
+    for (double frequency : {0.0, frequencies[0]})
+    {
+        auto w0 = init_local_mat<cplxdb>(desc, MAJOR::COL);
+        auto w1 = init_local_mat<cplxdb>(desc, MAJOR::COL);
+        for (int i = 0; i < desc.m_loc(); ++i)
+            for (int j = 0; j < desc.n_loc(); ++j)
+            {
+                const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+                w0(i, j) = a == b ? cplxdb(-1.0e12, 0.0) : cplxdb(0.0, 0.0);
+                w1(i, j) = a == b ? cplxdb(-1.0, frequency > 0.0 ? 0.25 : 0.0) : cplxdb(0.0, 0.0);
+            }
+        wc[frequency][q0] = std::move(w0);
+        wc[frequency][q1] = std::move(w1);
+    }
+    bool positive_hermitian = true;
+    const auto compact = prepare_thermal_wc(comm, wc, pbc, transform, desc, desc, nullptr,
+                                            nullptr, nullptr, nullptr, &positive_hermitian);
+    if (positive_hermitian)
+        throw std::runtime_error("mixed-scale non-Hermitian q1 was masked by large Hermitian q0");
+    if (compact.size() != 3)
+        throw std::runtime_error("negative frequency was omitted despite non-Hermitian q1");
+    double err = 0.0;
+    const auto &neg_q1 = compact.at(-frequencies[0]).at(q1);
+    for (int i = 0; i < desc.m_loc(); ++i)
+        for (int j = 0; j < desc.n_loc(); ++j)
+        {
+            const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+            const cplxdb expected = a == b ? cplxdb(-1.0, -0.25) : cplxdb(0.0, 0.0);
+            err = std::max(err, std::abs(neg_q1(i, j) - expected));
+        }
+    MPI_Allreduce(MPI_IN_PLACE, &err, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    if (err > 1e-13)
+        throw std::runtime_error("mixed-scale non-Hermitian negative frequency has wrong sign");
+    if (comm.myid == 0)
+        std::cout << "THERMAL_WC_PREPARE_MIXED_SCALE_PASS err=" << err << '\n';
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -295,6 +351,7 @@ int main(int argc, char **argv)
         check(true);
         for (bool shrink : {false, true})
             for (bool herm : {true, false}) check_positive_hermitian_mode(shrink, herm);
+        check_mixed_scale_non_hermitian();
         for (bool shrink : {false, true})
             for (bool time_reversal : {false, true}) check_q_restore(shrink, time_reversal);
     }

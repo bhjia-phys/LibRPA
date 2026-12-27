@@ -3563,4 +3563,381 @@ get_symmetry_restored_dmat_cplx_Rs_kblacs_para_spinor(
     global::profiler.stop(__FUNCTION__);
     return dmat_Rs;
 }
+
+bool thermal_gf_all_times_are_real(
+    const MpiCommHandler &comm_h,
+    const MeanField &mf,
+    const PeriodicBoundaryData &pbc,
+    const SymmetryContext &symmetry_context,
+    const bool use_symmetry_context,
+    const AtomicBasis &atbasis_wfc,
+    const std::vector<Vector3_Order<double>> &kfrac_list,
+    const std::vector<double> &all_taus,
+    const std::vector<bool> &band_mask)
+{
+    const auto &fd = mf.get_fermi_dirac_reference();
+    if (mf.get_n_spinor() != 1 || mf.get_n_spins() <= 0 || mf.get_n_bands() <= 0 ||
+        mf.get_n_aos() <= 0 || !fd.enabled || !std::isfinite(fd.kbt_ha) || fd.kbt_ha <= 0.0 ||
+        all_taus.empty() || tetrahedron_source_g_requested() ||
+        kfrac_list.size() != static_cast<std::size_t>(mf.get_n_kpoints()) ||
+        (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands())))
+    {
+        return false;
+    }
+
+    double r_max = 1.0;
+    for (const auto &R : pbc.Rlist)
+    {
+        const double l1 = static_cast<double>(std::abs(R.x) + std::abs(R.y) + std::abs(R.z));
+        if (l1 > r_max) r_max = l1;
+    }
+    const double k_tol = 1.0e-12 / r_max;
+    const auto frac_zero = [](double x, double tol) -> bool {
+        return std::abs(x - std::round(x)) <= tol;
+    };
+
+    const auto check_full_k_projectors =
+        [&](const MeanField &check_mf,
+            const std::vector<Vector3_Order<double>> &check_kfracs) -> bool
+    {
+        const std::size_t nk = check_kfracs.size();
+        const int ns = check_mf.get_n_spins();
+        const int nb = check_mf.get_n_bands();
+        const int nao = check_mf.get_n_aos();
+        const std::size_t n_taus = all_taus.size();
+        if (nk == 0 || static_cast<std::size_t>(check_mf.get_n_kpoints()) != nk) return false;
+
+        // Require bijective k <-> -k (mod Z^3) pairing with no duplicate k-points mod Z^3.
+        for (std::size_t i = 0; i < nk; ++i)
+        {
+            for (std::size_t j = i + 1; j < nk; ++j)
+            {
+                if (frac_zero(check_kfracs[i].x - check_kfracs[j].x, 1.0e-9) &&
+                    frac_zero(check_kfracs[i].y - check_kfracs[j].y, 1.0e-9) &&
+                    frac_zero(check_kfracs[i].z - check_kfracs[j].z, 1.0e-9))
+                {
+                    return false;
+                }
+            }
+        }
+        std::vector<int> partner(nk, -1);
+        for (std::size_t i = 0; i < nk; ++i)
+        {
+            int found = -1;
+            for (std::size_t j = 0; j < nk; ++j)
+            {
+                if (frac_zero(check_kfracs[i].x + check_kfracs[j].x, k_tol) &&
+                    frac_zero(check_kfracs[i].y + check_kfracs[j].y, k_tol) &&
+                    frac_zero(check_kfracs[i].z + check_kfracs[j].z, k_tol))
+                {
+                    if (found >= 0) return false;
+                    found = static_cast<int>(j);
+                }
+            }
+            if (found < 0) return false;
+            partner[i] = found;
+        }
+        std::vector<std::pair<int, int>> pairs;
+        pairs.reserve(nk);
+        for (std::size_t i = 0; i < nk; ++i)
+        {
+            const int j = partner[i];
+            if (partner[static_cast<std::size_t>(j)] != static_cast<int>(i)) return false;
+            if (static_cast<int>(i) <= j) pairs.emplace_back(static_cast<int>(i), j);
+        }
+
+        struct BandEntry
+        {
+            double energy;
+            bool is_bar;
+            int ib;
+            double max_c_sq;
+            std::vector<double> amps;
+        };
+
+        const std::size_t n_pairs = pairs.size();
+        const std::size_t total_tasks = static_cast<std::size_t>(ns) * n_pairs;
+        const double inv_nk = 1.0 / static_cast<double>(nk);
+        std::vector<double> im_bound(static_cast<std::size_t>(ns) * n_taus, 0.0);
+        std::vector<double> diag_sum(static_cast<std::size_t>(ns) * n_taus * static_cast<std::size_t>(nao), 0.0);
+        int local_ok = 1;
+
+        const auto &eskb = check_mf.get_eigenvals();
+        const double mu_ha = fd.chemical_potential_ha;
+        const std::size_t nao_sz = static_cast<std::size_t>(nao);
+        std::vector<std::complex<double>> proj_k(nao_sz * nao_sz);
+        std::vector<std::complex<double>> proj_bar(nao_sz * nao_sz);
+        std::vector<double> bar_amps(n_taus);
+
+        for (std::size_t task = static_cast<std::size_t>(comm_h.myid); task < total_tasks;
+             task += static_cast<std::size_t>(comm_h.nprocs))
+        {
+            const int ispin = static_cast<int>(task / n_pairs);
+            const auto [ik, ik_bar] = pairs[task % n_pairs];
+            const ComplexMatrix *wfc_k = check_mf.find_wfc(ispin, 0, ik);
+            const ComplexMatrix *wfc_bar = check_mf.find_wfc(ispin, 0, ik_bar);
+            if (!wfc_k || !wfc_bar || wfc_k->nr != nb || wfc_k->nc != nao || !wfc_k->c ||
+                wfc_bar->nr != nb || wfc_bar->nc != nao || !wfc_bar->c)
+            {
+                local_ok = 0;
+                break;
+            }
+
+            std::vector<BandEntry> entries;
+            entries.reserve(static_cast<std::size_t>(ik == ik_bar ? nb : 2 * nb));
+            const auto add_side = [&](int side_k, bool is_bar, const ComplexMatrix &wfc) {
+                for (int ib = 0; ib < nb; ++ib)
+                {
+                    if (!band_mask.empty() && !band_mask[static_cast<std::size_t>(ib)]) continue;
+                    const double e = eskb[ispin](side_k, ib);
+                    if (!std::isfinite(e))
+                    {
+                        local_ok = 0;
+                        return;
+                    }
+                    const std::complex<double> *row = wfc.c + static_cast<std::size_t>(ib) * nao_sz;
+                    double max_c_sq = 0.0;
+                    for (std::size_t a = 0; a < nao_sz; ++a)
+                    {
+                        const double nrm = std::norm(row[a]);
+                        if (!std::isfinite(nrm))
+                        {
+                            local_ok = 0;
+                            return;
+                        }
+                        if (nrm > max_c_sq) max_c_sq = nrm;
+                    }
+                    BandEntry entry{e, is_bar, ib, max_c_sq, std::vector<double>(n_taus, 0.0)};
+                    for (std::size_t it = 0; it < n_taus; ++it)
+                    {
+                        const double amp =
+                            check_mf.green_spectral_amplitude(ispin, side_k, ib, all_taus[it], 1.0);
+                        if (!std::isfinite(amp))
+                        {
+                            local_ok = 0;
+                            return;
+                        }
+                        entry.amps[it] = amp;
+                        const double abs_amp = std::abs(amp) * inv_nk;
+                        double *diag_row =
+                            diag_sum.data() +
+                            (static_cast<std::size_t>(ispin) * n_taus + it) * nao_sz;
+                        for (std::size_t a = 0; a < nao_sz; ++a)
+                            diag_row[a] += abs_amp * std::norm(row[a]);
+                    }
+                    entries.push_back(std::move(entry));
+                }
+            };
+            add_side(ik, false, *wfc_k);
+            if (local_ok && ik != ik_bar) add_side(ik_bar, true, *wfc_bar);
+            if (!local_ok) break;
+
+            std::sort(entries.begin(), entries.end(),
+                      [](const BandEntry &lhs, const BandEntry &rhs) {
+                          return lhs.energy < rhs.energy;
+                      });
+
+            const std::size_t n_ent = entries.size();
+            for (std::size_t s = 0; s < n_ent;)
+            {
+                const double e0 = entries[s].energy;
+                const double e_tol = 1.0e-12 * std::max(1.0, std::abs(e0 - mu_ha));
+                std::size_t e = s + 1;
+                while (e < n_ent)
+                {
+                    if (std::abs(entries[e].energy - e0) > e_tol) break;
+                    bool amp_close = true;
+                    for (std::size_t it = 0; it < n_taus; ++it)
+                    {
+                        if (std::abs(entries[e].amps[it] - entries[s].amps[it]) > 1.0e-12)
+                        {
+                            amp_close = false;
+                            break;
+                        }
+                    }
+                    if (!amp_close) break;
+                    ++e;
+                }
+
+                std::fill(proj_k.begin(), proj_k.end(), std::complex<double>{0.0, 0.0});
+                if (ik != ik_bar)
+                    std::fill(proj_bar.begin(), proj_bar.end(), std::complex<double>{0.0, 0.0});
+                std::fill(bar_amps.begin(), bar_amps.end(), 0.0);
+                for (std::size_t m = s; m < e; ++m)
+                {
+                    const auto &ent = entries[m];
+                    for (std::size_t it = 0; it < n_taus; ++it) bar_amps[it] += ent.amps[it];
+                    const std::complex<double> *row =
+                        (ent.is_bar ? wfc_bar->c : wfc_k->c) +
+                        static_cast<std::size_t>(ent.ib) * nao_sz;
+                    auto &target = ent.is_bar ? proj_bar : proj_k;
+                    for (std::size_t a = 0; a < nao_sz; ++a)
+                    {
+                        const std::complex<double> ca = row[a];
+                        auto *dst_row = target.data() + a * nao_sz;
+                        for (std::size_t b = 0; b < nao_sz; ++b)
+                            dst_row[b] += ca * std::conj(row[b]);
+                    }
+                }
+                const double inv_cnt = 1.0 / static_cast<double>(e - s);
+                for (std::size_t it = 0; it < n_taus; ++it) bar_amps[it] *= inv_cnt;
+
+                double proj_err = 0.0;
+                if (ik == ik_bar)
+                {
+                    for (std::size_t idx = 0; idx < nao_sz * nao_sz; ++idx)
+                        proj_err = std::max(proj_err, std::abs(proj_k[idx].imag()));
+                }
+                else
+                {
+                    for (std::size_t idx = 0; idx < nao_sz * nao_sz; ++idx)
+                        proj_err = std::max(proj_err, std::abs(proj_k[idx] - std::conj(proj_bar[idx])));
+                }
+
+                for (std::size_t it = 0; it < n_taus; ++it)
+                {
+                    double intra_err = 0.0;
+                    for (std::size_t m = s; m < e; ++m)
+                        intra_err += std::abs(entries[m].amps[it] - bar_amps[it]) * entries[m].max_c_sq;
+                    im_bound[static_cast<std::size_t>(ispin) * n_taus + it] +=
+                        inv_nk * (std::abs(bar_amps[it]) * proj_err + intra_err);
+                }
+                s = e;
+            }
+        }
+
+        MPI_Allreduce(MPI_IN_PLACE, &local_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        if (!local_ok) return false;
+        MPI_Allreduce(MPI_IN_PLACE, im_bound.data(), static_cast<int>(im_bound.size()),
+                      MPI_DOUBLE, MPI_SUM, comm_h.comm);
+        MPI_Allreduce(MPI_IN_PLACE, diag_sum.data(), static_cast<int>(diag_sum.size()),
+                      MPI_DOUBLE, MPI_SUM, comm_h.comm);
+
+        for (int ispin = 0; ispin < ns; ++ispin)
+        {
+            std::vector<double> diag_scale(n_taus, 0.0);
+            double global_diag_max = 0.0;
+            for (std::size_t it = 0; it < n_taus; ++it)
+            {
+                const double *diag_row =
+                    diag_sum.data() +
+                    (static_cast<std::size_t>(ispin) * n_taus + it) * nao_sz;
+                double row_max = 0.0;
+                for (std::size_t a = 0; a < nao_sz; ++a) row_max = std::max(row_max, diag_row[a]);
+                diag_scale[it] = row_max;
+                global_diag_max = std::max(global_diag_max, row_max);
+            }
+            for (std::size_t it = 0; it < n_taus; ++it)
+            {
+                const double scale = std::max(diag_scale[it], 1.0e-15 * global_diag_max);
+                if (im_bound[static_cast<std::size_t>(ispin) * n_taus + it] > 1.0e-12 * scale)
+                    return false;
+            }
+        }
+        return true;
+    };
+
+    const auto atom_nw = atbasis_wfc.get_atom_nb_map();
+    const auto wfc_layouts =
+        atbasis_wfc.has_l_shells()
+            ? atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type)
+            : std::vector<SpeciesBasisLayout>{};
+    const bool can_try_symmetry_kstar_restore = use_symmetry_context && !wfc_layouts.empty();
+    const auto full_grid_kstar_representatives =
+        can_try_symmetry_kstar_restore
+            ? build_symmetry_full_grid_kstar_representative_indices(symmetry_context, kfrac_list)
+            : symmetry_kstar_representative_indices_t{};
+    const bool restore_symmetry_kstars_from_full_grid = !full_grid_kstar_representatives.empty();
+    const bool restore_symmetry_kstars =
+        can_try_symmetry_kstar_restore && !restore_symmetry_kstars_from_full_grid &&
+        can_restore_symmetry_kstar_meanfield(symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw);
+
+    if (restore_symmetry_kstars)
+    {
+        int expand_ok = 1;
+        std::optional<SymmetryExpandedMeanField> expanded;
+        try
+        {
+            expanded = expand_symmetry_meanfield(mf, atbasis_wfc, pbc, symmetry_context);
+        }
+        catch (...)
+        {
+            expand_ok = 0;
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &expand_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        if (!expand_ok || !expanded) return false;
+        return check_full_k_projectors(expanded->meanfield, pbc.kfrac_list_full);
+    }
+
+    if (!check_full_k_projectors(mf, kfrac_list)) return false;
+
+    if (restore_symmetry_kstars_from_full_grid)
+    {
+        // Full-grid k-star restore can substitute rotated representative wavefunctions when
+        // they agree within 1e-6. Certify the rotated full-grid meanfield as well so real
+        // tensors are never selected if symmetry restoration introduces a complex gauge.
+        int rep_ok = 1;
+        MeanField rep_mf;
+        try
+        {
+            const int nk_full = static_cast<int>(kfrac_list.size());
+            const int ns = mf.get_n_spins();
+            const int nb = mf.get_n_bands();
+            const int nao = mf.get_n_aos();
+            rep_mf.set(ns, nk_full, nb, nao, 1);
+            rep_mf.get_efermi() = mf.get_efermi();
+            rep_mf.set_fermi_dirac_reference(fd);
+            const auto member_targets =
+                build_symmetry_full_grid_kstar_member_kfrac_targets(symmetry_context, kfrac_list);
+            std::vector<char> filled(static_cast<std::size_t>(nk_full), 0);
+            for (std::size_t ist = 0; ist < symmetry_context.kstars.size(); ++ist)
+            {
+                const int ik_rep = full_grid_kstar_representatives[ist];
+                const auto &star = symmetry_context.kstars[ist];
+                for (std::size_t im = 0; im < star.members.size(); ++im)
+                {
+                    const auto &member = star.members[im];
+                    const auto &k_target = member_targets[ist][im];
+                    const int target =
+                        fold_fractional_kpoint_to_targets(k_target, kfrac_list, 1.0e-8)
+                            .target_k_index;
+                    if (target < 0 || filled[static_cast<std::size_t>(target)])
+                    {
+                        rep_ok = 0;
+                        break;
+                    }
+                    filled[static_cast<std::size_t>(target)] = 1;
+                    for (int spin = 0; spin < ns; ++spin)
+                    {
+                        const auto *w = mf.find_wfc(spin, 0, ik_rep);
+                        if (!w || w->nr != nb || w->nc != nao || !w->c)
+                        {
+                            rep_ok = 0;
+                            break;
+                        }
+                        rep_mf.get_eigenvectors()[spin][0][target] =
+                            rotate_headwing_wfc_to_kstar_member(
+                                symmetry_context, member, wfc_layouts, atom_nw, kfrac_list[ik_rep],
+                                *w, &k_target);
+                        for (int ib = 0; ib < nb; ++ib)
+                            rep_mf.get_eigenvals()[spin](target, ib) =
+                                mf.get_eigenvals()[spin](ik_rep, ib);
+                    }
+                    if (!rep_ok) break;
+                }
+                if (!rep_ok) break;
+            }
+            if (rep_ok && std::find(filled.begin(), filled.end(), 0) != filled.end()) rep_ok = 0;
+        }
+        catch (...)
+        {
+            rep_ok = 0;
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &rep_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
+        if (!rep_ok) return false;
+        return check_full_k_projectors(rep_mf, kfrac_list);
+    }
+
+    return true;
+}
 }

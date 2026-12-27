@@ -7462,6 +7462,92 @@ void test_full_bz_wing_fast_path_matches_reference(const BlacsCtxtHandler &blacs
     run_fd_case(1, 1, false);
     run_fd_case(2, 1, false);
     run_fd_case(1, 2, true);
+
+    // Non-real 1/3 Bloch phase mesh (nk=3, exercising nprocs > nk on 4-rank runs)
+    // with fractional excluded band-pair weights crossing the 1e-8 post-retention threshold.
+    {
+        PeriodicBoundaryData pbc3;
+        pbc3.set_latvec({5.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 7.0});
+        const double pi = std::acos(-1.0);
+        pbc3.set_kgrids_kvec(3, 1, 1, {0.0, 0.0, 0.0,
+                                       2.0 * pi / 15.0, 0.0, 0.0,
+                                       4.0 * pi / 15.0, 0.0, 0.0});
+        const int nk3 = 3;
+        const int n_bands = n_aos;
+        MeanField mf(1, nk3, n_bands, n_aos, 1);
+        librpa_int::velocity_matrix_t velocity;
+        librpa_int::initialize_velocity_matrix(velocity, 1, nk3, n_bands);
+        for (int ik = 0; ik != nk3; ++ik)
+        {
+            for (int ib = 0; ib != n_bands; ++ib)
+            {
+                mf.get_eigenvals()[0](ik, ib) = -0.5 + 0.35 * ib + 0.07 * ik;
+                // Raw factor1 ~ 0.1 * 1.0 = 0.1 for (0,1); with retained = 1e-8,
+                // 2*factor1*retained = 2e-9 <= 1e-8 tests exact post-retention threshold parity.
+                const double occ = ib == 0 ? 0.3 : (ib == 1 ? 0.0 : 0.0);
+                mf.get_weight()[0](ik, ib) = 2.0 * occ / nk3;
+            }
+            auto &wfc = mf.get_eigenvectors()[0][0][ik];
+            wfc.create(n_bands, n_aos);
+            for (int ib = 0; ib != n_bands; ++ib)
+                for (int ia = 0; ia != n_aos; ++ia)
+                    wfc(ib, ia) = std::polar(0.45 + 0.1 * ((ib + ia) % 3),
+                                             0.37 * (ib + 1) * (ia + 1) + 0.61 * ik);
+            for (int alpha = 0; alpha != 3; ++alpha)
+            {
+                auto &v = velocity[0][ik][alpha];
+                for (int i = 0; i != n_bands; ++i)
+                {
+                    v(i, i) = {0.2 * (alpha + 1) * (i + 1), 0.0};
+                    for (int j = i + 1; j != n_bands; ++j)
+                    {
+                        const std::complex<double> val(
+                            0.18 * std::cos(0.5 * i + 1.1 * j + 0.4 * alpha + 0.7 * ik),
+                            0.14 * std::sin(0.9 * i - 0.6 * j + 0.8 * alpha + 0.3 * ik));
+                        v(i, j) = val;
+                        v(j, i) = std::conj(val);
+                    }
+                }
+            }
+        }
+        // Build fractional exclusion weights: pair (0,1) has retained = 1e-8 (dropped after scaling),
+        // pair (0,2) has retained = 0.5 (kept).
+        librpa_int::HeadwingBandSelection sel(
+            1, std::vector<std::vector<double>>(nk3, std::vector<double>(n_bands, 0.0)));
+        for (int ik = 0; ik != nk3; ++ik)
+        {
+            sel[0][ik][0] = 1.0 - 1.0e-8;
+            sel[0][ik][1] = 1.0;
+            sel[0][ik][2] = 0.5;
+        }
+        const auto cs = make_cs(false);
+        auto eval_masked = [&](const char *env_val)
+        {
+            ScopedFastWingEnv guard(env_val);
+            diele_func df(mf, velocity, pbc3.kfrac_list, basis_wfc, basis_abf, frequencies,
+                          n_aos, n_bands, 1, n_abf, pbc3,
+                          librpa_int::global::mpi_comm_global_h, blacs_h);
+            df.set_excluded_band_pairs(sel);
+            df.init(0.0, empty_vq);
+            df.cal_wing(cs, 0.0, empty_vq);
+            return df.get_wing_auxiliary();
+        };
+        const auto w_ref = eval_masked("0");
+        const auto w_fast = eval_masked("1");
+        double max_diff = 0.0, max_val = 0.0;
+        for (std::size_t f = 0; f != frequencies.size(); ++f)
+            for (int mu = 0; mu != n_abf; ++mu)
+                for (int alpha = 0; alpha != 3; ++alpha)
+                {
+                    max_val = std::max(max_val, std::abs(w_ref[f](mu, alpha)));
+                    max_diff = std::max(max_diff, std::abs(w_fast[f](mu, alpha) - w_ref[f](mu, alpha)));
+                }
+        require_condition(max_val > 1e-3, "Expected non-trivial 1/3 Bloch masked wing magnitude");
+        require_double_close(max_diff, 0.0, 1e-13);
+        if (blacs_h.myid == 0)
+            std::cout << "FAST_FULL_BZ_WING_BLOCH3_MASK_PASS max_val=" << max_val
+                      << " max_diff=" << max_diff << '\n';
+    }
 }
 #endif
 

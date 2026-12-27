@@ -3149,9 +3149,21 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
     const auto &fd_reference = meanfield_df.get_fermi_dirac_reference();
     const double full_bz_kpoint_weight = 1.0 / static_cast<double>(nk);
 
-    const char *fast_env = std::getenv("LIBRPA_HEADWING_FAST_FULL_BZ");
+    int fast_env_flag = 1;
+    if (comm_h.is_root())
+    {
+        const char *fast_env = std::getenv("LIBRPA_HEADWING_FAST_FULL_BZ");
+        if (fast_env && std::string_view(fast_env) == "0") fast_env_flag = 0;
+    }
+    MPI_Bcast(&fast_env_flag, 1, MPI_INT, 0, comm_h.comm);
+    const bool dims_fit_int =
+        n_basis > 0 && as_size(n_basis) <= 46340 &&
+        as_size(n_basis) * as_size(n_basis) <=
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+        this->omega.size() <=
+            static_cast<std::size_t>(std::numeric_limits<int>::max() / 6 - 1);
     const bool allow_fast_full_bz =
-        !debug && !(fast_env && std::string_view(fast_env) == "0") &&
+        !debug && (fast_env_flag != 0) && dims_fit_int &&
         n_abf > 0 && n_basis > 0 && n_states > 0 && nk > 0 && !this->omega.empty() &&
         (!use_kblacs ||
          (wing_blacs_h.nprocs == 1 && desc_wfc_kblacs_->m_loc() == n_basis &&
@@ -3364,14 +3376,17 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                                           (1.0 - wg(ik, iocc) / 2 * n_spin * nk);
                             }
                             if (factor1 <= 1.e-8 && factor2 <= 1.e-8) continue;
+                            const double scaled_f1 = 2.0 * factor1 * retained;
+                            const double scaled_f2 = 2.0 * factor2 * retained;
+                            if (scaled_f1 <= 1.e-8 && scaled_f2 <= 1.e-8) continue;
                             const double egap =
                                 eigenvalues[isp](ik, iunocc) - eigenvalues[isp](ik, iocc);
                             pairs.push_back(
                                 {iocc,
                                  iunocc,
                                  egap * egap,
-                                 factor1 > 1.e-8 ? 2.0 * factor1 * retained : 0.0,
-                                 factor2 > 1.e-8 ? 2.0 * factor2 * retained : 0.0,
+                                 scaled_f1 > 1.e-8 ? scaled_f1 : 0.0,
+                                 scaled_f2 > 1.e-8 ? scaled_f2 : 0.0,
                                  {velocity[0](iunocc, iocc), velocity[1](iunocc, iocc),
                                   velocity[2](iunocc, iocc)}});
                         }
