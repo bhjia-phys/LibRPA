@@ -363,7 +363,9 @@ std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
 // Verifies full-vs-reduced spinor real-space symmetry restore and magnetic-group QSGW.
 std::vector<Z> run_soc_g0w0(bool device, int symmetry_flags, bool ibz_input = false,
                             bool irreducible_outputs = false,
-                            LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI)
+                            LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI,
+                            bool break_trs_magnetic = false,
+                            bool identity_shrink = false)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -378,11 +380,14 @@ std::vector<Z> run_soc_g0w0(bool device, int symmetry_flags, bool ibz_input = fa
                            LIBRPA_RSH_COEFF_1_M);
     // Grey magnetic group: unitary {E, I} with DerivedFromSpatialSOC (source=2, grey_group=1),
     // which derives U_s = I_2 for E, I and appends antiunitary {T, T*I} with Theta = i sigma_y K.
-    const int rotations[]{
-        1, 0, 0, 0, 1, 0, 0, 0, 1,
-       -1, 0, 0, 0,-1, 0, 0, 0,-1};
-    const double translations[]{0, 0, 0, 1, 0, 0};
-    h.set_symmetry_spin_operations(2, 1, rotations, translations, nullptr, nullptr, 2, 1);
+    if (!break_trs_magnetic)
+    {
+        const int rotations[]{
+            1, 0, 0, 0, 1, 0, 0, 0, 1,
+           -1, 0, 0, 0,-1, 0, 0, 0,-1};
+        const double translations[]{0, 0, 0, 1, 0, 0};
+        h.set_symmetry_spin_operations(2, 1, rotations, translations, nullptr, nullptr, 2, 1);
+    }
 
     constexpr int nk = 3;
     const std::vector<int> loaded_full_indices =
@@ -409,7 +414,9 @@ std::vector<Z> run_soc_g0w0(bool device, int symmetry_flags, bool ibz_input = fa
         const double s = 0.14 * std::sin(2 * pi * kf);
         const double r = std::hypot(t, s);
         const double gp = std::atan2(t, s), gm = std::atan2(t, -s);
-        const double evals[4]{e0 - r, e0 - r, e0 + r, e0 + r};
+        // Optional Zeeman exchange splitting breaks time-reversal symmetry along n_hat.
+        const double bz = break_trs_magnetic ? (0.09 + 0.02 * std::sin(2 * pi * kf)) : 0.0;
+        const double evals[4]{e0 - r + bz, e0 - r - bz, e0 + r + bz, e0 + r - bz};
         for (double e : evals)
         {
             energies.push_back(e);
@@ -495,7 +502,21 @@ std::vector<Z> run_soc_g0w0(bool device, int symmetry_flags, bool ibz_input = fa
     opts.use_symmetry_rpa = symmetry_flags & 2 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
     opts.use_symmetry_gw = symmetry_flags & 4 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
     opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
-    opts.use_shrink_abfs = opts.use_shrink_chi = LIBRPA_SWITCH_OFF;
+    opts.use_shrink_abfs = opts.use_shrink_chi =
+        identity_shrink ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    if (identity_shrink)
+    {
+        h.set_ao_basis_aux_shrink({1, 1}, {{0}, {0}});
+        ds->cs_data_shrink = ds->cs_data;
+        for (const auto &q : ds->pbc.klist_full)
+        {
+            ComplexMatrix eye(2, 2);
+            eye.zero_out();
+            eye(0, 0) = Z(1.0, 0.0);
+            eye(1, 1) = Z(1.0, 0.0);
+            ds->sinvS[q] = eye;
+        }
+    }
     opts.replace_w_head = LIBRPA_SWITCH_OFF;
     opts.use_fullcoul_eps = LIBRPA_SWITCH_ON;
     opts.use_fullcoul_wc = opts.use_fullcoul_exx = LIBRPA_SWITCH_OFF;
@@ -747,7 +768,72 @@ int main(int argc, char **argv)
                           << " max_sigma_error=" << sig_err << " max_exx_error=" << exx_err
                           << " max_qp_error=" << qp_err << '\n';
             }
+            // Exercise paired-tau compact LibGDLA complex contraction for full 4-channel SOC.
+            {
+                ScopedEnvVar g_compact("LIBGDLA_PERIODIC_GW_COMPACT", "1");
+                const auto soc_ibz_gdla_compact =
+                    run_soc_g0w0(device, 7, true, true, LIBRPA_ROUTING_LIBGDLA);
+                if (rank == 0)
+                {
+                    double sig_err = 0.0;
+                    if (soc_ibz_gdla_compact.size() != soc_ibz.size()) status = 1;
+                    if (!status)
+                        for (std::size_t i = 0; i < soc_ibz.size(); ++i)
+                            sig_err = std::max(sig_err,
+                                               std::abs(soc_ibz_gdla_compact[i] - soc_ibz[i]));
+                    if (sig_err > 1e-10) status = 1;
+                    std::cout << "THERMAL_SOC_SIGC_IBZ_LIBGDLA_COMPACT device=" << device
+                              << " max_diff=" << sig_err << '\n';
+                }
+            }
 #endif
+            // Exact bosonic KMS folding parity for SOC (both grey magnetic group and broken-TRS
+            // ferromagnetic/Zeeman SOC without time-reversal symmetry), plus identity-sinvS shrink.
+            for (bool broken_trs : {false, true})
+            {
+                const int flags = broken_trs ? 0 : 7;
+                const bool ibz_mode = !broken_trs;
+                const auto soc_kms_on = run_soc_g0w0(device, flags, ibz_mode, ibz_mode,
+                                                     LIBRPA_ROUTING_LIBRI, broken_trs, false);
+                std::vector<Z> soc_kms_off;
+                {
+                    ScopedEnvVar g_kms("LIBRPA_THERMAL_KMS_FOLD", "0");
+                    soc_kms_off = run_soc_g0w0(device, flags, ibz_mode, ibz_mode,
+                                               LIBRPA_ROUTING_LIBRI, broken_trs, false);
+                }
+                if (rank == 0)
+                {
+                    double diff = 0.0;
+                    if (soc_kms_on.size() != soc_kms_off.size() || soc_kms_on.empty()) status = 1;
+                    if (!status)
+                        for (std::size_t i = 0; i < soc_kms_on.size(); ++i)
+                            diff = std::max(diff, std::abs(soc_kms_on[i] - soc_kms_off[i]));
+                    if (diff > 1e-10) status = 1;
+                    std::cout << "THERMAL_SOC_KMS_FOLD_PARITY broken_trs=" << broken_trs
+                              << " device=" << device << " max_diff=" << diff << '\n';
+                }
+            }
+            {
+                const auto soc_id_shrink = run_soc_g0w0(device, 0, false, false,
+                                                        LIBRPA_ROUTING_LIBRI, false, true);
+                if (rank == 0)
+                {
+                    double sig_err = 0.0, exx_err = 0.0, qp_err = 0.0;
+                    if (soc_id_shrink.size() != soc_full.size() || soc_id_shrink.empty()) status = 1;
+                    if (!status)
+                        for (std::size_t i = 0; i < soc_full.size(); ++i)
+                        {
+                            const double d = std::abs(soc_id_shrink[i] - soc_full[i]);
+                            if (i < 48) sig_err = std::max(sig_err, d);
+                            else if (i < 60) exx_err = std::max(exx_err, d);
+                            else qp_err = std::max(qp_err, d);
+                        }
+                    if (sig_err > 1e-12 || exx_err > 1e-12 || qp_err > 1e-10) status = 1;
+                    std::cout << "THERMAL_SOC_IDENTITY_SHRINK_PARITY device=" << device
+                              << " max_sigma_error=" << sig_err << " max_exx_error=" << exx_err
+                              << " max_qp_error=" << qp_err << '\n';
+                }
+            }
         }
         // Differential parity: real/KMS fast paths vs explicit complex/unfolded baseline
         // on both real TR-symmetric and broken-TR complex wavefunctions.

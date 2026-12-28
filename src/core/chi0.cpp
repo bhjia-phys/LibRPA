@@ -1576,6 +1576,42 @@ static std::size_t build_thermal_kms_pairs(const std::vector<double> &times, con
     return n_eval;
 }
 
+static bool sinvS_is_identity_for_qlist(
+    const MpiCommHandler &comm_h, const AtomicBasis &abf_large, const AtomicBasis &abf_small,
+    const std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
+    const std::vector<Vector3_Order<double>> &qlist)
+{
+    int local_id = 1;
+    if (abf_large.n_atoms != abf_small.n_atoms || abf_large.nb_total != abf_small.nb_total)
+        local_id = 0;
+    for (std::size_t i = 0; i < abf_large.n_atoms && local_id; ++i)
+        if (abf_large.get_atom_nb(i) != abf_small.get_atom_nb(i)) local_id = 0;
+    const int n_abf = static_cast<int>(abf_large.nb_total);
+    for (std::size_t iq = 0; iq < qlist.size() && local_id; ++iq)
+    {
+        const auto it = sinvS.find(qlist[iq]);
+        if (it == sinvS.end() || it->second.nr != n_abf || it->second.nc != n_abf)
+        {
+            local_id = 0;
+            break;
+        }
+        const auto &m = it->second;
+        for (int r = 0; r < n_abf && local_id; ++r)
+            for (int c = 0; c < n_abf; ++c)
+            {
+                const std::complex<double> target =
+                    (r == c) ? std::complex<double>{1.0, 0.0} : std::complex<double>{0.0, 0.0};
+                if (m(r, c) != target)
+                {
+                    local_id = 0;
+                    break;
+                }
+            }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &local_id, 1, MPI_INT, MPI_MIN, comm_h.comm);
+    return local_id != 0;
+}
+
 void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
                                    const Cs_LRI &Cs,
                                    const vector<atpair_t> &atpairs_ABF,
@@ -2509,6 +2545,7 @@ static void shrink_abfs_chi0(
     bool debug = false;
 
     const auto &comm_h = blacs_ctxt_h.comm_h();
+    if (sinvS_is_identity_for_qlist(comm_h, abf_large, abf_small, sinvS, qlist)) return;
 
     // after reset atom_mu: small abfs
     int all_mu_s = abf_small.nb_total;
@@ -2718,7 +2755,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     global::mpi_comm_global_h.barrier();
     throw LIBRPA_RUNTIME_ERROR("compilation");
 #else
-    const bool use_shrink_chi = sinvS.size() > 0;
+    const bool caller_requested_shrink = !sinvS.empty();
     const bool finite_temperature = tfg.get_grid_type() == LIBRPA_TFGRID_FD_MATSUBARA;
     const bool use_tetra_unfolded_grid =
         finite_temperature && collective_tetrahedron_full_gw_requested(comm_h);
@@ -2726,8 +2763,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 ? build_tetrahedron_unfolded_grid(
                                       this->pbc.period, tetrahedron_unfolded_image_factors())
                                 : TetrahedronUnfoldedGrid{};
-    const bool use_delayed_ft_shrink =
-        use_shrink_chi && (ordered || global::dev_opts.use_delayed_ft_shrink || use_tetra_unfolded_grid);
     const double spin_scale = chi0_spacetime_spin_scale(mf.get_n_spinor(), mf.get_n_spins());
 #ifndef LIBRPA_USE_LIBGDLA
     if (request_gdla) throw LIBRPA_RUNTIME_ERROR("LibGDLA chi0 requires LIBRPA_USE_LIBGDLA=ON");
@@ -2735,6 +2770,17 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     global::profiler.start("LibRI_routing", request_gdla ? "Loop over LibGDLA" : "Loop over LibRI");
     const auto &qlist = this->active_qpoints();
     const std::vector<Vector3_Order<double>> qlist_all(qlist.begin(), qlist.end());
+    const bool identity_shrink_chi =
+        caller_requested_shrink &&
+        sinvS_is_identity_for_qlist(comm_h, abf_Cs, atbasis_abf, sinvS, qlist_all);
+    if (identity_shrink_chi)
+        printf_comm_root(
+            comm_h,
+            "chi0 shrink: sinvS is identity on %zu q-points; using unshrunk delayed-FT path\n",
+            qlist_all.size());
+    const bool use_shrink_chi = caller_requested_shrink && !identity_shrink_chi;
+    const bool use_delayed_ft_shrink =
+        use_shrink_chi && (ordered || global::dev_opts.use_delayed_ft_shrink || use_tetra_unfolded_grid);
     const auto all_atpairs_ABF = generate_atom_pair_from_nat(atbasis_abf.n_atoms, false);
     const auto q_uhap_process_shape =
         resolve_chi0_q_uhap_process_shape(comm_h.nprocs, qlist.size(), all_atpairs_ABF.size());
@@ -2821,7 +2867,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     }
 
     const bool keep_real_gamma = store_real_gamma && std::is_same_v<Tdata, double> &&
-        !use_shrink_chi && pbc.get_n_cells_bvk() == 1 && pbc.kfrac_list.size() == 1 &&
+        !caller_requested_shrink && pbc.get_n_cells_bvk() == 1 && pbc.kfrac_list.size() == 1 &&
         is_gamma_point(pbc.kfrac_list.front()) && qlist.size() == 1 && is_gamma_point(qlist.front());
     const auto estimate_chi0_q_mem_gb =
         [this, keep_real_gamma](const std::vector<Vector3_Order<double>> &qpoints,
@@ -3135,6 +3181,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             std::is_same_v<Tdata, double> ? "real" : "complex",
             n_tau_eval < n_tau_total ? "on" : "off", n_tau_total, n_tau_eval);
     }
+    const bool use_tetra_g_collective =
+        this->mf.get_fermi_dirac_reference().enabled &&
+        collective_tetrahedron_source_g_requested(comm_h);
     for (size_t it = 0; it != n_tau_total; it++)
     {
         if (kms_skip[it]) continue;
@@ -3162,8 +3211,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                 gf_ne_all4;
             if constexpr (std::is_same_v<Tdata, std::complex<double>>)
             {
-                const bool use_tetra_g =
-                    this->mf.get_fermi_dirac_reference().enabled && tetrahedron_source_g_requested();
+                const bool use_tetra_g = use_tetra_g_collective;
                 if (!this->is_mf_eigvec_k_distributed_ && n_soc == 2 &&
                     this->mf.get_n_spins() == 1 && this->band_selection_.empty() &&
                     tau != 0.0 && !use_tetra_g)
