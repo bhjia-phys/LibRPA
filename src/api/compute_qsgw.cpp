@@ -277,8 +277,7 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                     (ds->mf.get_n_spinor() != 1 &&
                      !(ds->mf.get_n_spinor() == 2 && ds->mf.get_n_spins() == 1)) ||
                     (options->parallel_routing != LIBRPA_ROUTING_AUTO &&
-                     options->parallel_routing != LIBRPA_ROUTING_LIBRI &&
-                     options->parallel_routing != LIBRPA_ROUTING_LIBGDLA))
+                     !uses_libri_layout(options->parallel_routing)))
                     throw LIBRPA_INVALID_ARGUMENT(
                         "Thermal QSGW requires 3D, scalar or SOC (n_spins=1, n_spinor=2), "
                         "LibRI/LibGDLA and replicated SCF states");
@@ -286,16 +285,17 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                 {
 #ifndef LIBRPA_USE_LIBGDLA
                     throw LIBRPA_INVALID_ARGUMENT(
-                        "Thermal LibGDLA QSGW requires LIBRPA_USE_LIBGDLA=ON");
+                        "Thermal QSGW with parallel_routing=libgdla requires LIBRPA_USE_LIBGDLA=ON");
 #endif
                 }
                 if (options->use_gpu == LIBRPA_SWITCH_ON)
                 {
                     if (options->parallel_routing == LIBRPA_ROUTING_LIBGDLA)
                     {
-#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(LIBRPA_USE_LIBGDLA)
+#if !(defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)) || !defined(LIBRPA_USE_DDLA) || \
+    !defined(LIBRPA_USE_LIBGDLA)
                         throw LIBRPA_INVALID_ARGUMENT(
-                            "Thermal LibGDLA GPU QSGW requires HIP, DDLA and LIBRPA_USE_LIBGDLA");
+                            "Thermal LibGDLA GPU QSGW requires CUDA/HIP, DDLA and LibGDLA");
 #endif
                     }
                     else

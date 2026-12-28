@@ -229,14 +229,23 @@ void check(const BlacsCtxtHandler &grid, int spins, bool regular = false, bool d
                              projected, device));
     assert(projected.empty());
     assert(transform_spinor(raw, qs, pairs, lat, u, large, small, grid, 0, projected, device));
+    QBlocks projected_scalar;
+    assert(transform_spinor(raw, qs, pairs, lat, u, large, small, grid, 0, projected_scalar,
+                            device, 2.0));
     assert(shrink(direct, qs, u, large, small, grid, 0, device));
     for (const auto &q : qs)
         for (const auto &[i, j] : pairs)
         {
             const auto &v = projected.at(q).at(i).at(j);
+            const auto &v2 = projected_scalar.at(q).at(i).at(j);
             const auto &ref = direct.at(q).at(i).at(j);
             assert(v.nr == ref.nr && v.nc == ref.nc);
-            for (int a = 0; a < v.size; ++a) assert(std::abs(v.c[a] - ref.c[a]) < 2.e-12);
+            assert(v2.nr == ref.nr && v2.nc == ref.nc);
+            for (int a = 0; a < v.size; ++a)
+            {
+                assert(std::abs(v.c[a] - ref.c[a]) < 2.e-12);
+                assert(std::abs(v2.c[a] - 2.0 * ref.c[a]) < 4.e-12);
+            }
         }
 
     // Spinor Fourier output is already complex and spin summed. Neither

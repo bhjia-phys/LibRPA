@@ -520,28 +520,33 @@ void librpa_int::api::build_gw_sigma_for_task(
             if (opts.option_dielect_func == 4 ||
                 (!strict_2d && std::getenv("LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG")))
                 unsupported("use the screened-matrix route without unsupported diagnostics");
-            if (opts.parallel_routing != LIBRPA_ROUTING_AUTO &&
-                opts.parallel_routing != LIBRPA_ROUTING_LIBRI &&
-                opts.parallel_routing != LIBRPA_ROUTING_LIBGDLA)
-                unsupported("the thermal self-energy uses LibRI or LibGDLA routing");
-            if (opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+            const bool thermal_gdla = opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA;
+            if (thermal_gdla)
             {
 #ifndef LIBRPA_USE_LIBGDLA
-                unsupported("thermal LibGDLA contractions require LIBRPA_USE_LIBGDLA=ON");
+                unsupported("parallel_routing=libgdla requires LIBRPA_USE_LIBGDLA=ON");
 #endif
+            }
+            else if (opts.parallel_routing != LIBRPA_ROUTING_AUTO &&
+                     opts.parallel_routing != LIBRPA_ROUTING_LIBRI)
+            {
+                unsupported("the thermal self-energy uses LibRI or LibGDLA routing");
             }
             if (opts.use_gpu == LIBRPA_SWITCH_ON)
             {
-                if (opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA)
+                if (thermal_gdla)
                 {
-#if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(LIBRPA_USE_LIBGDLA)
-                    unsupported("thermal LibGDLA GPU contractions require HIP, DDLA and LIBRPA_USE_LIBGDLA");
+#if !(defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA)) || !defined(LIBRPA_USE_DDLA) || \
+    !defined(LIBRPA_USE_LIBGDLA)
+                    unsupported(
+                        "thermal LibGDLA GPU contractions require CUDA/HIP, DDLA and LibGDLA");
 #endif
                 }
                 else
                 {
 #if !defined(LIBRPA_USE_HIP) || !defined(LIBRPA_USE_DDLA) || !defined(__GPU_RI)
-                    unsupported("thermal GPU contractions require HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
+                    unsupported(
+                        "thermal GPU contractions require HIP, DDLA and LIBRPA_USE_LIBRI_GPU");
 #endif
                 }
                 if (strict_2d || on_response || opts.read_sigc_mat_rf == LIBRPA_SWITCH_ON)
@@ -697,7 +702,7 @@ void librpa_int::api::build_gw_sigma_for_task(
     const bool full_band_sigc =
         (opts.n_bands_sigc < 0 || opts.n_bands_sigc == n_bands_mf) && opts.n_bands_exclude_sigc == 0;
     const bool reuse_chi0_gf =
-        reuse_gf_allowed && !on_response && uses_libri_layout(routing) &&
+        !thermal && reuse_gf_allowed && !on_response && uses_libri_layout(routing) &&
         full_band_chi0 && full_band_sigc &&
         opts.use_symmetry_rpa == opts.use_symmetry_gw &&
         chi0.get_band_selection().empty();
@@ -889,10 +894,12 @@ void librpa_int::api::build_gw_sigma_for_task(
         try
         {
             const auto &transform = pds->external_thermal_gw_grid->transform;
+            bool wc_positive_hermitian = false;
             auto signed_wc =
                 prepare_thermal_wc(pds->comm_h, Wc_freq_q, pds->pbc, transform, wc_desc_abf,
                                    pds->desc_abf, use_shrink_abfs ? &pds->sinvS : nullptr,
-                                   &chi0.qpoint_view(), &pds->symmetry_context, &pds->basis_aux);
+                                   &chi0.qpoint_view(), &pds->symmetry_context, &pds->basis_aux,
+                                   &wc_positive_hermitian);
             Wc_freq_q.clear();
             if (opts.output_wc_rf == LIBRPA_SWITCH_ON)
             {
@@ -907,7 +914,7 @@ void librpa_int::api::build_gw_sigma_for_task(
             }
             auto sigma = pds->p_g0w0->build_thermal_spacetime(
                 pds->basis_aux, pds->cs_data, std::move(signed_wc), pds->desc_abf, transform,
-                opts.use_gpu == LIBRPA_SWITCH_ON, routing);
+                opts.use_gpu == LIBRPA_SWITCH_ON, wc_positive_hermitian, routing);
             pds->p_g0w0->set_thermal_sigc(std::move(sigma));
         }
         catch (...)
