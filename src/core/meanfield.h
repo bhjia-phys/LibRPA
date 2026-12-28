@@ -275,6 +275,17 @@ ComplexMatrix get_symmetry_restored_dmat_cplx_R(
     const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets = nullptr,
     const symmetry_kstar_representative_indices_t* representative_k_indices = nullptr);
 
+std::map<Vector3_Order<int>, ComplexMatrix> get_symmetry_restored_dmat_cplx_Rs(
+    const SymmetryContext& ctx,
+    const std::vector<SpeciesBasisLayout>& wfc_layouts,
+    const MeanField& mf,
+    int ispin, int ispinor_bra, int ispinor_ket,
+    const std::vector<Vector3_Order<double>>& kfrac_list,
+    const std::vector<Vector3_Order<int>>& Rs,
+    const std::map<atom_t, size_t>& atom_nw,
+    const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets = nullptr,
+    const symmetry_kstar_representative_indices_t* representative_k_indices = nullptr);
+
 /*!
  * @brief Four-channel spinor variant of get_symmetry_restored_dmat_cplx_R.
  *

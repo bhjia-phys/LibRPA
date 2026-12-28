@@ -354,6 +354,17 @@ static void build_dmat_libri_kserial(
             &member_kfrac_targets,
             restore_symmetry_kstars_from_full_grid ? &full_grid_kstar_representatives : nullptr);
     }
+    else if ((restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid) &&
+             !map_R_IJs.empty())
+    {
+        std::vector<Vector3_Order<int>> Rs_all;
+        Rs_all.reserve(map_R_IJs.size());
+        for (const auto &R_IJs : map_R_IJs) Rs_all.push_back(R_IJs.first);
+        density = get_symmetry_restored_dmat_cplx_Rs(
+            symmetry_context, wfc_layouts, mf, ispin, ispinor_bra, ispinor_ket, kfrac_list, Rs_all,
+            atom_nw, &member_kfrac_targets,
+            restore_symmetry_kstars_from_full_grid ? &full_grid_kstar_representatives : nullptr);
+    }
     else if (!restore_symmetry_kstars && !restore_symmetry_kstars_from_full_grid)
     {
         const std::vector<Vector3_Order<int>> cells =
@@ -372,14 +383,14 @@ static void build_dmat_libri_kserial(
                    : ispinor_bra == 0 && ispinor_ket == 1 ? std::move(spinor_density.at(R).b01)
                    : ispinor_bra == 1 && ispinor_ket == 0 ? std::move(spinor_density.at(R).b10)
                                                           : std::move(spinor_density.at(R).b11))
-                : (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
-                      ? restore_dmat_channel(R, &member_kfrac_targets,
-                                             restore_symmetry_kstars_from_full_grid
-                                                 ? &full_grid_kstar_representatives
-                                                 : nullptr)
-                      : density.empty()
-                            ? mf.get_dmat_cplx_R(ispin, ispinor_bra, ispinor_ket, kfrac_list, R)
-                            : std::move(density.at(R));
+                : !density.empty()
+                      ? std::move(density.at(R))
+                      : (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
+                            ? restore_dmat_channel(R, &member_kfrac_targets,
+                                                   restore_symmetry_kstars_from_full_grid
+                                                       ? &full_grid_kstar_representatives
+                                                       : nullptr)
+                            : mf.get_dmat_cplx_R(ispin, ispinor_bra, ispinor_ket, kfrac_list, R);
         // global::ofs_myid << R << std::endl;
         // print_complex_matrix("dmat_cplx[R]", dmat_cplx, global::ofs_myid, true);
         omp_lock_t dmat_lock;

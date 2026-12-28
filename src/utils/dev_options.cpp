@@ -10,7 +10,11 @@ DevOptions::DevOptions() :
     use_wc_q_batch(false),
     use_gpu_q_batch(std::nullopt),
     use_real_dense_gw_wc(true),
-    use_mixed_type_ddla(false)
+    use_mixed_type_ddla(false),
+    sigc_ks_fast(true),
+    chi0_q_batch_auto(true),
+    chi0_q_batch_auto_gpu(true),
+    wc_q_pool(true)
 {}
 
 namespace global

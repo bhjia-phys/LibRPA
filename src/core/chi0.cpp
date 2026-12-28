@@ -51,9 +51,7 @@
 #include "utils_atomic_basis_blacs.h"
 #ifdef LIBRPA_USE_LIBRI
 #include "../utils/libri_contraction_device.h"
-#ifdef LIBRPA_USE_LIBGDLA
 #include "chi0_q_batch.h"
-#endif
 #include <RI/physics/RPA.h>
 #endif
 #include <map>
@@ -2968,13 +2966,25 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
 
     RI::RPA<int, int, 3, Tdata> rpa;
     global::profiler.start("chi0_libri_routing_set_parallel");
+    int auto_chi0_q_batch_flags[2] = {
+        global::dev_opts.chi0_q_batch_auto ? 1 : 0,
+        global::dev_opts.chi0_q_batch_auto_gpu ? 1 : 0,
+    };
+    MPI_Bcast(auto_chi0_q_batch_flags, 2, MPI_INT, 0, comm_h.comm);
+    const bool allow_auto_chi0_q_batch = (auto_chi0_q_batch_flags[0] != 0);
+    const bool allow_auto_chi0_q_batch_gpu = (auto_chi0_q_batch_flags[1] != 0);
+    const bool device_batch =
+        global::dev_opts.use_gpu_q_batch.value_or(
+            (gpu_q_batch() || (use_gpu && allow_auto_chi0_q_batch_gpu)) &&
+            !global::dev_opts.use_chi0_q_batch);
+    const bool batch_chi0 =
+        allow_auto_chi0_q_batch || global::dev_opts.use_chi0_q_batch ||
+        global::dev_opts.use_gpu_q_batch.value_or(false) || gpu_q_batch();
 #ifdef LIBRPA_USE_LIBGDLA
     std::optional<gdla::contractions::Polarizability> gdla_rpa;
     using PeriodicChi0 = gdla::contractions::PeriodicPolarizability<Tdata>;
     std::optional<PeriodicChi0> gdla_periodic_rpa;
     std::optional<GdlaChi0Dispatch> last_gdla_chi0_dispatch;
-    const bool device_batch = gpu_q_batch();
-    const bool batch_chi0 = global::dev_opts.use_chi0_q_batch || device_batch;
     if (request_gdla)
     {
         const bool image_resolved = gdla_periodic_grid(pbc) ||
@@ -3666,10 +3676,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     map<double, map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>>
                         chi0_tau_q;
                     bool batched = false;
-#ifdef LIBRPA_USE_LIBGDLA
                     if constexpr (std::is_same_v<Tdata, double>)
                     {
-                        if (batch_chi0 && gdla_periodic_rpa)
+                        if (batch_chi0 && release_input && mf.get_n_spinor() == 1)
                         {
                             profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
                             batched = chi0_q_batch::transform(
@@ -3682,7 +3691,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                 global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
                         }
                     }
-                    else if (batch_chi0 && gdla_periodic_rpa && qlist.size() < pbc.Rlist.size())
+                    else if (batch_chi0 && qlist.size() < pbc.Rlist.size())
                     {
                         profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
                         batched = chi0_q_batch::transform_spinor(
@@ -3692,7 +3701,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         profiler.stop("chi0_q_batch");
                         if (batched && release_input) chi0s_IJR.clear();
                     }
-#endif
                     if (!batched)
                     {
                         profiler.start("chi0_libri_routing_ft_Rq");
@@ -3702,10 +3710,9 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         profiler.stop("chi0_libri_routing_ft_Rq");
                         if (release_input) chi0s_IJR.clear();
                         profiler.start("shrink_chi0_abfs", "Do shrink transformation");
-#ifdef LIBRPA_USE_LIBGDLA
                         if constexpr (std::is_same_v<Tdata, std::complex<double>>)
                         {
-                            if (batch_chi0 && gdla_periodic_rpa)
+                            if (batch_chi0)
                             {
                                 batched = chi0_q_batch::shrink(
                                     chi0_tau_q[tau_target], qlist, sinvS, abf_Cs, atbasis_abf,
@@ -3715,7 +3722,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                                         << "complex chi0 q batch unavailable, using ScaLAPACK\n";
                             }
                         }
-#endif
                         if (!batched)
                             shrink_abfs_chi0(chi0_tau_q[tau_target], sinvS, qlist, abf_Cs,
                                              atbasis_abf, blacs_ctxt_h);
@@ -5247,14 +5253,26 @@ void Chi0::unfold_abfs_Wc_q(
     using global::profiler;
     using global::ofs_myid;
 
-#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
-    if (wc_q_batch())
+#ifdef LIBRPA_USE_LIBRI
     {
-        const std::size_t limit = libri_collect_max_bytes > 0 ? libri_collect_max_bytes : 0;
-        if (chi0_q_batch::unfold(Wc_q, qlist, sinvS, abf_unfold, atbasis_abf, blacs_ctxt_h,
-                                 limit, gpu_q_batch()))
-            return;
-        ofs_myid << "Wc q batch unavailable, using ScaLAPACK\n";
+        int unfold_q_batch_flags[2] = {
+            global::dev_opts.chi0_q_batch_auto ? 1 : 0,
+            global::dev_opts.chi0_q_batch_auto_gpu ? 1 : 0,
+        };
+        const auto &unfold_comm = blacs_ctxt_h.comm_h();
+        MPI_Bcast(unfold_q_batch_flags, 2, MPI_INT, 0, unfold_comm.comm);
+        const bool enable_unfold_batch = (unfold_q_batch_flags[0] != 0) || wc_q_batch();
+        const bool use_gpu_unfold =
+            global::dev_opts.use_gpu_q_batch.value_or(
+                gpu_q_batch() && (unfold_q_batch_flags[1] != 0));
+        if (enable_unfold_batch)
+        {
+            const std::size_t limit = libri_collect_max_bytes > 0 ? libri_collect_max_bytes : 0;
+            if (chi0_q_batch::unfold(Wc_q, qlist, sinvS, abf_unfold, atbasis_abf, blacs_ctxt_h,
+                                     limit, use_gpu_unfold))
+                return;
+            ofs_myid << "Wc q batch unavailable, using ScaLAPACK\n";
+        }
     }
 #endif
 

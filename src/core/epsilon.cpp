@@ -4514,7 +4514,40 @@ WcFreqQResult compute_Wc_freq_q(
     const bool gamma_only = qpoints.size() == 1 && is_gamma_point(qpoints.front()) &&
         chi0.pbc.get_n_cells_bvk() == 1 && chi0.pbc.kfrac_list.size() == 1 &&
         is_gamma_point(chi0.pbc.kfrac_list.front());
-    if (n_q_groups == 1 || qpoints.empty() || gamma_only)
+    int auto_q_pool_env = global::dev_opts.wc_q_pool ? 1 : 0;
+    MPI_Bcast(&auto_q_pool_env, 1, MPI_INT, 0, world.comm);
+    std::vector<Vector3_Order<double>> gamma_qpoints;
+    std::vector<Vector3_Order<double>> pool_qpoints;
+    std::vector<std::size_t> pool_q_orig_idx;
+    if (!enabled)
+    {
+        for (std::size_t iq = 0; iq < qpoints.size(); ++iq)
+        {
+            if (is_gamma_point(qpoints[iq]) && df_headwing != nullptr)
+                gamma_qpoints.push_back(qpoints[iq]);
+            else
+            {
+                pool_qpoints.push_back(qpoints[iq]);
+                pool_q_orig_idx.push_back(iq);
+            }
+        }
+    }
+    else
+    {
+        pool_qpoints = qpoints;
+        pool_q_orig_idx.resize(qpoints.size());
+        for (std::size_t iq = 0; iq < qpoints.size(); ++iq) pool_q_orig_idx[iq] = iq;
+    }
+    int auto_q_pool_flag = 0;
+#ifdef LIBRPA_USE_LIBRI
+    if (!enabled && auto_q_pool_env != 0 && world.nprocs > 1 && pool_qpoints.size() >= 2 &&
+        !gamma_only && ad.m() > 0 && ad.m() == ad.n() && ad.m() <= 1024)
+        auto_q_pool_flag = 1;
+#endif
+    world.allreduce(MPI_IN_PLACE, &auto_q_pool_flag, 1, MPI_MIN);
+    const bool use_auto_q_pool = (auto_q_pool_flag != 0);
+    const int eff_n_q_groups = use_auto_q_pool ? world.nprocs : n_q_groups;
+    if (eff_n_q_groups == 1 || qpoints.empty() || gamma_only)
         return compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc, sqrt_coulomb_threshold,
             replace_w_head, option_dielect_func, epsmac_LF_imagfreq, df_headwing,
             blacs_h, ad, debug, output_dir, use_gpu_replace_scalapack,
@@ -4522,20 +4555,52 @@ WcFreqQResult compute_Wc_freq_q(
 #ifndef LIBRPA_USE_LIBRI
     throw LIBRPA_RUNTIME_ERROR("W q parallelism requires LibRI");
 #else
-    // Use the existing SCF group decomposition, including its rank order.
+    WcMatrices result;
+    if (use_auto_q_pool && !gamma_qpoints.empty())
+    {
+        // Keep Gamma with head/wing on the caller's world BLACS context because
+        // metallic static head/wing rewrites instantiate descriptors on world blacs_h.
+        // Pass nullptr cache here so the multi-q pool cache stays hot across iterations.
+        auto gamma_res = compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc,
+            sqrt_coulomb_threshold, replace_w_head, option_dielect_func,
+            epsmac_LF_imagfreq, df_headwing, blacs_h, ad, debug, output_dir,
+            use_gpu_replace_scalapack, eigensolver_method, linear_algorithm,
+            gamma_qpoints, nullptr, 0, nullptr, 1);
+        result = std::move(gamma_res.complex_q);
+    }
+    // Use either the existing SCF group decomposition or an automatic 1x1 per-rank q-pool.
     // Separate W handles keep numerical resource ownership local to this call.
-    KPointBlacsParallelContext pool(scf.process_shape(), world.comm,
-        std::max<int>(n_q_groups, qpoints.size()), scf.blacs_h.layout, scf.rank_layout());
+    const KPointBlacsProcessShape pool_shape =
+        use_auto_q_pool ? KPointBlacsProcessShape(eff_n_q_groups, 1, true) : scf.process_shape();
+    const CTXT_LAYOUT pool_layout = use_auto_q_pool ? CTXT_LAYOUT::R : scf.blacs_h.layout;
+    const auto pool_rank_layout =
+        use_auto_q_pool ? KPointBlacsRankLayout::CONTIGUOUS_BLACS : scf.rank_layout();
+    KPointBlacsParallelContext pool(pool_shape, world.comm,
+        std::max<int>(eff_n_q_groups, static_cast<int>(pool_qpoints.size())),
+        pool_layout, pool_rank_layout);
     auto &grid = pool.blacs_h;
-    if (grid.nprows != scf.blacs_h.nprows || grid.npcols != scf.blacs_h.npcols)
+    if (!use_auto_q_pool &&
+        (grid.nprows != scf.blacs_h.nprows || grid.npcols != scf.blacs_h.npcols))
         grid.set_grid(scf.blacs_h.nprows, scf.blacs_h.npcols, scf.blacs_h.layout);
+    const int n = ad.m();
+    // For an automatic 1x1 per-rank q-pool (n <= 1024), keep linear algebra on direct
+    // single-rank CPU ScaLAPACK/LAPACK: a 1-rank subcommunicator DDLA GPU handle would
+    // map local_rank=0 to GPU 0 on all ranks simultaneously and incur per-call RCCL/PCIe overhead.
+    const bool pool_use_gpu = !use_auto_q_pool && use_gpu_replace_scalapack;
+    const std::string pool_eigensolver_method =
+        (use_auto_q_pool && !pool_use_gpu && eigensolver_method == "ddla")
+            ? std::string("scalapack")
+            : eigensolver_method;
+    const std::string pool_linear_algorithm =
+        (use_auto_q_pool && !pool_use_gpu && linear_algorithm == "ddla")
+            ? std::string("scalapack")
+            : linear_algorithm;
 #ifdef LIBRPA_USE_DDLA
-    if (use_gpu_replace_scalapack) grid.init_ddla_handle(ddla::DdlaBackend::GPU);
-    else if (linear_algorithm == "ddla" || eigensolver_method == "ddla")
+    if (pool_use_gpu) grid.init_ddla_handle(ddla::DdlaBackend::GPU);
+    else if (pool_linear_algorithm == "ddla" || pool_eigensolver_method == "ddla")
         grid.init_ddla_handle(ddla::DdlaBackend::CPU);
 #endif
     ArrayDesc local_desc(grid);
-    const int n = ad.m();
     const int nb = get_capped_blacs_block_size(n, std::min(128, ad.nb()), grid);
     local_desc.init(n, n, nb, nb, 0, 0);
     validate_wc_local_matrix_size(local_desc, world);
@@ -4544,7 +4609,7 @@ WcFreqQResult compute_Wc_freq_q(
     prepare_wc_input_collectively(world, "collection request", [&]
     {
         collection_request = make_wc_collection_request(chi0.atbasis_abf, local_desc);
-        response_plan.init(chi0, n_q_groups);
+        response_plan.init(chi0, eff_n_q_groups);
     });
     int capacity = response_plan.capacity;
     world.allreduce(MPI_IN_PLACE, &capacity, 1, MPI_MIN);
@@ -4567,11 +4632,11 @@ WcFreqQResult compute_Wc_freq_q(
         pool_key.use_2d_dielectric = df_headwing && df_headwing->use_2d_dielectric;
         pool_key.has_head_data = !epsmac_LF_imagfreq.empty();
         pool_key.use_real_gamma = false;
-        pool_key.use_gpu = use_gpu_replace_scalapack;
-        pool_key.eigensolver_method = eigensolver_method;
-        pool_key.linear_algorithm = linear_algorithm;
+        pool_key.use_gpu = pool_use_gpu;
+        pool_key.eigensolver_method = pool_eigensolver_method;
+        pool_key.linear_algorithm = pool_linear_algorithm;
         pool_key.n_abf = n;
-        pool_key.n_q_groups = n_q_groups;
+        pool_key.n_q_groups = eff_n_q_groups;
         pool_key.nprows = grid.nprows;
         pool_key.npcols = grid.npcols;
         pool_key.myprow = grid.myprow;
@@ -4586,23 +4651,23 @@ WcFreqQResult compute_Wc_freq_q(
             active_cache->key = std::move(pool_key);
         }
     }
-    global::lib_printf_root("W q parallelism: %d groups, %d MPI ranks per group, %d x %d BLACS grid\n",
-        n_q_groups, world.nprocs / n_q_groups, grid.nprows, grid.npcols);
+    global::lib_printf_root("W q parallelism: %d groups, %d MPI ranks per group, %d x %d BLACS grid%s\n",
+        eff_n_q_groups, world.nprocs / eff_n_q_groups, grid.nprows, grid.npcols,
+        use_auto_q_pool ? " (auto)" : "");
     WcPoolCollectPlan collect_plan;
     if (!response_plan.restore)
-        collect_plan.init(chi0.atbasis_abf, local_desc, pool.kpoint_group_id(), n_q_groups,
+        collect_plan.init(chi0.atbasis_abf, local_desc, pool.kpoint_group_id(), eff_n_q_groups,
                           collection_request.symmetry_pairs, world);
     WcPoolRedistributePlan redist_plan;
-    redist_plan.init(local_desc, ad, pool.kpoint_group_id(), n_q_groups,
+    redist_plan.init(local_desc, ad, pool.kpoint_group_id(), eff_n_q_groups,
                      grid.nprows, grid.npcols, world);
     const auto freq_nodes = chi0.tfg.get_freq_nodes();
-    WcMatrices result;
-    for (std::size_t wave = 0; wave < qpoints.size(); wave += n_q_groups)
+    for (std::size_t wave = 0; wave < pool_qpoints.size(); wave += eff_n_q_groups)
     {
         WcPreparedInputs input{collection_request};
-        const auto end = std::min(qpoints.size(), wave + n_q_groups);
+        const auto end = std::min(pool_qpoints.size(), wave + eff_n_q_groups);
         printf_comm_root(world, "Computing Wc(q) batch, %zu-%zu / %zu\n",
-                         wave + 1, end, qpoints.size());
+                         wave + 1, end, pool_qpoints.size());
         global::profiler.start("epsilon_q_pool_collect");
         std::vector<int> q_cached(end - wave, active_cache != nullptr ? 1 : 0);
         if (active_cache != nullptr)
@@ -4610,7 +4675,7 @@ WcFreqQResult compute_Wc_freq_q(
             for (std::size_t iq = wave; iq < end; ++iq)
             {
                 const bool target = pool.kpoint_group_id() == static_cast<int>(iq - wave);
-                if (target && !active_cache->entries.count(qpoints[iq])) q_cached[iq - wave] = 0;
+                if (target && !active_cache->entries.count(pool_qpoints[iq])) q_cached[iq - wave] = 0;
             }
             MPI_Allreduce(MPI_IN_PLACE, q_cached.data(), static_cast<int>(q_cached.size()),
                           MPI_INT, MPI_MIN, world.comm);
@@ -4621,10 +4686,10 @@ WcFreqQResult compute_Wc_freq_q(
             const bool target = pool.kpoint_group_id() == static_cast<int>(iq - wave);
             // The descriptor and basis do not change between q points or frequencies.
             const auto &request = target ? collection_request : empty_request;
-            auto veps = collect_wc_coulomb(chi0, coulmat_eps, qpoints[iq], world, local_desc, target, request);
+            auto veps = collect_wc_coulomb(chi0, coulmat_eps, pool_qpoints[iq], world, local_desc, target, request);
             if (!shared_coulomb_pool)
             {
-                auto vwc = collect_wc_coulomb(chi0, coulmat_wc, qpoints[iq], world, local_desc, target, request, true);
+                auto vwc = collect_wc_coulomb(chi0, coulmat_wc, pool_qpoints[iq], world, local_desc, target, request, true);
                 if (target) input.coulomb_wc = std::move(vwc);
             }
             if (target) input.coulomb_eps = std::move(veps);
@@ -4632,7 +4697,7 @@ WcFreqQResult compute_Wc_freq_q(
         const std::size_t iq_local = wave + pool.kpoint_group_id();
         const bool collected_batched =
             !response_plan.restore &&
-            collect_plan.collect_wave(chi0, freq_nodes, qpoints, wave, end, iq_local,
+            collect_plan.collect_wave(chi0, freq_nodes, pool_qpoints, wave, end, iq_local,
                                       local_desc, world, input.chi0);
         if (!collected_batched)
         {
@@ -4643,7 +4708,7 @@ WcFreqQResult compute_Wc_freq_q(
                 const auto &request = target ? collection_request : empty_request;
                 for (double freq : freq_nodes)
                 {
-                    auto response = collect_wc_chi0(chi0, freq, qpoints, first, last, iq_local,
+                    auto response = collect_wc_chi0(chi0, freq, pool_qpoints, first, last, iq_local,
                                                     response_plan, world, local_desc, request);
                     prepare_wc_input_collectively(world, "chi0 retention", [&]
                     {
@@ -4662,12 +4727,12 @@ WcFreqQResult compute_Wc_freq_q(
             if (iq < end)
             {
                 global::ofs_myid << "W q task: group=" << pool.kpoint_group_id()
-                    << " q_index=" << iq << " pool_rank=" << grid.myid << '\n';
+                    << " q_index=" << pool_q_orig_idx[iq] << " pool_rank=" << grid.myid << '\n';
                 auto screened = compute_Wc_freq_q_impl(chi0, coulmat_eps, coulmat_wc,
                     sqrt_coulomb_threshold, replace_w_head, option_dielect_func,
                     epsmac_LF_imagfreq, df_headwing, grid, local_desc, debug, output_dir,
-                    use_gpu_replace_scalapack, eigensolver_method, linear_algorithm,
-                    {qpoints[iq]}, &input, iq, active_cache, n_q_groups);
+                    pool_use_gpu, pool_eigensolver_method, pool_linear_algorithm,
+                    {pool_qpoints[iq]}, &input, pool_q_orig_idx[iq], active_cache, eff_n_q_groups);
                 if (!screened.real_q.empty())
                     throw LIBRPA_RUNTIME_ERROR("W q groups require complex multi-k screening");
                 local = std::move(screened.complex_q);
@@ -4679,7 +4744,7 @@ WcFreqQResult compute_Wc_freq_q(
         check_chi0_collective_error(world, error);
         global::profiler.start("epsilon_q_pool_redistribute");
         const bool redistributed_batched =
-            redist_plan.redistribute_wave(local, result, freq_nodes, qpoints, wave, end,
+            redist_plan.redistribute_wave(local, result, freq_nodes, pool_qpoints, wave, end,
                                           iq_local, ad, world);
         if (!redistributed_batched)
         {
@@ -4693,11 +4758,11 @@ WcFreqQResult compute_Wc_freq_q(
                 for (double freq : freq_nodes)
                 {
                     auto block = init_local_mat<std::complex<double>>(ad, MAJOR::COL);
-                    const auto data = source ? local.at(freq).at(qpoints[item]).ptr() : &dummy;
+                    const auto data = source ? local.at(freq).at(pool_qpoints[item]).ptr() : &dummy;
                     ScalapackConnector::pgemr2d_f(n, n, data, 1, 1, source_desc.data(),
                         block.ptr(), 1, 1, ad.desc, blacs_h.ictxt);
-                    if (source) local.at(freq).erase(qpoints[item]);
-                    result[freq].emplace(qpoints[item], std::move(block));
+                    if (source) local.at(freq).erase(pool_qpoints[item]);
+                    result[freq].emplace(pool_qpoints[item], std::move(block));
                 }
             }
         }
@@ -4707,8 +4772,9 @@ WcFreqQResult compute_Wc_freq_q(
     }
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
     pool.finalize();
-    // Pool destruction selects its own handle's device; restore caller handle.
-    if (use_gpu_replace_scalapack) ddla::DDLA_CHECK(ddla::ddlaSetDevice(blacs_h.ddla_handle));
+    // Pool destruction selects its own handle's device; restore caller handle if active.
+    if (use_gpu_replace_scalapack && blacs_h.ddla_handle != nullptr)
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(blacs_h.ddla_handle));
 #endif
     WcFreqQResult output;
     output.complex_q = std::move(result);

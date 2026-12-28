@@ -21,7 +21,7 @@ void parse(const std::string &path, const std::string &settings, bool set_cpu_de
 {
     driver::driver_params = driver::DriverParams{};
     librpa_init_options(&driver::opts);
-    librpa_int::global::dev_opts.use_mixed_type_ddla = false;
+    librpa_int::global::dev_opts = librpa_int::DevOptions{};
     {
         std::ofstream input(path);
         input << "task = " << task << "\n";
@@ -350,6 +350,23 @@ int main(int argc, char **argv)
                     driver::driver_params.scgw_restart_file == "prev.bin" &&
                     driver::driver_params.scgw_checkpoint_file == "next.bin",
                 "explicit scgw_hartree_inner/restart/checkpoint overrides were not preserved");
+
+        parse(path, "");
+        require(librpa_int::global::dev_opts.sigc_ks_fast &&
+                    librpa_int::global::dev_opts.chi0_q_batch_auto &&
+                    librpa_int::global::dev_opts.chi0_q_batch_auto_gpu &&
+                    librpa_int::global::dev_opts.wc_q_pool,
+                "default-on acceleration fast-path DevOptions must default to true");
+        parse(path,
+              "sigc_ks_fast = false\n"
+              "chi0_q_batch_auto = false\n"
+              "chi0_q_batch_auto_gpu = false\n"
+              "wc_q_pool = false\n");
+        require(!librpa_int::global::dev_opts.sigc_ks_fast &&
+                    !librpa_int::global::dev_opts.chi0_q_batch_auto &&
+                    !librpa_int::global::dev_opts.chi0_q_batch_auto_gpu &&
+                    !librpa_int::global::dev_opts.wc_q_pool,
+                "acceleration fast-path DevOptions were not read from the input file");
         std::cout << "BACKEND_INPUT_TEST_PASS\n";
         return 0;
     }

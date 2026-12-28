@@ -812,6 +812,135 @@ symmetry_kstar_member_kfrac_targets_t build_symmetry_kstar_member_kfrac_targets(
     return targets;
 }
 
+std::map<Vector3_Order<int>, ComplexMatrix> get_symmetry_restored_dmat_cplx_Rs(
+    const SymmetryContext& ctx,
+    const std::vector<SpeciesBasisLayout>& wfc_layouts,
+    const MeanField& mf,
+    const int ispin,
+    const int ispinor_bra,
+    const int ispinor_ket,
+    const std::vector<Vector3_Order<double>>& kfrac_list,
+    const std::vector<Vector3_Order<int>>& Rs,
+    const std::map<atom_t, size_t>& atom_nw,
+    const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets,
+    const symmetry_kstar_representative_indices_t* representative_k_indices)
+{
+    const auto restore_entries = build_symmetry_kstar_restore_entries(
+        ctx, wfc_layouts, mf, kfrac_list, atom_nw, representative_k_indices);
+    validate_symmetry_kstar_member_kfrac_targets(restore_entries, member_kfrac_targets);
+
+    std::map<Vector3_Order<int>, ComplexMatrix> dmat_Rs;
+    if (Rs.empty()) return dmat_Rs;
+
+    const int n_aos = mf.get_n_aos();
+    const std::size_t n_ao2 = static_cast<std::size_t>(n_aos) * static_cast<std::size_t>(n_aos);
+    const std::size_t n_R = Rs.size();
+    std::size_t n_members = 0;
+    for (const auto& entry : restore_entries) n_members += entry.star->members.size();
+    if (n_ao2 == 0 || n_members == 0)
+    {
+        for (const auto& R : Rs) dmat_Rs[R] = ComplexMatrix(n_aos, n_aos);
+        return dmat_Rs;
+    }
+
+    struct ScalarMemberPlan
+    {
+        std::size_t ientry = 0;
+        bool time_reversal = false;
+        SparseSymmetryRotation sparse;
+    };
+    std::vector<ScalarMemberPlan> member_plans;
+    member_plans.reserve(n_members);
+    std::vector<cplxdb> phases_col(n_members * n_R);
+    std::size_t im_flat = 0;
+    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+    {
+        const auto& entry = restore_entries[ientry];
+        const auto& star = *entry.star;
+        for (std::size_t imember = 0; imember != star.members.size(); ++imember, ++im_flat)
+        {
+            const auto& member = star.members[imember];
+            const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
+                member, member_kfrac_targets, ientry, imember);
+            for (std::size_t iR = 0; iR != n_R; ++iR)
+            {
+                const double angle = -(k_bz_target * Rs[iR]) * TWO_PI;
+                phases_col[im_flat + iR * n_members] =
+                    entry.star_factor * cplxdb(std::cos(angle), std::sin(angle));
+            }
+            const ComplexMatrix transform = build_symmetry_kspace_operator_transform_matrix(
+                ctx, wfc_layouts, member, atom_nw, entry.k_source, member.time_reversal,
+                &k_bz_target);
+            member_plans.push_back(ScalarMemberPlan{
+                ientry,
+                member.time_reversal,
+                SparseSymmetryRotation(transform),
+            });
+        }
+    }
+
+    std::vector<ComplexMatrix> dmat_ibz_entries;
+    dmat_ibz_entries.reserve(restore_entries.size());
+    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+    {
+        dmat_ibz_entries.push_back(
+            mf.get_dmat_cplx(ispin, ispinor_bra, ispinor_ket, restore_entries[ientry].ik_mf));
+    }
+
+    const std::size_t k_tile_cap = std::max<std::size_t>(
+        1, std::min<std::size_t>(n_members, (32ULL << 20) / (n_ao2 * sizeof(cplxdb))));
+    std::vector<cplxdb> D_tile(n_ao2 * k_tile_cap);
+    std::vector<cplxdb> P_tile(k_tile_cap * n_R);
+    std::vector<cplxdb> D_R(n_ao2 * n_R, cplxdb(0.0, 0.0));
+
+    for (std::size_t tile_start = 0; tile_start < n_members; tile_start += k_tile_cap)
+    {
+        const std::size_t n_act = std::min(k_tile_cap, n_members - tile_start);
+        const auto n_act_s = static_cast<std::ptrdiff_t>(n_act);
+#pragma omp parallel for schedule(static) if (n_act > 1)
+        for (std::ptrdiff_t itile_s = 0; itile_s < n_act_s; ++itile_s)
+        {
+            const auto itile = static_cast<std::size_t>(itile_s);
+            const auto& plan = member_plans[tile_start + itile];
+            const auto& dmat_ibz = dmat_ibz_entries[plan.ientry];
+            std::vector<cplxdb> scratch(static_cast<std::size_t>(n_aos));
+            cplxdb* dst = D_tile.data() + itile * n_ao2;
+            for (int i = 0; i < n_aos; ++i)
+            {
+                plan.sparse.multiply_row(i, dmat_ibz.c, n_aos, scratch.data());
+                cplxdb* dst_row = dst + static_cast<std::size_t>(i) * static_cast<std::size_t>(n_aos);
+                if (plan.time_reversal)
+                {
+                    for (int j = 0; j < n_aos; ++j)
+                        dst_row[j] = std::conj(plan.sparse.multiply_adjoint_column(scratch.data(), j));
+                }
+                else
+                {
+                    for (int j = 0; j < n_aos; ++j)
+                        dst_row[j] = plan.sparse.multiply_adjoint_column(scratch.data(), j);
+                }
+            }
+        }
+
+        for (std::size_t iR = 0; iR != n_R; ++iR)
+            std::memcpy(P_tile.data() + iR * n_act,
+                        phases_col.data() + iR * n_members + tile_start,
+                        n_act * sizeof(cplxdb));
+        LapackConnector::gemm_f('N', 'N', static_cast<int>(n_ao2), static_cast<int>(n_R),
+                                static_cast<int>(n_act), cplxdb(1.0, 0.0), D_tile.data(),
+                                static_cast<int>(n_ao2), P_tile.data(), static_cast<int>(n_act),
+                                cplxdb(1.0, 0.0), D_R.data(), static_cast<int>(n_ao2));
+    }
+
+    for (std::size_t iR = 0; iR != n_R; ++iR)
+    {
+        auto& mat = dmat_Rs[Rs[iR]];
+        mat.create(n_aos, n_aos);
+        std::memcpy(mat.c, D_R.data() + iR * n_ao2, n_ao2 * sizeof(cplxdb));
+    }
+    return dmat_Rs;
+}
+
 ComplexMatrix get_symmetry_restored_dmat_cplx_R(
     const SymmetryContext& ctx,
     const std::vector<SpeciesBasisLayout>& wfc_layouts,
@@ -825,32 +954,10 @@ ComplexMatrix get_symmetry_restored_dmat_cplx_R(
     const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets,
     const symmetry_kstar_representative_indices_t* representative_k_indices)
 {
-    const auto restore_entries = build_symmetry_kstar_restore_entries(
-        ctx, wfc_layouts, mf, kfrac_list, atom_nw, representative_k_indices);
-    validate_symmetry_kstar_member_kfrac_targets(restore_entries, member_kfrac_targets);
-    ComplexMatrix dmat_cplx(mf.get_n_aos(), mf.get_n_aos());
-
-    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
-    {
-        const auto& entry = restore_entries[ientry];
-        const auto& star = *entry.star;
-        const auto dmat_ibz = mf.get_dmat_cplx(ispin, ispinor_bra, ispinor_ket, entry.ik_mf);
-
-        for (std::size_t imember = 0; imember != star.members.size(); ++imember)
-        {
-            const auto& member = star.members[imember];
-            const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
-                member, member_kfrac_targets, ientry, imember);
-            const auto dmat_member = librpa_int::rotate_symmetry_kspace_matrix(
-                ctx, wfc_layouts, member, dmat_ibz, atom_nw, entry.k_source,
-                member.time_reversal, &k_bz_target);
-            const double angle = -(k_bz_target * R) * TWO_PI;
-            const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-            dmat_cplx += (entry.star_factor * kphase) * dmat_member;
-        }
-    }
-
-    return dmat_cplx;
+    auto res = get_symmetry_restored_dmat_cplx_Rs(
+        ctx, wfc_layouts, mf, ispin, ispinor_bra, ispinor_ket, kfrac_list, {R}, atom_nw,
+        member_kfrac_targets, representative_k_indices);
+    return std::move(res.at(R));
 }
 
 std::map<Vector3_Order<int>, SpinorBlocks4<ComplexMatrix>>
@@ -955,9 +1062,11 @@ get_symmetry_restored_dmat_cplx_Rs_spinor(
     for (std::size_t tile_start = 0; tile_start < n_members; tile_start += k_tile_cap)
     {
         const std::size_t n_act = std::min(k_tile_cap, n_members - tile_start);
+        const auto n_act_s = static_cast<std::ptrdiff_t>(n_act);
 #pragma omp parallel for schedule(static) if (n_act > 1)
-        for (std::size_t itile = 0; itile < n_act; ++itile)
+        for (std::ptrdiff_t itile_s = 0; itile_s < n_act_s; ++itile_s)
         {
+            const auto itile = static_cast<std::size_t>(itile_s);
             const auto& plan = member_plans[tile_start + itile];
             const auto& dmat_ibz = dmat_ibz_entries[plan.ientry];
             std::vector<cplxdb> scratch(static_cast<std::size_t>(n_aos));
@@ -1064,6 +1173,14 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
     for (const auto& entry : restore_entries) n_members += entry.star->members.size();
     if (n_ao2 == 0 || n_members == 0) return gf_tau_R;
 
+    struct ScalarMemberPlan
+    {
+        std::size_t ientry = 0;
+        bool time_reversal = false;
+        SparseSymmetryRotation sparse;
+    };
+    std::vector<ScalarMemberPlan> member_plans;
+    member_plans.reserve(n_members);
     std::vector<cplxdb> phases_col(n_members * n_R);
     std::size_t im_flat = 0;
     for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
@@ -1081,6 +1198,14 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
                 phases_col[im_flat + iR * n_members] =
                     entry.star_factor * cplxdb(std::cos(angle), std::sin(angle));
             }
+            const ComplexMatrix transform = build_symmetry_kspace_operator_transform_matrix(
+                ctx, wfc_layouts, member, atom_nw, entry.k_source, member.time_reversal,
+                &k_bz_target);
+            member_plans.push_back(ScalarMemberPlan{
+                ientry,
+                member.time_reversal,
+                SparseSymmetryRotation(transform),
+            });
         }
     }
 
@@ -1093,10 +1218,64 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
     for (const auto tau : imagtimes)
     {
         std::fill(G_R.begin(), G_R.end(), cplxdb(0.0, 0.0));
-        std::size_t n_act = 0;
-        std::size_t tile_start = 0;
-        auto flush_tile = [&]() {
-            if (n_act == 0) return;
+        std::vector<ComplexMatrix> gf_ibz_entries(restore_entries.size());
+        const bool has_prop = mf.has_interacting_propagator();
+        const auto n_entries_s = static_cast<std::ptrdiff_t>(restore_entries.size());
+#pragma omp parallel for schedule(static) if (restore_entries.size() > 1 && !has_prop)
+        for (std::ptrdiff_t ientry_s = 0; ientry_s < n_entries_s; ++ientry_s)
+        {
+            const auto ientry = static_cast<std::size_t>(ientry_s);
+            const auto& entry = restore_entries[ientry];
+            if (has_prop)
+            {
+                if (mf.find_wfc(ispin, ispinor_bra, entry.ik_mf) == nullptr ||
+                    mf.find_wfc(ispin, ispinor_ket, entry.ik_mf) == nullptr)
+                    throw LIBRPA_RUNTIME_ERROR("wfc of requested spinor channel not found");
+                gf_ibz_entries[ientry] = project_ks_propagator_to_ao(
+                    mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf,
+                    mf.get_interacting_propagator()->get_gf_ks_imagtime(
+                        ispin, ispinor_bra, ispinor_ket, entry.ik_mf, tau),
+                    entry.kpoint_weight, band_mask);
+            }
+            else
+            {
+                gf_ibz_entries[ientry] = build_gf_cplx_imagtime_with_prefactor(
+                    mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf,
+                    green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight), band_mask);
+            }
+        }
+
+        for (std::size_t tile_start = 0; tile_start < n_members; tile_start += k_tile_cap)
+        {
+            const std::size_t n_act = std::min(k_tile_cap, n_members - tile_start);
+            const auto n_act_s = static_cast<std::ptrdiff_t>(n_act);
+#pragma omp parallel for schedule(static) if (n_act > 1)
+            for (std::ptrdiff_t itile_s = 0; itile_s < n_act_s; ++itile_s)
+            {
+                const auto itile = static_cast<std::size_t>(itile_s);
+                const auto& plan = member_plans[tile_start + itile];
+                const auto& gf_ibz = gf_ibz_entries[plan.ientry];
+                std::vector<cplxdb> scratch(static_cast<std::size_t>(n_aos));
+                cplxdb* dst = G_tile.data() + itile * n_ao2;
+                for (int i = 0; i < n_aos; ++i)
+                {
+                    plan.sparse.multiply_row(i, gf_ibz.c, n_aos, scratch.data());
+                    cplxdb* dst_row =
+                        dst + static_cast<std::size_t>(i) * static_cast<std::size_t>(n_aos);
+                    if (plan.time_reversal)
+                    {
+                        for (int j = 0; j < n_aos; ++j)
+                            dst_row[j] =
+                                std::conj(plan.sparse.multiply_adjoint_column(scratch.data(), j));
+                    }
+                    else
+                    {
+                        for (int j = 0; j < n_aos; ++j)
+                            dst_row[j] = plan.sparse.multiply_adjoint_column(scratch.data(), j);
+                    }
+                }
+            }
+
             for (std::size_t iR = 0; iR != n_R; ++iR)
                 std::memcpy(P_tile.data() + iR * n_act,
                             phases_col.data() + iR * n_members + tile_start,
@@ -1105,47 +1284,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
                                     static_cast<int>(n_act), cplxdb(1.0, 0.0), G_tile.data(),
                                     static_cast<int>(n_ao2), P_tile.data(), static_cast<int>(n_act),
                                     cplxdb(1.0, 0.0), G_R.data(), static_cast<int>(n_ao2));
-            tile_start += n_act;
-            n_act = 0;
-        };
-
-        for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
-        {
-            const auto& entry = restore_entries[ientry];
-            const auto& star = *entry.star;
-
-            ComplexMatrix gf_ibz;
-            if (mf.has_interacting_propagator())
-            {
-                if (mf.find_wfc(ispin, ispinor_bra, entry.ik_mf) == nullptr ||
-                    mf.find_wfc(ispin, ispinor_ket, entry.ik_mf) == nullptr)
-                    throw LIBRPA_RUNTIME_ERROR("wfc of requested spinor channel not found");
-                gf_ibz = project_ks_propagator_to_ao(
-                    mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf,
-                    mf.get_interacting_propagator()->get_gf_ks_imagtime(
-                        ispin, ispinor_bra, ispinor_ket, entry.ik_mf, tau),
-                    entry.kpoint_weight, band_mask);
-            }
-            else
-            {
-                gf_ibz = build_gf_cplx_imagtime_with_prefactor(
-                    mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf,
-                    green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight), band_mask);
-            }
-
-            for (std::size_t imember = 0; imember != star.members.size(); ++imember)
-            {
-                const auto& member = star.members[imember];
-                const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
-                    member, member_kfrac_targets, ientry, imember);
-                const auto gf_member = librpa_int::rotate_symmetry_kspace_matrix(
-                    ctx, wfc_layouts, member, gf_ibz, atom_nw, entry.k_source,
-                    member.time_reversal, &k_bz_target);
-                std::memcpy(G_tile.data() + n_act * n_ao2, gf_member.c, n_ao2 * sizeof(cplxdb));
-                if (++n_act == k_tile_cap) flush_tile();
-            }
         }
-        flush_tile();
 
         auto& tau_map = gf_tau_R[tau];
         for (std::size_t iR = 0; iR != n_R; ++iR)
@@ -1847,44 +1986,50 @@ static std::map<Vector3_Order<int>, ComplexMatrix> transform_mean_field(
     std::vector<cplxdb> P_tile(k_tile_cap * n_R);
     std::vector<cplxdb> G_R(n_elem * n_R, cplxdb(0.0, 0.0));
 
-    std::size_t n_act = 0;
-    int tile_k0 = 0;
-    auto flush_tile = [&]() {
-        if (n_act == 0) return;
-        for (std::size_t iR = 0; iR != n_R; ++iR)
+    for (int tile_k0 = 0; tile_k0 < nk; tile_k0 += static_cast<int>(k_tile_cap))
+    {
+        const std::size_t n_act =
+            std::min(k_tile_cap, static_cast<std::size_t>(nk - tile_k0));
+        if (tile_k0 == 0)
+        {
+            std::memcpy(G_tile.data(), first_block.c, n_elem * sizeof(cplxdb));
+            for (std::size_t a = 1; a < n_act; ++a)
+            {
+                const ComplexMatrix block = build(static_cast<int>(a));
+                std::memcpy(G_tile.data() + a * n_elem, block.c, n_elem * sizeof(cplxdb));
+            }
+        }
+        else
+        {
+            for (std::size_t a = 0; a < n_act; ++a)
+            {
+                const ComplexMatrix block = build(tile_k0 + static_cast<int>(a));
+                std::memcpy(G_tile.data() + a * n_elem, block.c, n_elem * sizeof(cplxdb));
+            }
+        }
+        for (std::size_t iR = 0; iR < n_R; ++iR)
         {
             const auto &r = out_rs[iR];
             auto *p_col = P_tile.data() + iR * n_act;
             if (tetra_weights.empty())
             {
                 for (std::size_t a = 0; a != n_act; ++a)
-                    p_col[a] = std::polar(1.0, -TWO_PI * (ks[static_cast<std::size_t>(tile_k0) + a] * r));
+                    p_col[a] = std::polar(
+                        1.0, -TWO_PI * (ks[static_cast<std::size_t>(tile_k0) + a] * r));
             }
             else
             {
                 const auto &tw = tetra_weights.at(r);
                 for (std::size_t a = 0; a != n_act; ++a)
-                    p_col[a] = tw.at(static_cast<std::size_t>(tile_k0) + a) * static_cast<double>(nk);
+                    p_col[a] =
+                        tw.at(static_cast<std::size_t>(tile_k0) + a) * static_cast<double>(nk);
             }
         }
         LapackConnector::gemm_f('N', 'N', static_cast<int>(n_elem), static_cast<int>(n_R),
                                 static_cast<int>(n_act), cplxdb(1.0, 0.0), G_tile.data(),
                                 static_cast<int>(n_elem), P_tile.data(), static_cast<int>(n_act),
                                 cplxdb(1.0, 0.0), G_R.data(), static_cast<int>(n_elem));
-        tile_k0 += static_cast<int>(n_act);
-        n_act = 0;
-    };
-
-    std::memcpy(G_tile.data(), first_block.c, n_elem * sizeof(cplxdb));
-    n_act = 1;
-    if (n_act == k_tile_cap) flush_tile();
-    for (int ik = 1; ik < nk; ++ik)
-    {
-        const ComplexMatrix block = build(ik);
-        std::memcpy(G_tile.data() + n_act * n_elem, block.c, n_elem * sizeof(cplxdb));
-        if (++n_act == k_tile_cap) flush_tile();
     }
-    flush_tile();
 
     for (std::size_t iR = 0; iR != n_R; ++iR)
         std::memcpy(out_ptrs[iR]->c, G_R.data() + iR * n_elem, n_elem * sizeof(cplxdb));

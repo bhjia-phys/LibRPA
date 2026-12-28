@@ -882,6 +882,10 @@ void parse_inputfile_to_params(const std::string &fn)
     else dev_opts.use_gpu_q_batch.reset();
     _parse_bool(dev_opts, use_real_dense_gw_wc);
     _parse_bool(dev_opts, use_mixed_type_ddla);
+    _parse_bool(dev_opts, sigc_ks_fast);
+    _parse_bool(dev_opts, chi0_q_batch_auto);
+    _parse_bool(dev_opts, chi0_q_batch_auto_gpu);
+    _parse_bool(dev_opts, wc_q_pool);
 
     // general runtime parameters
     parser.parse_string("output_dir", stmp, flag);

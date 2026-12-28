@@ -293,3 +293,16 @@ imaginary-part diagnostic does not extend the supported input representation.
 The option selects mixed real/complex FP64 products in eligible cRPA
 pair-density contractions. The CPU-handle path keeps the real coefficients
 in native storage. Wc selects its scalar type independently.
+
+## Default-on acceleration fast paths
+
+The following `DevOptions` switches default to `true` and can be set to `false`
+in the standalone driver input for reference comparisons without changing the
+public C/Fortran options ABI:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `sigc_ks_fast` | `true` | Frequency-distributed dense BLAS R-to-k Fourier transform and OpenMP AO-to-KS projection for serial-eigenvector `Sigma_c` (`n_aos <= 1024`, `n_bands <= 1024`). |
+| `chi0_q_batch_auto` | `true` | Automatic batched dense-panel R-to-q Fourier transform and ABF shrink/unfold for scalar `chi0` and `Wc`. |
+| `chi0_q_batch_auto_gpu` | `true` | Device execution of automatic `chi0_q_batch_auto` projection products when `use_gpu` is active. |
+| `wc_q_pool` | `true` | Automatic 1x1 per-rank q-group pool parallelism in `compute_Wc_freq_q` when multiple non-Gamma q-points fit on a single rank (`n_abf <= 1024`). |
