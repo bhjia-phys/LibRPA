@@ -416,6 +416,19 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
                 headwing_basis_aux.nb_total, ds->pbc, ds->comm_h, ds->blacs_h, false, nullptr,
                 nullptr);
             optical->use_2d_dielectric = opts.use_2d_dielectric == LIBRPA_SWITCH_ON;
+            if (opts.use_2d_dielectric == LIBRPA_SWITCH_ON &&
+                ds->strict_2d_auxiliary_monopole_norm_squared > 0.0)
+            {
+                optical->configure_strict_2d_coulomb_head(
+                    true, ds->strict_2d_auxiliary_monopole_norm_squared);
+            }
+            else
+            {
+                optical->configure_strict_2d_coulomb_head(
+                    opts.use_2d_dielectric == LIBRPA_SWITCH_ON);
+            }
+            for (const auto &[atom, c] : ds->atoms.coords_frac)
+                optical->coord_frac[atom] = {c.x, c.y, c.z};
             optical->set_gamma_cell_quad(opts.gamma_cell_quad);
             optical->use_soc = ds->mf.get_n_spinor() > 1;
             optical->debug = global::should_output(LIBRPA_VERBOSE_DEBUG);

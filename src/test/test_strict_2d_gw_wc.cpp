@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -397,6 +398,311 @@ void test_complete_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation,
                   << " max_error=" << maximum_error
                   << " cache_diff=" << cache_diff << std::endl;
 }
+
+void test_multilayer_wc(const BlacsCtxtHandler &blacs_h, const Matz &rotation, bool gpu = false)
+{
+    const int naux = rotation.nr();
+    assert(naux == 4);
+    const int nbody = naux - 1;
+    PeriodicBoundaryData pbc;
+    const double lz = 26.0;
+    pbc.set_latvec({4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, lz});
+    pbc.set_kgrids_kvec(2, 1, 1, {0.0, 0.0, 0.0, PI / 4.0, 0.0, 0.0});
+    pbc.set_kq_mapping({0, 1});
+    AtomicBasis basis_wfc(std::vector<std::size_t>{1, 1});
+    AtomicBasis basis_abf(std::vector<std::size_t>{2, 2});
+    MeanField mf(1, 2, 2, 2);
+    for (int k = 0; k != 2; ++k)
+    {
+        mf.get_eigenvals()[0](k, 0) = -0.5;
+        mf.get_eigenvals()[0](k, 1) = 0.5;
+        mf.get_weight()[0](k, 0) = 1.0;
+        mf.get_weight()[0](k, 1) = 0.0;
+        auto &wfc = mf.get_eigenvectors()[0][0][k];
+        wfc.create(2, 2);
+        wfc.zero_out();
+        wfc(0, 0) = wfc(1, 1) = 1.0;
+    }
+    TFGrids grids(6);
+    grids.generate_minimax(1.0, 8.0);
+    const auto frequencies = grids.get_freq_nodes();
+    velocity_matrix_t velocity;
+    initialize_velocity_matrix(velocity, 1, 2, 2);
+    for (int k = 0; k != 2; ++k)
+        for (int alpha = 0; alpha != 2; ++alpha)
+            velocity[0][k][alpha](0, 1) = velocity[0][k][alpha](1, 0) = 0.25 + 0.1 * alpha;
+
+    Matz root(naux, naux, MAJOR::COL);
+    for (int i = 0; i != naux; ++i) root(i, i) = 4.0 * std::pow(0.5, i);
+    const auto scaled_eigenvectors = rotation * root;
+    const auto sqrt_coulomb = scaled_eigenvectors * rotation.get_transpose(true);
+    const auto coulomb = sqrt_coulomb * sqrt_coulomb;
+
+    atpair_k_cplx_mat_t coulomb_blocks;
+    for (const auto &q : pbc.klist_coul)
+    {
+        if (blacs_h.myid != 0) continue;
+        for (atom_t I = 0; I < 2; ++I)
+        {
+            for (atom_t J = I; J < 2; ++J)
+            {
+                auto block = std::make_shared<ComplexMatrix>(2, 2);
+                for (int i = 0; i != 2; ++i)
+                    for (int j = 0; j != 2; ++j) (*block)(i, j) = coulomb(2 * I + i, 2 * J + j);
+                coulomb_blocks[I][J][q] = block;
+            }
+        }
+    }
+
+    Cs_LRI coefficients;
+    coefficients.use_libri = true;
+    const double transition[4] = {0.2, -0.1, 0.3, 0.15};
+    if (blacs_h.myid == 0)
+    {
+        RI::Tensor<double> t01({2UL, 1UL, 1UL});
+        RI::Tensor<double> t10({2UL, 1UL, 1UL});
+        for (int mu = 0; mu != 2; ++mu)
+        {
+            double v0 = 0.0, v1 = 0.0;
+            for (int lambda = 0; lambda != naux; ++lambda)
+            {
+                v0 += rotation(mu, lambda).real() * transition[lambda];
+                v1 += rotation(2 + mu, lambda).real() * transition[lambda];
+            }
+            t01(mu, 0, 0) = v0;
+            t10(mu, 0, 0) = v1;
+        }
+        coefficients.data_libri[0][{1, {0, 0, 0}}] = t01;
+        coefficients.data_libri[1][{0, {0, 0, 0}}] = t10;
+    }
+
+    KPointBlacsParallelContext kctx(KPointBlacsProcessShape(1, blacs_h.nprocs, true),
+                                    MPI_COMM_WORLD, 2);
+    ArrayDesc desc_wfc(kctx.blacs_h);
+    desc_wfc.init(2, 2, 1, 1, 0, 0);
+    ArrayDesc desc(blacs_h);
+    desc.init(naux, naux, 1, 1, 0, 0);
+    SymmetryContext symmetry;
+    Chi0 response(mf, basis_wfc, basis_abf, pbc, symmetry, grids, kctx, desc_wfc, false, false);
+    std::map<Vector3_Order<double>, ComplexMatrix> no_shrink;
+    const std::vector<atpair_t> local_pairs =
+        blacs_h.myid == 0 ? std::vector<atpair_t>{{0, 0}, {0, 1}, {1, 1}}
+                          : std::vector<atpair_t>{};
+    response.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, coefficients, local_pairs, basis_abf,
+                   no_shrink, blacs_h);
+    const auto saved_response = response.get_chi0_q();
+
+    auto collect_two_atom_chi = [&](double freq, const Vector3_Order<double> &q) {
+        Matz result(naux, naux, MAJOR::COL);
+        if (saved_response.count(freq) && saved_response.at(freq).count(q))
+        {
+            const auto &pairs = saved_response.at(freq).at(q);
+            for (const auto &[I, jmap] : pairs)
+                for (const auto &[J, mat] : jmap)
+                    for (int i = 0; i != 2; ++i)
+                        for (int j = 0; j != 2; ++j)
+                        {
+                            result(2 * I + i, 2 * J + j) = mat(i, j);
+                            if (I != J && !(pairs.count(J) && pairs.at(J).count(I)))
+                                result(2 * J + j, 2 * I + i) = std::conj(mat(i, j));
+                        }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, result.ptr(), result.size(), MPI_CXX_DOUBLE_COMPLEX, MPI_SUM,
+                      blacs_h.comm_h().comm);
+        return result;
+    };
+
+    auto make_chi0_copy = [&](double scale) {
+        Chi0QMap data;
+        for (const auto &[freq, qmap] : saved_response)
+            for (const auto &[q, imap] : qmap)
+                for (const auto &[I, jmap] : imap)
+                    for (const auto &[J, mat] : jmap)
+                    {
+                        auto &dst = data[freq][q][I][J];
+                        dst.create(mat.nr, mat.nc);
+                        for (int idx = 0; idx != mat.nr * mat.nc; ++idx)
+                            dst.c[idx] = scale * mat.c[idx];
+                    }
+        return data;
+    };
+
+    diele_func headwing_base(mf, velocity, pbc.kfrac_list, basis_wfc, basis_abf, frequencies, 2, 2,
+                             1, naux, pbc, global::mpi_comm_global_h, blacs_h);
+    headwing_base.configure_strict_2d_coulomb_head(true, TWO_PI);
+    headwing_base.init(0.0, coulomb_blocks);
+    headwing_base.cal_head();
+    headwing_base.cal_wing(coefficients, 0.0, coulomb_blocks);
+    const auto head_values = headwing_base.get_head_vec();
+    const std::vector<double> epsmac(head_values.begin(), head_values.end());
+    auto wc_coulomb_blocks = coulomb_blocks;
+
+    auto run_wc = [&](diele_func hw, double scale, WcCoulombSqrtCache *cache) {
+        Chi0 ch(mf, basis_wfc, basis_abf, pbc, symmetry, grids, kctx, desc_wfc, false, false);
+        auto data = make_chi0_copy(scale);
+        ch.swap_chi0_q(data);
+        return compute_Wc_freq_q(ch, coulomb_blocks, wc_coulomb_blocks, 0.0, true, 3, epsmac, &hw,
+                                 blacs_h, desc, false, ".", gpu, "scalapack",
+                                 gpu ? "ddla" : "scalapack", cache)
+            .complex_q;
+    };
+
+    // 1. Zero-thickness baseline (empty coord_frac)
+    const auto wc_zt = run_wc(headwing_base, 1.0, nullptr);
+
+    // 2. Monolayer invariance check (dz = 0.10 * 26 = 2.6 Bohr < 4.2 Bohr -> n_layers == 1)
+    diele_func headwing_mono = headwing_base;
+    headwing_mono.coord_frac[0] = {0.0, 0.0, 0.45};
+    headwing_mono.coord_frac[1] = {0.0, 0.0, 0.55};
+    const auto wc_mono = run_wc(headwing_mono, 1.0, nullptr);
+    double mono_diff = 0.0;
+    for (const auto &freq : frequencies)
+        for (const auto &q : pbc.klist_coul)
+            mono_diff = std::max(mono_diff, check_matrix(collect_matrix(wc_mono.at(freq).at(q), desc),
+                                                         collect_matrix(wc_zt.at(freq).at(q), desc)));
+    assert(mono_diff < 1e-14);
+
+    // 3. Bilayer periodic-wrap check (0.90 and 0.35 -> unwrapped dz = 0.45 * 26 = 11.7 Bohr > 4.2 Bohr)
+    diele_func headwing_bi = headwing_base;
+    headwing_bi.coord_frac[0] = {0.0, 0.0, 0.90};
+    headwing_bi.coord_frac[1] = {0.0, 0.0, 0.35};
+    WcCoulombSqrtCache bi_cache;
+    const auto wc_bi = run_wc(headwing_bi, 1.0, &bi_cache);
+    const auto wc_bi_cached = run_wc(headwing_bi, 0.85, &bi_cache);
+    const auto wc_bi_uncached = run_wc(headwing_bi, 0.85, nullptr);
+    assert(bi_cache.hits > 0);
+
+    // Independent dense 2-layer head-projected oracle
+    diele_func ref_hw = headwing_base;
+    auto scaled_local = get_local_mat(scaled_eigenvectors, desc);
+    ref_hw.wing_mu_to_lambda(scaled_local, desc, naux);
+    ArrayDesc desc_body(blacs_h);
+    desc_body.init_square_blk(nbody, nbody, 0, 0);
+    ArrayDesc desc_wing(blacs_h);
+    desc_wing.init(nbody, 3, desc_body.mb(), 1, 0, 0);
+
+    const double s_scale = headwing_base.get_strict_2d_pw_to_auxiliary_scale();
+    const double c0 = TWO_PI * s_scale * s_scale;
+    const double gamma_area = TWO_PI * TWO_PI * pbc.G.e11 * pbc.G.e22 / 2.0;
+    const double dz_bi = 0.45 * lz;
+    double n0_sq = std::norm(rotation(0, 0)) + std::norm(rotation(1, 0));
+    double n1_sq = std::norm(rotation(2, 0)) + std::norm(rotation(3, 0));
+    const double tot_sq = n0_sq + n1_sq;
+    const double n0 = std::sqrt(n0_sq / tot_sq);
+    const double n1 = std::sqrt(n1_sq / tot_sq);
+    assert(std::abs(n0 - n1) > 0.05);  // verify unequal layer weights are exercised
+
+    static constexpr std::array<double, 16> gl_x = {
+        0.005299532504175034, 0.027712488463383712, 0.06718439880608414, 0.12229779582249848,
+        0.19106187779867812,  0.27099161117138630,  0.35919822461037054, 0.45249374508118130,
+        0.54750625491881870,  0.64080177538962946,  0.72900838882861370, 0.80893812220132188,
+        0.87770220417750152,  0.93281560119391586,  0.97228751153661629, 0.99470046749582497
+    };
+    static constexpr std::array<double, 16> gl_w = {
+        0.013576229705877047, 0.031126761969323946, 0.047579255841246392, 0.062314485627766936,
+        0.07479799440828837,  0.08457825969750127,  0.09130170752246179,  0.09472530522753425,
+        0.09472530522753425,  0.09130170752246179,  0.08457825969750127,  0.07479799440828837,
+        0.062314485627766936, 0.047579255841246392, 0.031126761969323946, 0.013576229705877047
+    };
+
+    Matz u0_proj(naux, naux, MAJOR::COL);
+    for (int i = 0; i != naux; ++i)
+        for (int j = 0; j != naux; ++j)
+            u0_proj(i, j) = rotation(i, 0) * std::conj(rotation(j, 0)) / tot_sq;
+
+    double bi_max_err = 0.0;
+    double bi_cache_diff = 0.0;
+    double max_delta_head = 0.0;
+    for (std::size_t f = 0; f != frequencies.size(); ++f)
+    {
+        const double freq = frequencies[f];
+        auto wing = collect_matrix(ref_hw.get_rpa_chi0v_wing(f), desc_wing);
+        wing *= -1.0;
+        auto head = ref_hw.get_rpa_chi0v_head(f);
+        head *= -1.0;
+        for (int i = 0; i != 3; ++i) head(i, i) += 1.0;
+
+        for (const auto &q : pbc.klist_coul)
+        {
+            bi_cache_diff = std::max(
+                bi_cache_diff,
+                check_matrix(collect_matrix(wc_bi_cached.at(freq).at(q), desc),
+                             collect_matrix(wc_bi_uncached.at(freq).at(q), desc)));
+            const auto actual_bi = collect_matrix(wc_bi.at(freq).at(q), desc);
+            const auto base_zt = collect_matrix(wc_zt.at(freq).at(q), desc);
+            if (!is_gamma_point(q))
+            {
+                assert(check_matrix(actual_bi, base_zt) < 1e-14);
+                continue;
+            }
+            const auto chi = collect_two_atom_chi(freq, q);
+            auto eps = sqrt_coulomb * chi * sqrt_coulomb;
+            eps *= -1.0;
+            for (int i = 0; i != naux; ++i) eps(i, i) += 1.0;
+            const auto eps_coul = rotation.get_transpose(true) * eps * rotation;
+            Matz body(nbody, nbody, MAJOR::COL);
+            for (int i = 0; i != nbody; ++i)
+                for (int j = 0; j != nbody; ++j) body(i, j) = eps_coul(i + 1, j + 1);
+            const auto body_inv = inverse(body);
+            const auto lind = head - wing.get_transpose(true) * (body_inv * wing);
+
+            // 2x2 closed-form bilayer Dyson integral over Gamma cell
+            std::complex<double> delta_head{0.0, 0.0};
+            for (int ileb = 0; ileb != 5000; ++ileb)
+            {
+                const double theta = TWO_PI * ileb / 5000.0;
+                const double qx = std::cos(theta), qy = std::sin(theta);
+                const double qmax = TWO_PI * std::min(pbc.G.e11 / (4.0 * std::abs(qx)),
+                                                      pbc.G.e22 / (2.0 * std::abs(qy)));
+                const auto a_schur =
+                    qx * (qx * lind(0, 0) + qy * lind(0, 1)) +
+                    qy * (qx * lind(1, 0) + qy * lind(1, 1)) - (qx * qx + qy * qy);
+                const double ang_pref = ((TWO_PI / 5000.0) / gamma_area) * qmax * qmax;
+                for (int igl = 0; igl != 16; ++igl)
+                {
+                    const double qv = qmax * gl_x[igl];
+                    const double wt = ang_pref * gl_x[igl] * gl_w[igl];
+                    const double e = std::exp(-qv * dz_bi);
+                    const double v00 = c0 * n0 * n0;
+                    const double v11 = c0 * n1 * n1;
+                    const double v01 = c0 * n0 * n1 * e;
+                    const auto gam = (qv * a_schur) / c0;
+                    const auto l00 = std::complex<double>(1.0, 0.0) + gam * v00;
+                    const auto l11 = std::complex<double>(1.0, 0.0) + gam * v11;
+                    const auto l01 = gam * v01;
+                    const auto det = l00 * l11 - l01 * l01;
+                    const auto x00 = (l11 * v00 - l01 * v01) / det;
+                    const auto x01 = (l11 * v01 - l01 * v11) / det;
+                    const auto x10 = (-l01 * v00 + l00 * v01) / det;
+                    const auto x11 = (-l01 * v01 + l00 * v11) / det;
+                    const auto vx00 = v00 * x00 + v01 * x10;
+                    const auto vx01 = v00 * x01 + v01 * x11;
+                    const auto vx10 = v01 * x00 + v11 * x10;
+                    const auto vx11 = v01 * x01 + v11 * x11;
+                    const auto wc_ml_head =
+                        (-a_schur / c0) * (n0 * n0 * vx00 + n0 * n1 * (vx01 + vx10) + n1 * n1 * vx11);
+                    const auto wc_zt_head =
+                        (-c0 * a_schur) / (std::complex<double>(1.0, 0.0) + a_schur * qv);
+                    delta_head += wt * (wc_ml_head - wc_zt_head);
+                }
+            }
+            max_delta_head = std::max(max_delta_head, std::abs(delta_head));
+            auto expected_bi = base_zt.copy();
+            for (std::size_t idx = 0; idx != expected_bi.size(); ++idx)
+                expected_bi.ptr()[idx] += delta_head * u0_proj.ptr()[idx];
+            bi_max_err = std::max(bi_max_err, check_matrix(actual_bi, expected_bi));
+        }
+    }
+    assert(max_delta_head > 1e-3);
+    assert(bi_max_err < 1e-11);
+    assert(bi_cache_diff < 1e-12);
+    if (blacs_h.myid == 0)
+        std::cout << "STRICT_2D_MULTILAYER_PASS backend=" << (gpu ? "gpu" : "cpu")
+                  << " mono_diff=" << mono_diff
+                  << " max_delta_head=" << max_delta_head
+                  << " bi_max_err=" << bi_max_err
+                  << " bi_cache_diff=" << bi_cache_diff << std::endl;
+}
 }  // namespace
 
 int main(int argc, char **argv)
@@ -455,6 +761,7 @@ int main(int argc, char **argv)
         rotation(3, 3) = 1.0;
         test_complete_wc(blacs_h, identity, gpu, false, kpara);
         test_complete_wc(blacs_h, rotation, gpu, false, kpara);
+        test_multilayer_wc(blacs_h, rotation, gpu);
         if (gpu)
         {
             test_complete_wc(blacs_h, identity, true, true, kpara);

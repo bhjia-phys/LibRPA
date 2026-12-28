@@ -601,9 +601,17 @@ public:
                           const matrix_m<std::complex<double>> &regular_coulomb_basis, const BlacsCtxtHandler *execution_grid = nullptr);
     void assign_chi0(matrix_m<std::complex<double>> &chi0_block,
                      ArrayDesc &desc_nabf_nabf_opt, const BlacsCtxtHandler *execution_grid = nullptr);
-    void rewrite_strict_2d_wc(matrix_m<std::complex<double>> &chi0_block, const int ifreq,
-                              ArrayDesc &desc_nabf_nabf_opt,
-                              const matrix_m<std::complex<double>> &regular_coulomb_basis, const BlacsCtxtHandler *execution_grid = nullptr);
+    void rewrite_strict_2d_wc(
+        matrix_m<std::complex<double>> &chi0_block, const int ifreq,
+        ArrayDesc &desc_nabf_nabf_opt,
+        const matrix_m<std::complex<double>> &regular_coulomb_basis,
+        const BlacsCtxtHandler *execution_grid = nullptr,
+        const matrix_m<std::complex<double>> *coul_eigen_block = nullptr);
+    void apply_strict_2d_multilayer_wc_head_correction(
+        matrix_m<std::complex<double>> &wc_coul_block, const int ifreq,
+        const matrix_m<std::complex<double>> &coul_eigen_block,
+        const ArrayDesc &desc_nabf_nabf_opt,
+        const BlacsCtxtHandler *execution_grid = nullptr);
     std::complex<double> compute_rpa_trace_log_average(
         matrix_m<std::complex<double>> &response_block, const int ifreq, ArrayDesc &desc_response,
         const RpaHeadwingSettings &settings);

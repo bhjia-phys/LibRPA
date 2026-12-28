@@ -4044,7 +4044,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         else
                             df_headwing->rewrite_strict_2d_wc(
                                 chi0_block, ifreq, desc_nabf_nabf_opt,
-                                gamma_projected_coulomb_sqrt, &blacs_h);
+                                gamma_projected_coulomb_sqrt, &blacs_h, &coul_eigen_block);
                         if (chi0_block.size())
                             ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, chi0_block_ptr,
                                 chi0_block.ptr(), chi0_block.size() * sizeof(complex<double>)));
@@ -4064,7 +4064,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         else
                             df_headwing->rewrite_strict_2d_wc(
                                 chi0_block, ifreq, desc_nabf_nabf_opt,
-                                gamma_projected_coulomb_sqrt, &blacs_h);
+                                gamma_projected_coulomb_sqrt, &blacs_h, &coul_eigen_block);
                         project_from_retained_coulomb_basis(
                             chi0_block.ptr(), coul_eigen_block.ptr(), coul_chi0_block.ptr(),
                             n_coulomb, desc_nabf_nabf_opt);
