@@ -23,6 +23,8 @@ static std::map<std::string, task_t> map_lowstr_task{
     {"print_minimax", task_t::print_minimax},
     {"qsgw", task_t::QSGW},
     {"qsgwa", task_t::QSGWA},
+    {"scgw", task_t::SCGW},
+    {"scgw0", task_t::SCGW0},
     {"hf_band", task_t::HF_band},
     {"scrpa", task_t::scRPA},
     {"scrpa_band", task_t::scRPA_band},
@@ -43,6 +45,8 @@ static std::map<task_t, std::string> map_task_lowstr{
     {task_t::print_minimax, "Printing minimax time-frequency grids"},
     {task_t::QSGW, "QSGW"},
     {task_t::QSGWA, "QSGW, mode A"},
+    {task_t::SCGW, "Self-consistent Dyson GW (bare vertex)"},
+    {task_t::SCGW0, "Partially self-consistent Dyson GW0 (fixed W0, bare vertex)"},
     {task_t::HF_band, "HF band structure"},
     {task_t::scRPA, "SCRPA"},
     {task_t::scRPA_band, "SCRPA band structure"},
@@ -84,6 +88,8 @@ static std::map<task_t, std::function<void(void)>> map_task_func_impl{
     {task_t::Wc_Rf, task_screened_coulomb_real_freq},
     {task_t::Pairing_W, task_pairing_w},
     {task_t::QSGW, task_qsgw},
+    {task_t::SCGW, task_scgw},
+    {task_t::SCGW0, task_scgw},
 };
 
 void run_task(const task_t &task)

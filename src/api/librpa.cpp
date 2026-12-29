@@ -23,6 +23,11 @@ QsgwTask Handler::create_qsgw_task(const Options& opts, const LibrpaQsgwControls
     return QsgwTask(::librpa_create_qsgw_task(h_, &opts, &controls), ::librpa_delete_qsgw_task);
 }
 
+ScgwTask Handler::create_scgw_task(const Options& opts, const LibrpaScgwControls& controls) const
+{
+    return ScgwTask(::librpa_create_scgw_task(h_, &opts, &controls), ::librpa_delete_scgw_task);
+}
+
 CrpaContinuedResult continue_crpa(const LibrpaCrpaResult* result,
                                   const std::vector<std::complex<double>>& queries,
                                   int n_parameters, double tolerance_ha)

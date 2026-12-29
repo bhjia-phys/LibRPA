@@ -311,6 +311,40 @@ std::string DriverParams::format()
         ss << "qsgw_restart_file = " << qsgw_restart_file << std::endl;
         ss << "qsgw_checkpoint_file = " << qsgw_checkpoint_file << std::endl;
     }
+    if (normalized_task == "scgw" || normalized_task == "scgw0")
+    {
+        const bool aims_input = constants_choice == "aims";
+        ss << "prefix_vxc_scf = " << (prefix_vxc_scf.empty()
+            ? (aims_input ? "xc_matr" : "vxc") : prefix_vxc_scf) << std::endl;
+        ss << "prefix_vxc_band = " << (prefix_vxc_band.empty()
+            ? (aims_input ? "band_vxc_mat" : "band_vxc") : prefix_vxc_band) << std::endl;
+        ss << "scgw_vxc_basis = " << scgw_vxc_basis << std::endl;
+        ss << "scgw_mixer = " << scgw_mixer << std::endl;
+        ss << "scgw_mixing_beta = " << scgw_mixing_beta << std::endl;
+        ss << "scgw_min_iter = " << scgw_min_iter << std::endl;
+        ss << "scgw_max_iter = " << scgw_max_iter << std::endl;
+        ss << "scgw_n_poles = " << scgw_n_poles << std::endl;
+        ss << "scgw_convergence_tolerance_g = " << scgw_convergence_tolerance_g << std::endl;
+        ss << "scgw_convergence_tolerance_ev = " << scgw_convergence_tolerance_ev << std::endl;
+        ss << "scgw_update_w = " << std::boolalpha << scgw_update_w << std::endl;
+        ss << "scgw_update_hartree = " << std::boolalpha << scgw_update_hartree << std::endl;
+        ss << "scgw_hartree_inner = " << std::boolalpha << scgw_hartree_inner << std::endl;
+        ss << "scgw_hf_inner = " << std::boolalpha << scgw_hf_inner << std::endl;
+        ss << "scgw_hartree_max_iter = " << scgw_hartree_max_iter << std::endl;
+        ss << "scgw_hartree_tol_ev = " << scgw_hartree_tol_ev << std::endl;
+        ss << "scgw_fix_mu = " << std::boolalpha << scgw_fix_mu << std::endl;
+        ss << "scgw_output_qp = " << std::boolalpha << scgw_output_qp << std::endl;
+        ss << "scgw_output_spectrum = " << std::boolalpha << scgw_output_spectrum << std::endl;
+        ss << "scgw_spec_omega_min_ev = " << scgw_spec_omega_min_ev << std::endl;
+        ss << "scgw_spec_omega_max_ev = " << scgw_spec_omega_max_ev << std::endl;
+        ss << "scgw_spec_omega_step_ev = " << scgw_spec_omega_step_ev << std::endl;
+        ss << "scgw_spec_eta_ev = " << scgw_spec_eta_ev << std::endl;
+        ss << "scgw_cut_mode = " << scgw_cut_mode << std::endl;
+        ss << "scgw_unoccupied_keep = " << scgw_unoccupied_keep << std::endl;
+        ss << "scgw_cut_shift_ha = " << scgw_cut_shift_ha << std::endl;
+        ss << "scgw_restart_file = " << scgw_restart_file << std::endl;
+        ss << "scgw_checkpoint_file = " << scgw_checkpoint_file << std::endl;
+    }
     if (output_gw_spec_func)
     {
         ss << "sf_omega_start = " << sf_omega_start << std::endl;

@@ -325,6 +325,31 @@ int main(int argc, char **argv)
         require(rejected_optics_k_range,
                 "out-of-range qsgw_optics_k_refine_depth must be rejected explicitly");
 
+        for (const auto *scgw_task : {"scgw", "scgw0"})
+        {
+            parse(path,
+                  "prefix_coul_hartree = v1_coulomb_hartree_iq_\n"
+                  "prefix_lri_coeff_hartree = v1_Cs_hartree_data_\n",
+                  true, scgw_task);
+            require(driver::driver_params.scgw_update_hartree &&
+                        driver::driver_params.scgw_hartree_inner &&
+                        !driver::driver_params.scgw_hf_inner &&
+                        driver::driver_params.scgw_update_w ==
+                            (std::string(scgw_task) == "scgw"),
+                    "default-on SCGW Hartree and inner Hartree loop must be enabled when omitted");
+        }
+        parse(path,
+              "prefix_coul_hartree = v1_coulomb_hartree_iq_\n"
+              "prefix_lri_coeff_hartree = v1_Cs_hartree_data_\n"
+              "scgw_hartree_inner = false\n"
+              "scgw_restart_file = prev.bin\n"
+              "scgw_checkpoint_file = next.bin\n",
+              true, "scgw");
+        require(driver::driver_params.scgw_update_hartree &&
+                    !driver::driver_params.scgw_hartree_inner &&
+                    driver::driver_params.scgw_restart_file == "prev.bin" &&
+                    driver::driver_params.scgw_checkpoint_file == "next.bin",
+                "explicit scgw_hartree_inner/restart/checkpoint overrides were not preserved");
         std::cout << "BACKEND_INPUT_TEST_PASS\n";
         return 0;
     }

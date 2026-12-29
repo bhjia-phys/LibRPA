@@ -958,6 +958,36 @@ typedef struct
     int used_metallic_static_gamma;  //!< 1 if 3D/2D metallic static complete Gamma Wc was applied
 } LibrpaPairingSummary;
 
+    /** Dyson self-consistent GW (scGW / scGW0) runtime controls.
+     * Energies are Hartree unless a field suffix specifies _ev.
+     * Initialize with librpa_init_scgw_controls before setting fields. */
+    typedef struct
+    {
+        int min_iterations, max_iterations, n_poles;
+        double mixing_beta, convergence_tolerance_g, convergence_tolerance_ev;
+        const char* mixer;  /* "diis_sigma", "linear_sigma", or "linear_g" */
+        int update_w;       /* 1 (default): full scGW, 0: scGW0 (fixed W_0) */
+        int update_hartree; /* 1 (default): periodic Delta V_H[P - P_0] feedback, 0: frozen V_H */
+        int fix_mu;         /* 0 (default): conserve N_e(mu) = N_target, 1: fix DFT mu */
+        int output_qp, output_spectrum;
+        double spec_omega_min_ev, spec_omega_max_ev, spec_omega_step_ev, spec_eta_ev;
+        int state_low, state_high, expand_ibz;
+        int unoccupied_keep, cut_mode;
+        double cut_shift_ha;
+        /** At fixed outer-mixed XC and dynamic correlation self-energy, iterate
+         * the static density-difference Hartree potential and Dyson propagator
+         * to partial self-consistency within each outer update (enabled by default;
+         * set hartree_inner = 0 only to disable inner Hartree equilibration).
+         * Defaults: hartree_inner=1, hf_inner=0, hartree_max_iter=50, hartree_tol_ev=1e-6. */
+        int hartree_inner, hf_inner, hartree_max_iter;
+        double hartree_tol_ev;
+        /* Optional checkpoint/restart paths ("none" disables). */
+        const char* restart_file;
+        const char* checkpoint_file;
+    } LibrpaScgwControls;
+
+    void librpa_init_scgw_controls(LibrpaScgwControls* controls);
+
 #ifdef __cplusplus
 }
 #endif

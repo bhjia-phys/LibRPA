@@ -19,6 +19,8 @@ enum class task_t
     print_minimax,
     QSGW,
     QSGWA,
+    SCGW,
+    SCGW0,
     HF_band,
     scRPA,
     scRPA_band,
@@ -41,6 +43,7 @@ void task_screened_coulomb_real_freq();
 void task_pairing_w();
 void task_print_minimax();
 void task_qsgw();
+void task_scgw();
 void task_test();
 
 void run_task(const task_t &task);

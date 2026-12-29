@@ -28,8 +28,9 @@ typedef struct
     const int instance_id_;
 } LibrpaHandler;
 
-/** Opaque QSGW execution state; create and delete it through librpa_compute.h. */
+/** Opaque QSGW and SCGW execution states; create and delete them through librpa_compute.h. */
 typedef struct LibrpaQsgwTask LibrpaQsgwTask;
+typedef struct LibrpaScgwTask LibrpaScgwTask;
 
 /** Indexed cRPA and orbital result handles; numerical views and accessors are
  * declared in librpa_compute.h. Standalone factory results own snapshots that

@@ -126,7 +126,10 @@ list(APPEND lib_sources
         api/compute_qsgw.cpp
         api/compute_wc.cpp
         api/compute_pairing.cpp
+        api/compute_scgw.cpp
         core/qsgw/task.cpp
+        core/scgw/dyson_solver.cpp
+        core/scgw/task.cpp
         core/qsgw/checkpoint.cpp
         core/qsgw/fine_optics.cpp
         core/qsgw/iteration_trace.cpp

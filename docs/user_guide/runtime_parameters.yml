@@ -459,6 +459,50 @@ blocks:
       - driver.qsgw_checkpoint_file
       - driver.qsgw_convergence_tolerance_ev
 
+  - heading: Dyson scGW
+    text: |
+      Use `task = scgw` for bare-vertex (`Gamma = 1`) Dyson self-consistent GW and
+      `task = scgw0` (or `scgw_update_w = false`) for partially self-consistent `GW_0`
+      with fixed initial `W_0`. Both iterate the full-matrix imaginary-frequency Dyson
+      equation in the immutable initial-KS basis and transform `G(iw) -> G(+/-tau), P = G(0^-)`
+      via static-HF tail subtraction and SVD-regularized logarithmic Lorentzian pole fitting.
+      Periodic Hartree density-difference feedback (`scgw_update_hartree = true`) and inner
+      Hartree--Dyson partial self-consistency (`scgw_hartree_inner = true`) at fixed outer-mixed
+      XC are enabled by default; set `scgw_hartree_inner = false` or `scgw_update_hartree = false`
+      explicitly only when running outer-only or fixed-Hartree diagnostic controls.
+      When `fn_band_kpath_info` is present, the band-path self-energy is projected and
+      evaluated alongside the SCF grid, producing `SCGW_band_spin_S.dat`, `SCGW_Hqp_band_spin_S.dat`,
+      `HF_band_spin_S.dat`, `GW_band_spin_S_iter1.dat`, `scgw_qp.csv`, `spectrum_sc.dat`, and
+      `scgw_spectrum_kpath.dat`.
+    fields:
+      - driver.scgw_vxc_basis
+      - driver.scgw_mixer
+      - driver.scgw_mixing_beta
+      - driver.scgw_min_iter
+      - driver.scgw_max_iter
+      - driver.scgw_n_poles
+      - driver.scgw_convergence_tolerance_g
+      - driver.scgw_convergence_tolerance_ev
+      - driver.scgw_update_w
+      - driver.scgw_update_hartree
+      - driver.scgw_hartree_inner
+      - driver.scgw_hf_inner
+      - driver.scgw_hartree_max_iter
+      - driver.scgw_hartree_tol_ev
+      - driver.scgw_fix_mu
+      - driver.scgw_output_qp
+      - driver.scgw_output_spectrum
+      - driver.scgw_spec_omega_min_ev
+      - driver.scgw_spec_omega_max_ev
+      - driver.scgw_spec_omega_step_ev
+      - driver.scgw_spec_eta_ev
+      - driver.scgw_expand_ibz
+      - driver.scgw_unoccupied_keep
+      - driver.scgw_cut_mode
+      - driver.scgw_cut_shift_ha
+      - driver.scgw_restart_file
+      - driver.scgw_checkpoint_file
+
   - heading: LibRI Filtering
     text: |
       These parameters are active for LibRI-enabled builds and LibRI routing.

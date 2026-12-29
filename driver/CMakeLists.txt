@@ -35,6 +35,7 @@ list(APPEND exe_sources
   tasks/qsgw.cpp
   tasks/wc_rf.cpp
   tasks/pairing_w.cpp
+  tasks/scgw.cpp
   qsgw/vxc_io.cpp
   # tasks/test.cpp
   # task_qsgw.cpp

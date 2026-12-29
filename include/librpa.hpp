@@ -31,6 +31,7 @@ namespace librpa
 {
 
 using QsgwTask = std::unique_ptr<LibrpaQsgwTask, decltype(&librpa_delete_qsgw_task)>;
+using ScgwTask = std::unique_ptr<LibrpaScgwTask, decltype(&librpa_delete_scgw_task)>;
 using OpticalResult = std::unique_ptr<LibrpaOpticalResult, decltype(&librpa_delete_optical_result)>;
 using OrbitalResult = std::unique_ptr<LibrpaOrbitalResult, decltype(&librpa_delete_orbital_result)>;
 using CrpaResult = std::unique_ptr<LibrpaCrpaResult, decltype(&librpa_delete_crpa_result)>;
@@ -277,6 +278,9 @@ public:
      * LRI blocks and the bare q=0 metric through LibrpaQsgwInput, leaving GW
      * input unchanged. */
     QsgwTask create_qsgw_task(const Options &opts, const LibrpaQsgwControls &controls) const;
+
+    /** Create an owning Dyson self-consistent GW (scGW / scGW0) task. */
+    ScgwTask create_scgw_task(const Options &opts, const LibrpaScgwControls &controls) const;
 
     /* Input (set) functions */
 

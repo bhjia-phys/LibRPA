@@ -407,9 +407,15 @@ foreach(target
     test_qsgw_occupation
     test_qsgw_convergence
     test_qsgw_hamiltonian_cut
-    test_qsgw_symmetry_validation)
+    test_qsgw_symmetry_validation
+    test_scgw_dyson)
   config_test(${target} 1)
 endforeach()
+if(LIBRPA_USE_LIBRI)
+  add_test(NAME test_scgw_dyson_mpi4 COMMAND mpirun -np 4 $<TARGET_FILE:test_scgw_dyson>)
+  set_tests_properties(test_scgw_dyson test_scgw_dyson_mpi4 PROPERTIES
+    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 180)
+endif()
 config_test(test_qsgw_fixed_basis_mpi 4)
 config_test(test_qsgw_distributed_matrix 4)
 

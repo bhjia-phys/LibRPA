@@ -19,7 +19,7 @@ struct DriverParams
 
     //! Task type.
     //! @par Default
-    //! required (`rpa`, `g0w0`, `exx`, `exx_band`, `hartree`, `wc_rf`, `pairing_w`)
+    //! required (`rpa`, `g0w0`, `exx`, `exx_band`, `hartree`, `wc_rf`, `pairing_w`, `scgw`, `scgw0`)
     std::string task;
 
     //! Physical constants source.
@@ -1155,6 +1155,169 @@ struct DriverParams
     //! Experimental
     //! @since Unreleased
     bool pairing_check_reciprocity;
+
+    //! Basis of full Vxc matrices for Dyson scGW (`state` or `nao`).
+    //! @par Default
+    //! `state`
+    //! @par Status
+    //! Experimental
+    std::string scgw_vxc_basis = "state";
+    //! Dyson scGW mixer (`diis_sigma`, `linear_sigma`, or `linear_g`).
+    //! @par Default
+    //! `diis_sigma`
+    //! @par Status
+    //! Experimental
+    std::string scgw_mixer = "diis_sigma";
+    //! Mixing damping factor for Dyson scGW updates in `(0, 1]`.
+    //! @par Default
+    //! 0.35
+    //! @par Status
+    //! Experimental
+    double scgw_mixing_beta = 0.35;
+    //! Minimum Dyson scGW iteration count before stopping on convergence.
+    //! @par Default
+    //! 1
+    //! @par Status
+    //! Experimental
+    int scgw_min_iter = 1;
+    //! Maximum Dyson scGW iteration count.
+    //! @par Default
+    //! 25
+    //! @par Status
+    //! Experimental
+    int scgw_max_iter = 25;
+    //! Number of logarithmic Lorentzian poles for `G(iw) -> G(tau)` (`-1` selects `max(4*nfreq, 64)`).
+    //! @par Default
+    //! -1
+    //! @par Status
+    //! Experimental
+    int scgw_n_poles = -1;
+    //! Unmixed tau-weighted L2 convergence threshold on `G(+/-tau)`.
+    //! @par Default
+    //! 1.0e-5
+    //! @par Status
+    //! Experimental
+    double scgw_convergence_tolerance_g = 1.0e-5;
+    //! Unmixed maximum self-energy residual threshold in eV.
+    //! @par Default
+    //! 1.0e-3
+    //! @par Status
+    //! Experimental
+    double scgw_convergence_tolerance_ev = 1.0e-3;
+    //! Rebuild `chi0` and screened Coulomb `Wc` at every iteration (`false` selects `scGW0`).
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    bool scgw_update_w = true;
+    //! Include outer-loop periodic Hartree density-difference feedback `Delta V_H[P - P_0]`.
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    bool scgw_update_hartree = true;
+    //! Fix the chemical potential at the initial DFT Fermi energy instead of solving `N_e(mu) = N_target`.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    bool scgw_fix_mu = false;
+    //! Write converged Dyson quasiparticle tables (`scgw_qp.csv`, `SCGW_band_spin_S.dat`, `HF_band_spin_S.dat`).
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    bool scgw_output_qp = true;
+    //! Write full-matrix real-axis Dyson spectral functions (`spectrum_sc.dat` and `scgw_spectrum_kpath.dat`).
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    bool scgw_output_spectrum = true;
+    //! Lower real-frequency bound relative to `mu` in eV for Dyson spectral functions.
+    //! @par Default
+    //! -25.0
+    //! @par Status
+    //! Experimental
+    double scgw_spec_omega_min_ev = -25.0;
+    //! Upper real-frequency bound relative to `mu` in eV for Dyson spectral functions.
+    //! @par Default
+    //! 20.0
+    //! @par Status
+    //! Experimental
+    double scgw_spec_omega_max_ev = 20.0;
+    //! Real-frequency grid step in eV for Dyson spectral functions.
+    //! @par Default
+    //! 0.05
+    //! @par Status
+    //! Experimental
+    double scgw_spec_omega_step_ev = 0.05;
+    //! Imaginary broadening `eta` in eV for real-axis Dyson Green's function inversion.
+    //! @par Default
+    //! 0.15
+    //! @par Status
+    //! Experimental
+    double scgw_spec_eta_ev = 0.15;
+    //! Request IBZ-to-full-BZ expansion of reference SCF states during preparation.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    bool scgw_expand_ibz = false;
+    //! Number of unoccupied reference KS states retained in the active Dyson block when `scgw_cut_mode = 1`.
+    //! @par Default
+    //! 10
+    //! @par Status
+    //! Experimental
+    int scgw_unoccupied_keep = 10;
+    //! Active Dyson subspace truncation mode (`0`: uncut, `1`: shifted reference KS diagonal outside active block).
+    //! @par Default
+    //! 0
+    //! @par Status
+    //! Experimental
+    int scgw_cut_mode = 0;
+    //! Upward energy shift in Hartree applied to excluded high virtual reference KS states when `scgw_cut_mode = 1`.
+    //! @par Default
+    //! 2.0 / 27.211386245988
+    //! @par Status
+    //! Experimental
+    double scgw_cut_shift_ha = 2.0 / 27.211386245988;
+    //! Converge the density-difference Hartree potential inside each outer Dyson update at fixed XC.
+    //! @par Default
+    //! true
+    //! @par Status
+    //! Experimental
+    bool scgw_hartree_inner = true;
+    //! Converge both exact exchange and Hartree potentials inside each outer Dyson update at fixed dynamic Sigma^c(iw).
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    bool scgw_hf_inner = false;
+    //! Maximum static inner-loop iterations per outer Dyson update.
+    //! @par Default
+    //! 50
+    //! @par Status
+    //! Experimental
+    int scgw_hartree_max_iter = 50;
+    //! Convergence threshold in eV on the unmixed inner static potential residual.
+    //! @par Default
+    //! 1e-6
+    //! @par Status
+    //! Experimental
+    double scgw_hartree_tol_ev = 1.0e-6;
+    //! Optional SCGW binary checkpoint file to resume from (`none` starts from DFT).
+    //! @par Default
+    //! `none`
+    //! @par Status
+    //! Experimental
+    std::string scgw_restart_file = "none";
+    //! Output SCGW binary checkpoint and interacting Green's function state file (`none` disables).
+    //! @par Default
+    //! `scgw_checkpoint.bin`
+    //! @par Status
+    //! Experimental
+    std::string scgw_checkpoint_file = "scgw_checkpoint.bin";
 
     std::string format();
 

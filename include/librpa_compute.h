@@ -431,6 +431,37 @@ void librpa_set_qsgw_output_sink(LibrpaQsgwTask *, LibrpaQsgwOutputSink, void *u
 void librpa_run_qsgw_task(LibrpaQsgwTask *);
 void librpa_delete_qsgw_task(LibrpaQsgwTask *);
 
+typedef enum
+{
+    LIBRPA_SCGW_ITERATIONS,
+    LIBRPA_SCGW_QUASIPARTICLES,
+    LIBRPA_SCGW_GRID_SPECTRUM,
+    LIBRPA_SCGW_BAND_SPECTRUM,
+    LIBRPA_SCGW_GW_BAND_ITER1,
+    LIBRPA_SCGW_KS_BAND,
+    LIBRPA_SCGW_HF_BAND,
+    LIBRPA_SCGW_SCGW_BAND,
+    LIBRPA_SCGW_HARTREE,
+    LIBRPA_SCGW_HQP_BAND
+} LibrpaScgwOutputKind;
+
+typedef struct
+{
+    LibrpaScgwOutputKind kind;
+    int iteration, spin, append;
+    const char *text;
+    size_t text_size;
+} LibrpaScgwOutput;
+
+typedef int (*LibrpaScgwOutputSink)(const LibrpaScgwOutput *, void *user_data);
+
+LibrpaScgwTask *librpa_create_scgw_task(LibrpaHandler *, const LibrpaOptions *,
+                                        const LibrpaScgwControls *);
+void librpa_prepare_scgw_task(LibrpaScgwTask *);
+void librpa_set_scgw_output_sink(LibrpaScgwTask *, LibrpaScgwOutputSink, void *user_data);
+void librpa_run_scgw_task(LibrpaScgwTask *);
+void librpa_delete_scgw_task(LibrpaScgwTask *);
+
 /** Query the numerical dimensions needed to prepare a QSGW task's host input.
  * band_path selects band input when nonzero. This call is noncollective.
  */

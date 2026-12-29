@@ -215,8 +215,11 @@ int main(int argc, char **argv)
             [&]
             {
                 const bool qsgw = task == task_t::QSGW;
-                const bool hartree = task == task_t::Hartree || (qsgw && driver_params.qsgw_update_hartree);
-                if (!qsgw && !hartree) return;
+                const bool scgw = task == task_t::SCGW || task == task_t::SCGW0;
+                const bool hartree = task == task_t::Hartree ||
+                                     (qsgw && driver_params.qsgw_update_hartree) ||
+                                     (scgw && driver_params.scgw_update_hartree);
+                if (!qsgw && !scgw && !hartree) return;
                 driver::opts.parallel_routing = fixed_basis_routing(driver::opts, hartree);
                 if (!hartree) return;
                 if (!uses_libri_layout(driver::opts.parallel_routing))

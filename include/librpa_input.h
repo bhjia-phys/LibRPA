@@ -707,6 +707,10 @@ typedef struct
 /** Collective. Vxc and native operators are supplied on root; ignored elsewhere. */
 void librpa_set_qsgw_input(LibrpaQsgwTask*, const LibrpaQsgwInput* root_input);
 
+typedef LibrpaQsgwInput LibrpaScgwInput;
+/** Collective. Vxc and optional dedicated Hartree metric/LRI blocks supplied on root. */
+void librpa_set_scgw_input(LibrpaScgwTask*, const LibrpaScgwInput* root_input);
+
     /** Numerical cRPA input. Strings and arrays remain owned by the caller.
      * Initialize with librpa_init_crpa_input before assigning fields. All input
      * values and array contents must be replicated identically on every rank of

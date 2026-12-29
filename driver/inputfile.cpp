@@ -355,7 +355,8 @@ static void validate_input_parameters()
             && params.sf_state_end <= params.sf_state_start)
             throw std::runtime_error("sf_state_end must be greater than sf_state_start");
     }
-    if (task == "g0w0" || task == "g0w0_band" || task == "crpa" || task == "wc_rf" || task == "pairing_w")
+    if (task == "g0w0" || task == "g0w0_band" || task == "crpa" || task == "wc_rf" ||
+        task == "pairing_w" || task == "scgw" || task == "scgw0")
     {
         if (params.option_velocity != "pyatb" && params.option_velocity != "native")
             throw std::runtime_error("option_velocity must be pyatb or native");
@@ -537,6 +538,52 @@ static void validate_input_parameters()
             (params.qsgw_fn_sr.empty() || params.qsgw_fn_rr.empty()))
             throw std::runtime_error("QSGW HR export requires qsgw_fn_sr and qsgw_fn_rr");
         // QSGW inherits the upstream EXX, GW, and RPA symmetry switches.
+    }
+    if (task == "scgw" || task == "scgw0")
+    {
+        if (params.scgw_update_hartree && params.prefix_coul_hartree.empty())
+            throw std::runtime_error(
+                "scgw_update_hartree requires a dedicated prefix_coul_hartree for bare 3D G=0-zero Coulomb input");
+        if (params.scgw_update_hartree && params.prefix_lri_coeff_hartree.empty())
+            throw std::runtime_error(
+                "scgw_update_hartree requires prefix_lri_coeff_hartree with unwrapped physical translations");
+        if (params.scgw_vxc_basis != "state" && params.scgw_vxc_basis != "nao")
+            throw std::runtime_error("scgw_vxc_basis must be state or nao");
+        if (params.scgw_mixer != "diis_sigma" && params.scgw_mixer != "linear_sigma" &&
+            params.scgw_mixer != "linear_g")
+            throw std::runtime_error("scgw_mixer must be diis_sigma, linear_sigma, or linear_g");
+        if (!(params.scgw_mixing_beta > 0.0 && params.scgw_mixing_beta <= 1.0) ||
+            !std::isfinite(params.scgw_mixing_beta))
+            throw std::runtime_error("scgw_mixing_beta must be in (0, 1]");
+        if (params.scgw_min_iter < 1 || params.scgw_max_iter < params.scgw_min_iter)
+            throw std::runtime_error("scgw iteration bounds must satisfy 1 <= min <= max");
+        if (params.scgw_n_poles != -1 && params.scgw_n_poles < 8)
+            throw std::runtime_error("scgw_n_poles must be -1 (auto) or >= 8");
+        if (params.scgw_unoccupied_keep < 0)
+            throw std::runtime_error("scgw_unoccupied_keep must be non-negative");
+        if (params.scgw_cut_mode != 0 && params.scgw_cut_mode != 1)
+            throw std::runtime_error("scgw_cut_mode must be 0 (uncut) or 1 (shifted KS diagonal)");
+        if (!std::isfinite(params.scgw_cut_shift_ha))
+            throw std::runtime_error("scgw_cut_shift_ha must be finite");
+        if (!(params.scgw_convergence_tolerance_g > 0.0) ||
+            !std::isfinite(params.scgw_convergence_tolerance_g))
+            throw std::runtime_error("scgw_convergence_tolerance_g must be finite and positive");
+        if (!(params.scgw_convergence_tolerance_ev > 0.0) ||
+            !std::isfinite(params.scgw_convergence_tolerance_ev))
+            throw std::runtime_error("scgw_convergence_tolerance_ev must be finite and positive");
+        if (params.scgw_hartree_max_iter < 1)
+            throw std::runtime_error("scgw_hartree_max_iter must be at least 1");
+        if (!(params.scgw_hartree_tol_ev > 0.0) || !std::isfinite(params.scgw_hartree_tol_ev))
+            throw std::runtime_error("scgw_hartree_tol_ev must be finite and positive");
+        if (params.scgw_output_spectrum &&
+            (!std::isfinite(params.scgw_spec_omega_min_ev) ||
+             !std::isfinite(params.scgw_spec_omega_max_ev) ||
+             !std::isfinite(params.scgw_spec_omega_step_ev) ||
+             !std::isfinite(params.scgw_spec_eta_ev) ||
+             params.scgw_spec_omega_step_ev <= 0.0 ||
+             params.scgw_spec_eta_ev <= 0.0 ||
+             params.scgw_spec_omega_max_ev < params.scgw_spec_omega_min_ev))
+            throw std::runtime_error("invalid scgw real-axis spectral grid parameters");
     }
 }
 
@@ -764,6 +811,52 @@ void parse_inputfile_to_params(const std::string &fn)
         parse_qsgw_string(parser, "qsgw_checkpoint_file", driver_params.qsgw_checkpoint_file);
         parse_qsgw_double(parser, "qsgw_convergence_tolerance_ev",
                           driver_params.qsgw_convergence_tolerance_ev);
+    }
+    if (task_normalized == "scgw" || task_normalized == "scgw0")
+    {
+        driver_params.scgw_update_w = (task_normalized == "scgw");
+        parse_qsgw_string(parser, "prefix_vxc_scf", driver_params.prefix_vxc_scf);
+        parse_qsgw_string(parser, "prefix_vxc_band", driver_params.prefix_vxc_band);
+        parse_qsgw_string(parser, "qsgw_vxc_basis", driver_params.scgw_vxc_basis);
+        parse_qsgw_string(parser, "scgw_vxc_basis", driver_params.scgw_vxc_basis);
+        parse_qsgw_string(parser, "scgw_mixer", driver_params.scgw_mixer);
+        std::transform(driver_params.scgw_mixer.begin(), driver_params.scgw_mixer.end(),
+                       driver_params.scgw_mixer.begin(),
+                       [](const unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        parse_qsgw_double(parser, "scgw_mixing_beta", driver_params.scgw_mixing_beta);
+        parse_qsgw_int(parser, "scgw_min_iter", driver_params.scgw_min_iter);
+        parse_qsgw_int(parser, "scgw_max_iter", driver_params.scgw_max_iter);
+        parse_qsgw_int(parser, "scgw_n_poles", driver_params.scgw_n_poles);
+        parse_qsgw_double(parser, "scgw_convergence_tolerance_g",
+                          driver_params.scgw_convergence_tolerance_g);
+        parse_qsgw_double(parser, "scgw_convergence_tolerance_ev",
+                          driver_params.scgw_convergence_tolerance_ev);
+        parse_qsgw_bool(parser, "scgw_update_w", driver_params.scgw_update_w);
+        parse_qsgw_bool(parser, "scgw_update_hartree", driver_params.scgw_update_hartree);
+        parse_qsgw_bool(parser, "scgw_hartree_inner", driver_params.scgw_hartree_inner);
+        parse_qsgw_bool(parser, "scgw_hf_inner", driver_params.scgw_hf_inner);
+        parse_qsgw_int(parser, "scgw_hartree_max_iter", driver_params.scgw_hartree_max_iter);
+        parse_qsgw_double(parser, "scgw_hartree_tol_ev", driver_params.scgw_hartree_tol_ev);
+        parse_qsgw_bool(parser, "scgw_fix_mu", driver_params.scgw_fix_mu);
+        parse_qsgw_bool(parser, "scgw_output_qp", driver_params.scgw_output_qp);
+        parse_qsgw_bool(parser, "scgw_output_spectrum", driver_params.scgw_output_spectrum);
+        parse_qsgw_double(parser, "scgw_spec_omega_min_ev", driver_params.scgw_spec_omega_min_ev);
+        parse_qsgw_double(parser, "scgw_spec_omega_max_ev", driver_params.scgw_spec_omega_max_ev);
+        parse_qsgw_double(parser, "scgw_spec_omega_step_ev", driver_params.scgw_spec_omega_step_ev);
+        parse_qsgw_double(parser, "scgw_spec_eta_ev", driver_params.scgw_spec_eta_ev);
+        parse_qsgw_bool(parser, "scgw_expand_ibz", driver_params.scgw_expand_ibz);
+        parse_qsgw_int(parser, "scgw_unoccupied_keep", driver_params.scgw_unoccupied_keep);
+        parse_qsgw_int(parser, "scgw_cut_mode", driver_params.scgw_cut_mode);
+        parse_qsgw_double(parser, "scgw_cut_shift_ha", driver_params.scgw_cut_shift_ha);
+        parse_qsgw_string(parser, "scgw_restart_file", driver_params.scgw_restart_file);
+        parse_qsgw_string(parser, "scgw_checkpoint_file", driver_params.scgw_checkpoint_file);
+        parse_qsgw_string(parser, "option_velocity", driver_params.option_velocity);
+        parse_qsgw_string(parser, "g0w0_fn_hr", driver_params.g0w0_fn_hr);
+        parse_qsgw_string(parser, "g0w0_fn_hr_spin1", driver_params.g0w0_fn_hr_spin1);
+        parse_qsgw_string(parser, "g0w0_fn_sr", driver_params.g0w0_fn_sr);
+        parse_qsgw_string(parser, "g0w0_fn_rr", driver_params.g0w0_fn_rr);
+        parse_qsgw_string(parser, "g0w0_hr_unit", driver_params.g0w0_hr_unit);
+        parse_qsgw_string(parser, "g0w0_rr_unit", driver_params.g0w0_rr_unit);
     }
     _parse_int(driver_params, version_coul_reader);
     _parse_int(driver_params, version_lri_reader);
