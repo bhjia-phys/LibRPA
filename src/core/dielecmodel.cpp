@@ -5009,9 +5009,10 @@ void diele_func::wing_mu_to_lambda(matrix_m<std::complex<double>> &sqrtveig_blac
         }
     }
 
-    // Thermal 3D GW still needs the unprojected wings at finite frequency.
-    if (!meanfield_df.get_fermi_dirac_reference().enabled || use_2d_dielectric)
-        this->wing_mu.clear();
+    // Retain wing_mu (~sub-MB) so both thermal 3D GW and iterative Wc rebuilds
+    // (e.g. Dyson scGW with persistent analytic head/wing) can re-project
+    // wing_mu -> wing_lambda on subsequent outer iterations without emptying
+    // the source container.
     profiler.stop("cal_wing");
 };
 

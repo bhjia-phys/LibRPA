@@ -59,6 +59,68 @@ std::vector<Matz> build_hartree_density_k(Dataset& dataset)
 
     std::vector<Matz> result;
     result.reserve(nk);
+    if (mf.has_interacting_propagator())
+    {
+        collective_all_stage(
+            comm, "Hartree interacting-propagator validation",
+            [&]
+            {
+                if (distributed)
+                    throw std::invalid_argument(
+                        "Hartree interacting propagator requires replicated reference wavefunctions");
+                for (int k = 0; k != nk; ++k)
+                    for (int spin = 0; spin != mf.get_n_spins(); ++spin)
+                        for (int spinor = 0; spinor != mf.get_n_spinor(); ++spinor)
+                        {
+                            const auto* local = mf.find_wfc(spin, spinor, k);
+                            if (!local || local->nr != nb || local->nc != nao)
+                                throw std::invalid_argument(
+                                    "Hartree interacting propagator requires complete reference wavefunctions");
+                            for (int i = 0; i != local->size; ++i)
+                                if (!finite(local->c[i]))
+                                    throw std::invalid_argument(
+                                        "Hartree wavefunction contains nonfinite data");
+                        }
+            });
+        const double spin_capacity =
+            2.0 / static_cast<double>(mf.get_n_spins() * mf.get_n_spinor());
+        const std::size_t mat_elems = static_cast<std::size_t>(nao) * nao;
+        std::vector<cplxdb> packed(static_cast<std::size_t>(nk) * mat_elems, cplxdb(0.0, 0.0));
+        std::vector<int> local_ks;
+        local_ks.reserve(static_cast<std::size_t>(nk / std::max(1, comm.nprocs) + 1));
+        for (int k = 0; k != nk; ++k)
+            if (k % comm.nprocs == comm.myid) local_ks.push_back(k);
+#pragma omp parallel for schedule(static) if (local_ks.size() > 1)
+        for (std::size_t idx = 0; idx < local_ks.size(); ++idx)
+        {
+            const int k = local_ks[idx];
+            cplxdb* dst = packed.data() + static_cast<std::size_t>(k) * mat_elems;
+            for (int spin = 0; spin != mf.get_n_spins(); ++spin)
+                for (int spinor = 0; spinor != mf.get_n_spinor(); ++spinor)
+                {
+                    const ComplexMatrix dmat =
+                        mf.get_dmat_cplx(spin, spinor, spinor, k);
+                    // dst stores column-major (r + c * nao) to match Matz(..., MAJOR::COL).
+                    for (int c = 0; c != nao; ++c)
+                        for (int r = 0; r != nao; ++r)
+                            dst[static_cast<std::size_t>(c) * nao + r] +=
+                                spin_capacity * dmat(r, c);
+                }
+        }
+        const std::size_t chunk = 1u << 23;
+        for (std::size_t begin = 0; begin < packed.size(); begin += chunk)
+            comm.allreduce(MPI_IN_PLACE, packed.data() + begin,
+                           static_cast<int>(std::min(chunk, packed.size() - begin)), MPI_SUM);
+        for (int k = 0; k != nk; ++k)
+        {
+            Matz density(nao, nao, MAJOR::COL);
+            std::copy_n(packed.data() + static_cast<std::size_t>(k) * mat_elems, mat_elems,
+                        density.ptr());
+            result.push_back(std::move(density));
+        }
+        return result;
+    }
+
     for (int k = 0; k != nk; ++k)
     {
         Matz density(nao, nao, MAJOR::COL);

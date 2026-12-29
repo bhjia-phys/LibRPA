@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <complex>
+#include <memory>
 #include <vector>
 #include <map>
 #include <utility>
@@ -69,6 +70,23 @@ TetrahedronUnfoldedGrid build_tetrahedron_unfolded_grid(
 Vector3_Order<int> fold_tetrahedron_unfolded_translation(
     const Vector3_Order<int>& translation, const Vector3_Order<int>& bvk_period);
 
+//! Optional interacting one-body propagator in the immutable initial-KS state basis.
+//! Returned matrices have shape (n_states, n_states) for a single spin channel without
+//! k-point weight scaling; MeanField applies the k-point weight and projects to AO space.
+class InteractingPropagator
+{
+public:
+    virtual ~InteractingPropagator() = default;
+    virtual ComplexMatrix get_dmat_ks(int ispin, int ispinor_bra, int ispinor_ket,
+                                      int ikpt) const = 0;
+    virtual ComplexMatrix get_gf_ks_imagtime(int ispin, int ispinor_bra, int ispinor_ket,
+                                             int ikpt, double tau) const = 0;
+    virtual double get_kpoint_weight(int ikpt, int n_kpoints) const
+    {
+        (void)ikpt;
+        return n_kpoints > 0 ? 1.0 / static_cast<double>(n_kpoints) : 0.0;
+    }
+};
 //! Object of the meanfield input
 /*!
   @note Energies are saved in Hartree unit.
@@ -108,6 +126,8 @@ private:
     double efermi;
     //! Explicit finite-temperature occupation model. Disabled by default.
     FermiDiracReference fermi_dirac_reference;
+    //! Optional interacting Dyson propagator in the immutable reference-KS basis
+    std::shared_ptr<const InteractingPropagator> interacting_propagator_;
     void resize(int ns, int nk, int nb, int nao, int n_spinor, int st_ib, int nb_local, int st_iao, int nao_local);
 
 public:
@@ -161,6 +181,19 @@ public:
         return fermi_dirac_reference.enabled ? 0.0 : 1e-4 / n_kpoints;
     }
     void apply_kpoint_weights(const std::vector<double>& kpoint_weights);
+    void set_interacting_propagator(std::shared_ptr<const InteractingPropagator> prop)
+    {
+        interacting_propagator_ = std::move(prop);
+    }
+    void clear_interacting_propagator() noexcept { interacting_propagator_.reset(); }
+    bool has_interacting_propagator() const noexcept
+    {
+        return static_cast<bool>(interacting_propagator_);
+    }
+    const std::shared_ptr<const InteractingPropagator>& get_interacting_propagator() const noexcept
+    {
+        return interacting_propagator_;
+    }
     std::vector<matrix>& get_eigenvals() { return eskb; }
     const std::vector<matrix>& get_eigenvals() const { return eskb; }
     std::vector<matrix>& get_weight() { return wg; }

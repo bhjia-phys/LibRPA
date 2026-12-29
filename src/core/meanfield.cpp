@@ -573,6 +573,51 @@ static std::vector<double> green_prefactors(
     return scales;
 }
 
+static ComplexMatrix project_ks_propagator_to_ao(
+    const MeanField& mf,
+    const int ispin,
+    const int ispinor_bra,
+    const int ispinor_ket,
+    const int ikpt,
+    ComplexMatrix ks_mat,
+    const double kpoint_weight,
+    const std::vector<bool>& band_mask = {})
+{
+    if (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands()))
+        throw LIBRPA_RUNTIME_ERROR("Green's-function band mask has inconsistent size");
+
+    const int n_aos = mf.get_n_aos();
+    const int n_bands = mf.get_n_bands();
+    ComplexMatrix ao_mat(n_aos, n_aos);
+    ao_mat.zero_out();
+    const auto* wfc_bra = mf.find_wfc(ispin, ispinor_bra, ikpt);
+    const auto* wfc_ket = mf.find_wfc(ispin, ispinor_ket, ikpt);
+    if (wfc_bra == nullptr || wfc_ket == nullptr) return ao_mat;
+    if (ks_mat.nr != n_bands || ks_mat.nc != n_bands)
+        throw LIBRPA_RUNTIME_ERROR("InteractingPropagator KS matrix dimension mismatch");
+
+    if (!band_mask.empty())
+    {
+        for (int r = 0; r < n_bands; ++r)
+            for (int c = 0; c < n_bands; ++c)
+                if (!band_mask[static_cast<std::size_t>(r)] ||
+                    !band_mask[static_cast<std::size_t>(c)])
+                    ks_mat(r, c) = std::complex<double>(0.0, 0.0);
+    }
+
+    const ComplexMatrix wfc_ket_conj = conj(*wfc_ket);
+    ComplexMatrix tmp(n_bands, n_aos);
+    LapackConnector::gemm('N', 'N', n_bands, n_aos, n_bands,
+                          std::complex<double>(kpoint_weight, 0.0),
+                          ks_mat.c, n_bands, wfc_ket_conj.c, n_aos,
+                          std::complex<double>(0.0, 0.0), tmp.c, n_aos);
+    LapackConnector::gemm('T', 'N', n_aos, n_aos, n_bands,
+                          std::complex<double>(1.0, 0.0),
+                          wfc_bra->c, n_aos, tmp.c, n_aos,
+                          std::complex<double>(0.0, 0.0), ao_mat.c, n_aos);
+    return ao_mat;
+}
+
 static ComplexMatrix build_gf_cplx_imagtime_with_prefactor(
     const MeanField& mf,
     const int ispin,
@@ -1069,9 +1114,24 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
             const auto& entry = restore_entries[ientry];
             const auto& star = *entry.star;
 
-            const auto gf_ibz = build_gf_cplx_imagtime_with_prefactor(
-                mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf,
-                green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight), band_mask);
+            ComplexMatrix gf_ibz;
+            if (mf.has_interacting_propagator())
+            {
+                if (mf.find_wfc(ispin, ispinor_bra, entry.ik_mf) == nullptr ||
+                    mf.find_wfc(ispin, ispinor_ket, entry.ik_mf) == nullptr)
+                    throw LIBRPA_RUNTIME_ERROR("wfc of requested spinor channel not found");
+                gf_ibz = project_ks_propagator_to_ao(
+                    mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf,
+                    mf.get_interacting_propagator()->get_gf_ks_imagtime(
+                        ispin, ispinor_bra, ispinor_ket, entry.ik_mf, tau),
+                    entry.kpoint_weight, band_mask);
+            }
+            else
+            {
+                gf_ibz = build_gf_cplx_imagtime_with_prefactor(
+                    mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf,
+                    green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight), band_mask);
+            }
 
             for (std::size_t imember = 0; imember != star.members.size(); ++imember)
             {
@@ -1205,21 +1265,46 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
         for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
         {
             const auto& entry = restore_entries[ientry];
-            const auto prefactors =
-                green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight);
+            if (mf.has_interacting_propagator())
+            {
+                const auto& prop = *mf.get_interacting_propagator();
+                gf_ibz_entries.push_back(SpinorBlocks4<ComplexMatrix>{
+                    project_ks_propagator_to_ao(
+                        mf, ispin, 0, 0, entry.ik_mf,
+                        prop.get_gf_ks_imagtime(ispin, 0, 0, entry.ik_mf, tau),
+                        entry.kpoint_weight, band_mask),
+                    project_ks_propagator_to_ao(
+                        mf, ispin, 0, 1, entry.ik_mf,
+                        prop.get_gf_ks_imagtime(ispin, 0, 1, entry.ik_mf, tau),
+                        entry.kpoint_weight, band_mask),
+                    project_ks_propagator_to_ao(
+                        mf, ispin, 1, 0, entry.ik_mf,
+                        prop.get_gf_ks_imagtime(ispin, 1, 0, entry.ik_mf, tau),
+                        entry.kpoint_weight, band_mask),
+                    project_ks_propagator_to_ao(
+                        mf, ispin, 1, 1, entry.ik_mf,
+                        prop.get_gf_ks_imagtime(ispin, 1, 1, entry.ik_mf, tau),
+                        entry.kpoint_weight, band_mask),
+                });
+            }
+            else
+            {
+                const auto prefactors =
+                    green_prefactors(mf, ispin, entry.ik_mf, tau, entry.kpoint_weight);
 
-            // Four source blocks at the representative, zero-filled when a
-            // (bra, ket) wfc channel is missing.
-            gf_ibz_entries.push_back(SpinorBlocks4<ComplexMatrix>{
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 0, 0, entry.ik_mf, prefactors, band_mask),
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 0, 1, entry.ik_mf, prefactors, band_mask),
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 1, 0, entry.ik_mf, prefactors, band_mask),
-                build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 1, 1, entry.ik_mf, prefactors, band_mask),
-            });
+                // Four source blocks at the representative, zero-filled when a
+                // (bra, ket) wfc channel is missing.
+                gf_ibz_entries.push_back(SpinorBlocks4<ComplexMatrix>{
+                    build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                        mf, ispin, 0, 0, entry.ik_mf, prefactors, band_mask),
+                    build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                        mf, ispin, 0, 1, entry.ik_mf, prefactors, band_mask),
+                    build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                        mf, ispin, 1, 0, entry.ik_mf, prefactors, band_mask),
+                    build_gf_cplx_imagtime_with_prefactor_zero_fill(
+                        mf, ispin, 1, 1, entry.ik_mf, prefactors, band_mask),
+                });
+            }
         }
 
         for (std::size_t tile_start = 0; tile_start < n_members; tile_start += k_tile_cap)
@@ -1339,6 +1424,7 @@ void MeanField::resize(int ns, int nk, int nb, int nao, int nspinor, int st_ib, 
     wg.resize(n_spins);
     wg_unweighted.resize(n_spins);
     wfc.clear();
+    interacting_propagator_.reset();
 
     for (int is = 0; is < n_spins; is++)
     {
@@ -1650,6 +1736,14 @@ ComplexMatrix MeanField::get_dmat_cplx(int ispin, int ispinor_bra, int ispinor_k
     assert(ispin < this->n_spins);
     assert(ikpt < this->n_kpoints);
 
+    if (interacting_propagator_)
+    {
+        const double kw = interacting_propagator_->get_kpoint_weight(ikpt, n_kpoints);
+        return project_ks_propagator_to_ao(
+            *this, ispin, ispinor_bra, ispinor_ket, ikpt,
+            interacting_propagator_->get_dmat_ks(ispin, ispinor_bra, ispinor_ket, ikpt), kw);
+    }
+
     ComplexMatrix dmat_cplx(n_aos, n_aos);
     dmat_cplx.zero_out();
 
@@ -1810,6 +1904,23 @@ std::map<Vector3_Order<int>, ComplexMatrix> MeanField::get_dmat_cplx_Rs(
 ComplexMatrix MeanField::get_gf_cplx_imagtime(int ispin, int ispinor_bra, int ispinor_ket, int ikpt, double tau,
     const std::vector<bool> &band_mask) const
 {
+    if (interacting_propagator_)
+    {
+        if (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(n_states))
+            throw LIBRPA_RUNTIME_ERROR("Green's-function band mask has inconsistent size");
+        assert(ispin < this->n_spins);
+        assert(ikpt < this->n_kpoints);
+        if (find_wfc(ispin, ispinor_bra, ikpt) == nullptr)
+            throw LIBRPA_RUNTIME_ERROR("wfc of ispinor_bra not found");
+        if (find_wfc(ispin, ispinor_ket, ikpt) == nullptr)
+            throw LIBRPA_RUNTIME_ERROR("wfc of ispinor_ket not found");
+        const double kw = interacting_propagator_->get_kpoint_weight(ikpt, n_kpoints);
+        return project_ks_propagator_to_ao(
+            *this, ispin, ispinor_bra, ispinor_ket, ikpt,
+            interacting_propagator_->get_gf_ks_imagtime(ispin, ispinor_bra, ispinor_ket, ikpt, tau),
+            kw, band_mask);
+    }
+
     return build_gf_cplx_imagtime_with_prefactor(
         *this, ispin, ispinor_bra, ispinor_ket, ikpt,
         green_prefactors(*this, ispin, ikpt, tau, 1.0 / n_kpoints), band_mask);

@@ -383,13 +383,16 @@ double TFGrids::generate_minimax(double emin, double emax, double regulation)
 
     double max_errors[3];
     double cosft_duality_error = 1e8;
+    double sinft_duality_error = 1e8;
+    double max_error_sin_wt = 1e8;
     int ierr = -1;
 
     // global::ofs_myid << "Before generate_minimax" << std::endl;
     auto n = as_int(n_grids);
     get_minimax_grid(n, emin, emax, time_nodes.data(), time_weights.data(), freq_nodes.data(),
                      freq_weights.data(), costrans_t2f.c, costrans_f2t.c, sintrans_t2f.c,
-                     max_errors, cosft_duality_error, ierr, false, regulation);
+                     max_errors, cosft_duality_error, ierr, false, regulation,
+                     sintrans_f2t.c, &sinft_duality_error, &max_error_sin_wt);
     // global::ofs_myid << "After generate_minimax" << std::endl;
     // global::ofs_myid << freq_nodes << std::endl;
 
@@ -422,8 +425,11 @@ double TFGrids::generate_minimax(double emin, double emax, double regulation)
     require_finite(costrans_t2f.c, costrans_t2f.size, "cosine time-to-frequency transform");
     require_finite(costrans_f2t.c, costrans_f2t.size, "cosine frequency-to-time transform");
     require_finite(sintrans_t2f.c, sintrans_t2f.size, "sine time-to-frequency transform");
+    require_finite(sintrans_f2t.c, sintrans_f2t.size, "sine frequency-to-time transform");
     require_finite(max_errors, 3, "transform fit errors");
     require_finite(&cosft_duality_error, 1, "cosine duality error");
+    require_finite(&sinft_duality_error, 1, "sine duality error");
+    require_finite(&max_error_sin_wt, 1, "sine transform fit error");
 
     const auto require_positive = [&](const std::vector<double> &values, const char *quantity)
     {
@@ -631,8 +637,8 @@ void TFGrids::write_cos_sin_trans_matrices(const std::string &filename) const
 
     if (n_grids > 0 && has_time_grids())
         std::fill(is_authentic.begin(), is_authentic.end(), 1);
-    // ST freq->time matrix is not extracted now, so use dummy
-    is_authentic[3] = 0;
+    if (sintrans_f2t.size == 0)
+        is_authentic[3] = 0;
 
     auto write_if_authentic = [&](const int authentic, const matrix &mat)
     {

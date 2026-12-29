@@ -43,6 +43,7 @@
 #include "../math/complexmatrix.h"
 #include "../math/utils_matrix_m_mpi.h"
 #include "../utils/constants.h"
+#include "../utils/dev_options.h"
 #include "../utils/error.h"
 #include "../utils/gw_options.h"
 // #include "../utils/libri_utils.h"
@@ -464,7 +465,7 @@ void librpa_build_g0w0_sigma(LibrpaHandler* h, const LibrpaOptions *p_opts)
 
 void librpa_int::api::build_gw_sigma_for_task(
     Dataset& dataset, const LibrpaOptions& input_opts, const ResponseObserver& on_response,
-    bool export_bare_chi0)
+    bool export_bare_chi0, CachedScreenedCoulomb* wc_cache, bool reuse_cached_wc)
 {
     using namespace librpa_int;
     using librpa_int::global::lib_printf;
@@ -681,8 +682,56 @@ void librpa_int::api::build_gw_sigma_for_task(
         return;
     }
 
-    profiler.start("chi0_build", "Build response function chi0");
     const bool use_shrink_abfs = opts.use_shrink_abfs == LIBRPA_SWITCH_ON;
+    if (reuse_cached_wc)
+    {
+        if (!wc_cache || !wc_cache->populated)
+            throw LIBRPA_RUNTIME_ERROR("scGW0 requested cached W0c, but Wc cache is empty");
+        if (wc_cache->freq_nodes != pds->tfg.get_freq_nodes())
+            throw LIBRPA_RUNTIME_ERROR("scGW0 cached W0c frequency grid does not match live TFGrids");
+        ensure_exx();
+
+        std::map<double, std::map<Vector3_Order<double>, Matz>> Wc_freq_q;
+        for (const auto &[freq, qmap] : wc_cache->wc_freq_q)
+            for (const auto &[q, mat] : qmap)
+                Wc_freq_q[freq].emplace(q, mat.copy());
+
+        std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
+            Wc_freq_q_atom_pair;
+        for (const auto &[freq, imap] : wc_cache->wc_freq_q_atom_pair)
+            for (const auto &[iat, jmap] : imap)
+                for (const auto &[jat, qmap] : jmap)
+                    for (const auto &[q, mat] : qmap)
+                        Wc_freq_q_atom_pair[freq][iat][jat].emplace(q, mat.copy());
+
+        std::map<double, std::map<Vector3_Order<int>, Matd>> Wc_gamma_freq_R;
+        for (const auto &[freq, rmap] : wc_cache->wc_gamma_freq_r)
+            for (const auto &[r, mat] : rmap)
+                Wc_gamma_freq_R[freq].emplace(r, mat.copy());
+
+        const bool have_real_Wc = !Wc_gamma_freq_R.empty();
+        initialize_ds_g0w0(*pds, opts);
+        profiler.start("g0w0_sigc_IJ", "Build real-space correlation self-energy (fixed W0c)");
+        pds->p_g0w0->build_spacetime(
+            routing, pds->basis_aux, pds->cs_data, Wc_freq_q, pds->desc_abf,
+            use_shrink_abfs ? &Wc_freq_q_atom_pair : nullptr,
+            use_shrink_abfs ? &pds->sinvS : nullptr,
+            use_shrink_abfs ? &pds->basis_aux_shrink : nullptr,
+            use_shrink_abfs ? &pds->basis_aux : nullptr,
+            &pds->blacs_h,
+            use_shrink_abfs
+                ? &(pds->eigvecs_kpara_2d_ready() ? pds->desc_wfc_kb
+                                                  : pds->desc_wfc_kb_full)
+                : nullptr,
+            have_real_Wc ? &Wc_gamma_freq_R : nullptr,
+            opts.use_gpu == LIBRPA_SWITCH_ON,
+            nullptr);
+        profiler.stop("g0w0_sigc_IJ");
+        release_free_mem();
+        return;
+    }
+
+    profiler.start("chi0_build", "Build response function chi0");
     const bool shrink_chi_from_full_abfs =
         use_shrink_abfs && opts.use_shrink_chi == LIBRPA_SWITCH_ON;
     const auto &cs_data_chi0 =
@@ -816,12 +865,48 @@ void librpa_int::api::build_gw_sigma_for_task(
     const auto &coul_eps = opts.use_fullcoul_eps ? pds->vq : pds->vq_cut;
     auto &coul_wc = opts.use_fullcoul_wc ? pds->vq : pds->vq_cut;
     std::map<double, std::map<Vector3_Order<int>, Matd>> Wc_gamma_freq_R;
+    // When multiple SCF k-point groups exist, activate q-group pool parallelism so each rank
+    // solves independent q-points on a 1x1 single-GPU DDLA (rocBLAS/rocSOLVER) or local LAPACK grid.
+    struct ScopedWcQBatch
+    {
+        bool prev;
+        explicit ScopedWcQBatch(bool enable) : prev(global::dev_opts.use_wc_q_batch)
+        {
+            if (enable) global::dev_opts.use_wc_q_batch = true;
+        }
+        ~ScopedWcQBatch() { global::dev_opts.use_wc_q_batch = prev; }
+    };
+    const auto &sub_blacs = pds->scfk_blacs_ctxt.blacs_h;
+    const int sub_nb = std::max(1, std::min(128, wc_desc_abf.nb()));
+    const bool non_empty_subgrid =
+        !pds->scfk_blacs_ctxt.is_initialized() || sub_blacs.nprocs <= 1 ||
+        (wc_desc_abf.m() > (sub_blacs.nprows - 1) * sub_nb &&
+         wc_desc_abf.n() > (sub_blacs.npcols - 1) * sub_nb);
+    bool can_pool_wc_q = !thermal && !debug &&
+                         opts.output_wc_rf != LIBRPA_SWITCH_ON &&
+                         pds->scfk_blacs_ctxt.is_initialized() &&
+                         pds->scfk_blacs_ctxt.process_shape().nprocs_kpoint > 1 &&
+                         non_empty_subgrid &&
+                         chi0.active_qpoints().size() > 1;
+    if (can_pool_wc_q)
+    {
+        int relation = MPI_UNEQUAL;
+        MPI_Comm_compare(pds->blacs_h.comm_h().comm,
+                         pds->scfk_blacs_ctxt.comm_global_h.comm, &relation);
+        can_pool_wc_q = (relation == MPI_IDENT || relation == MPI_CONGRUENT);
+    }
+    int global_can_pool_wc_q = can_pool_wc_q ? 1 : 0;
+    pds->comm_h.allreduce(MPI_IN_PLACE, &global_can_pool_wc_q, 1, MPI_MIN);
+    ScopedWcQBatch scoped_wc_q_batch(global_can_pool_wc_q != 0);
+
+    const bool use_gpu_wc = (opts.use_gpu == LIBRPA_SWITCH_ON);
     auto Wc = compute_Wc_freq_q(
         chi0, coul_eps, coul_wc, opts.sqrt_coulomb_threshold,
         opts.replace_w_head == LIBRPA_SWITCH_ON, opts.option_dielect_func,
         epsmac_LF_imagfreq, pds->p_headwing.get(), pds->blacs_h, wc_desc_abf,
-        debug, opts.output_dir, opts.use_gpu, opts.eigensolver_method,
-        opts.linear_algorithm, &pds->wc_coulomb_cache);
+        debug, opts.output_dir, use_gpu_wc,
+        opts.eigensolver_method, opts.linear_algorithm,
+        &pds->wc_coulomb_cache);
     auto &Wc_freq_q = Wc.complex_q;
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
@@ -885,6 +970,26 @@ void librpa_int::api::build_gw_sigma_for_task(
                 write_matrix_elsi_csc_parallel(fn, Wc, wc_desc_abf, 1e-15);
             }
         }
+    }
+
+    if (wc_cache && !reuse_cached_wc)
+    {
+        wc_cache->wc_freq_q.clear();
+        wc_cache->wc_freq_q_atom_pair.clear();
+        wc_cache->wc_gamma_freq_r.clear();
+        wc_cache->freq_nodes = pds->tfg.get_freq_nodes();
+        for (const auto &[freq, qmap] : Wc_freq_q)
+            for (const auto &[q, mat] : qmap)
+                wc_cache->wc_freq_q[freq].emplace(q, mat.copy());
+        for (const auto &[freq, imap] : Wc_freq_q_atom_pair)
+            for (const auto &[iat, jmap] : imap)
+                for (const auto &[jat, qmap] : jmap)
+                    for (const auto &[q, mat] : qmap)
+                        wc_cache->wc_freq_q_atom_pair[freq][iat][jat].emplace(q, mat.copy());
+        for (const auto &[freq, rmap] : Wc_gamma_freq_R)
+            for (const auto &[r, mat] : rmap)
+                wc_cache->wc_gamma_freq_r[freq].emplace(r, mat.copy());
+        wc_cache->populated = true;
     }
 
     initialize_ds_g0w0(*pds, opts);

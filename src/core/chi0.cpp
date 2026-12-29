@@ -1820,6 +1820,22 @@ static void build_gf_Rt_libri_serial(
             gf_cplx_R = std::move(restore_gf(Rs_this).at(tau));
     }
 
+    if (gf_cplx_R.empty() && mf.has_interacting_propagator())
+    {
+        if (!band_selection.empty())
+            throw LIBRPA_RUNTIME_ERROR(
+                "Interacting propagator does not support fractional cRPA band_selection");
+        std::vector<Vector3_Order<int>> all_cells;
+        all_cells.reserve(map_R_IJs.size());
+        for (const auto &R_IJs : map_R_IJs) all_cells.push_back(R_IJs.first);
+        if (!all_cells.empty())
+        {
+            auto batch = mf.get_gf_cplx_imagtimes_Rs(
+                ispin, isoc1, isoc2, kfrac_list, {tau}, all_cells, band_mask);
+            gf_cplx_R = std::move(batch.at(tau));
+        }
+    }
+
     // Fractional band selections require the per-band weights below.
     if (gf_cplx_R.empty() && band_selection.empty() && tau != 0 &&
         (mf.get_n_spinor() == 1 || mf.get_n_spins() * mf.get_n_spinor() == 2))
@@ -2116,24 +2132,56 @@ static bool build_gf_Rt_libri_serial_spinor_all4_pair(
 
     const std::vector<Vector3_Order<int>> cells =
         batch_mean_field_cells(map_R_IJs, kfrac_list, naos);
-    if (cells.empty())
+    if (!cells.empty())
     {
-        global::profiler.stop("build_gf_Rt_libri_serial");
-        return false;
-    }
-    for (int is1 = 0; is1 < 2; ++is1)
-    {
-        for (int is2 = 0; is2 < 2; ++is2)
+        for (int is1 = 0; is1 < 2; ++is1)
         {
-            const std::size_t ch = static_cast<std::size_t>(is1 * 2 + is2);
-            const auto batch = mf.get_gf_cplx_imagtimes_Rs(
-                ispin, is1, is2, kfrac_list, tau_pair, cells, band_mask);
-            const auto &po_map = batch.at(tau);
-            const auto &ne_map = batch.at(-tau);
-            for (const auto &[R, IJs] : map_R_IJs)
+            for (int is2 = 0; is2 < 2; ++is2)
             {
-                pack_block(gf_po_all4[ch], po_map.at(R), R, IJs);
-                pack_block(gf_ne_all4[ch], ne_map.at(R), R, IJs);
+                const std::size_t ch = static_cast<std::size_t>(is1 * 2 + is2);
+                const auto batch = mf.get_gf_cplx_imagtimes_Rs(
+                    ispin, is1, is2, kfrac_list, tau_pair, cells, band_mask);
+                const auto &po_map = batch.at(tau);
+                const auto &ne_map = batch.at(-tau);
+                for (const auto &[R, IJs] : map_R_IJs)
+                {
+                    pack_block(gf_po_all4[ch], po_map.at(R), R, IJs);
+                    pack_block(gf_ne_all4[ch], ne_map.at(R), R, IJs);
+                }
+            }
+        }
+    }
+    else
+    {
+        // Stream local cells in memory-bounded chunks so every rank builds all four
+        // spinor blocks consistently regardless of rank-local R count or nao^2 * nk size.
+        constexpr std::size_t max_values = 64ULL * 1024 * 1024 / sizeof(std::complex<double>);
+        const std::size_t per_cell =
+            2ULL * static_cast<std::size_t>(std::max(1, naos)) *
+            static_cast<std::size_t>(std::max(1, naos));
+        const std::size_t chunk_cap = std::max<std::size_t>(1, max_values / per_cell);
+        for (std::size_t offset = 0; offset < Rs_this.size(); offset += chunk_cap)
+        {
+            const std::size_t end = std::min(Rs_this.size(), offset + chunk_cap);
+            const std::vector<Vector3_Order<int>> chunk_cells(
+                Rs_this.begin() + static_cast<std::ptrdiff_t>(offset),
+                Rs_this.begin() + static_cast<std::ptrdiff_t>(end));
+            for (int is1 = 0; is1 < 2; ++is1)
+            {
+                for (int is2 = 0; is2 < 2; ++is2)
+                {
+                    const std::size_t ch = static_cast<std::size_t>(is1 * 2 + is2);
+                    const auto batch = mf.get_gf_cplx_imagtimes_Rs(
+                        ispin, is1, is2, kfrac_list, tau_pair, chunk_cells, band_mask);
+                    const auto &po_map = batch.at(tau);
+                    const auto &ne_map = batch.at(-tau);
+                    for (const auto &R : chunk_cells)
+                    {
+                        const auto &IJs = map_R_IJs.at(R);
+                        pack_block(gf_po_all4[ch], po_map.at(R), R, IJs);
+                        pack_block(gf_ne_all4[ch], ne_map.at(R), R, IJs);
+                    }
+                }
             }
         }
     }
@@ -3135,16 +3183,24 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     // omp_lock_t lock_chi0_fourier_cosine;
     // omp_init_lock(&lock_chi0_fourier_cosine);
     // int count_gf = 0;
+    const bool use_tetra_g_collective =
+        this->mf.get_fermi_dirac_reference().enabled &&
+        collective_tetrahedron_source_g_requested(comm_h);
 #ifdef LIBRPA_USE_LIBGDLA
+    const bool allow_serial_soc_tr =
+        !this->is_mf_eigvec_k_distributed_ && this->band_selection_.empty() &&
+        !use_tetra_g_collective;
     const bool check_soc_pair = n_soc == 2 && !finite_temperature && soc_tr::requested(comm_h.comm,
-        !ordered && gdla_periodic_rpa && this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+        !ordered && gdla_periodic_rpa &&
+        (this->is_mf_eigvec_k_distributed_ || allow_serial_soc_tr) &&
+        mf.get_n_spins() == 1 &&
         chi0_band_space_complete && band_mask.empty() && libri_threshold_G == 0);
 #ifdef LIBRPA_HAS_SOC_X_STARS
     soc_x::Reuse soc_x_plan;
     if constexpr (std::is_same_v<Tdata, std::complex<double>>)
         soc_x_plan.prepare(comm_h.comm, n_soc == 2 && !ordered && !finite_temperature &&
                           gdla_periodic_rpa && use_chi0_rspace_symmetry &&
-                          this->is_mf_eigvec_k_distributed_ && mf.get_n_spins() == 1 &&
+                          mf.get_n_spins() == 1 &&
                           chi0_band_space_complete && band_mask.empty() &&
                           band_selection_.empty() && libri_threshold_G == 0,
                           symmetry_context, abf_Cs, atbasis_wfc, period_array, Cs.data_libri,
@@ -3181,9 +3237,6 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             std::is_same_v<Tdata, double> ? "real" : "complex",
             n_tau_eval < n_tau_total ? "on" : "off", n_tau_total, n_tau_eval);
     }
-    const bool use_tetra_g_collective =
-        this->mf.get_fermi_dirac_reference().enabled &&
-        collective_tetrahedron_source_g_requested(comm_h);
     for (size_t it = 0; it != n_tau_total; it++)
     {
         if (kms_skip[it]) continue;
@@ -3205,6 +3258,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
             Chi0CollectMap<Tdata> pending_bubble;
 #endif
             bool prebuilt_serial_spinor_all4 = false;
+            bool collective_serial_spinor_all4 = false;
             std::array<std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>, 4>
                 gf_po_all4;
             std::array<std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>, 4>
@@ -3221,6 +3275,10 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                         this->symmetry_context, use_gf_symmetry, this->pbc.kfrac_list,
                         this->IJRs_gf_local, tau, gf_po_all4, gf_ne_all4,
                         &full_grid_spinor_restore_cache[static_cast<std::size_t>(isp)]);
+                    int all_prebuilt = prebuilt_serial_spinor_all4 ? 1 : 0;
+                    if (comm_h.nprocs > 1)
+                        comm_h.allreduce(MPI_IN_PLACE, &all_prebuilt, 1, MPI_MIN);
+                    collective_serial_spinor_all4 = (all_prebuilt != 0);
                 }
             }
             for (auto is1 = 0; is1 < n_soc; is1++)
@@ -3434,6 +3492,29 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                             const auto ch = static_cast<std::size_t>(is1 * 2 + is2);
                             gf_po_libri = std::move(gf_po_all4[ch]);
                             gf_ne_libri = std::move(gf_ne_all4[ch]);
+#ifdef LIBRPA_USE_LIBGDLA
+                            if constexpr (std::is_same_v<Tdata, std::complex<double>>)
+                            {
+                                if (check_soc_pair && collective_serial_spinor_all4 && is1 == 0)
+                                {
+                                    const auto partner_ch = static_cast<std::size_t>(2 + (1 - is2));
+                                    auto &pos = gf_po_all4[partner_ch];
+                                    auto &neg = gf_ne_all4[partner_ch];
+                                    gf_cache_.store(comm_h, tau, isp, 1, 1 - is2, pos, neg);
+                                    const double sign = is2 == 0 ? 1 : -1;
+                                    paired_spin[is2] = soc_tr::agree(comm_h.comm,
+                                        soc_tr::compare(gf_po_libri, pos, sign),
+                                        soc_tr::compare(gf_ne_libri, neg, sign));
+                                    if (paired_spin[is2])
+                                    {
+                                        pos.clear();
+                                        neg.clear();
+                                    }
+                                    global::ofs_myid << "SOC TR chi0 tau=" << it + 1 << " ket=" << is2
+                                                     << " reuse=" << paired_spin[is2] << "\n";
+                                }
+                            }
+#endif
                         }
                         else
                         {

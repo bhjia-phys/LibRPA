@@ -32,6 +32,7 @@
 #include "../math/vector3_order.h"
 #include "../utils/base_utility.h"
 #include "../utils/constants.h"
+#include "../utils/dev_options.h"
 #include "../utils/libri_utils.h"
 #include "../utils/profiler.h"
 #include "../utils/utils_mem.h"
@@ -4482,7 +4483,8 @@ WcFreqQResult compute_Wc_freq_q(
             : nullptr;
     const auto &world = blacs_h.comm_h();
     const auto &scf = chi0.kblacs_ctxt;
-    const int enabled = chi0.is_mf_eigvec_k_distributed();
+    const int enabled = chi0.is_mf_eigvec_k_distributed() ||
+                        (global::dev_opts.use_wc_q_batch && scf.is_initialized());
     const int n_q_groups = enabled ? scf.process_shape().nprocs_kpoint : 1;
     // Direct screening callers can use frequency-only grids. Check the keys
     // before q groups move the prepared response out of its frequency map.
