@@ -899,6 +899,21 @@ void Task::prepare()
 {
     if (prepared_) return;
     const auto& opts = options_;
+    const std::array<int, 3> local_collective_controls{
+        controls_.qsgw_update_hartree ? 1 : 0,
+        (controls_.qsgw_update_hartree && controls_.qsgw_hartree_inner) ? 1 : 0,
+        controls_.qsgw_cut_mode};
+    auto root_collective_controls = local_collective_controls;
+    dataset_->comm_h.bcast(root_collective_controls.data(),
+                           static_cast<int>(root_collective_controls.size()), 0);
+    collective_all_stage(
+        dataset_->comm_h, "QSGW task control agreement",
+        [&]
+        {
+            if (local_collective_controls != root_collective_controls)
+                throw LIBRPA_INVALID_ARGUMENT(
+                    "QSGW Hartree feedback mode and cut mode must match across MPI ranks");
+        });
     if (const char* error = qsgw_optics_error(opts, controls_.qsgw_headwing_velocity))
         throw LIBRPA_RUNTIME_ERROR(error);
     const bool update_head = gw_optics(opts).head;
@@ -1048,6 +1063,21 @@ void Task::run()
     ran_ = true;
     using namespace librpa_int::global;
     const auto& dataset = dataset_;
+    struct ScopedComputeInvalidator
+    {
+        TaskContext& ctx;
+        ~ScopedComputeInvalidator() noexcept
+        {
+            try
+            {
+                if (ctx.invalidate_compute_objects) ctx.invalidate_compute_objects(false);
+            }
+            catch (...)
+            {
+            }
+            ctx.is_band_calc_done = false;
+        }
+    } invalidate_on_exit{*dataset};
     const auto& opts = options_;
     const bool compute_band = dataset->mf_band.get_n_kpoints() > 0;
     const auto optical = gw_optics(opts);
@@ -1055,7 +1085,7 @@ void Task::run()
     const bool update_wing = optical.wing;
     const auto emit = [&](OutputKind kind, const std::string& text, int iteration, int spin)
     { output_text(kind, text, iteration, spin); };
-    profiler.start("qsgw", "QSGW fixed-basis self-consistent calculation");
+    ScopedTimer qsgw_timer("qsgw", "QSGW fixed-basis self-consistent calculation");
     collective_root_stage(dataset->comm_h, "QSGW reference validation",
                           [&]
                           {
@@ -1304,8 +1334,8 @@ void Task::run()
         {
             broadcast_checkpoint_meanfield(dataset->mf_band, dataset->comm_h);
             broadcast_spin_k_matrix_map(current_band_hamiltonian, 0, dataset->comm_h);
-            dataset->is_band_calc_done = true;
         }
+        dataset->invalidate_compute_objects(false);
     }
 
     std::ostringstream qp_output;
@@ -1386,7 +1416,7 @@ void Task::run()
     const auto report_hartree = [&](int state, const char* phase)
     {
         if (!controls_.qsgw_update_hartree) return;
-        profiler.start("qsgw_hartree_output");
+        ScopedTimer hartree_output_timer("qsgw_hartree_output");
         collective_root_stage(
             dataset->comm_h, "QSGW Delta Hartree output",
             [&]
@@ -1461,25 +1491,16 @@ void Task::run()
                             else
                                 for (int i = 0; i != matrix.nr(); ++i)
                                     row(out, "ks_diagonal", i + 1, i + 1, matrix(i, i));
-                            // Flush periodically so the callback payload stays bounded without
-                            // opening/closing the file per k-point in summary-only mode.
-                            if (controls_.qsgw_write_iteration_matrices || out.tellp() >= (4 << 20))
-                            {
-                                output_text(OutputKind::Hartree, out.str(), state, 0, true);
-                                out.str("");
-                                out.clear();
-                            }
+                            // Append complete (spin, k) blocks in their original order so each
+                            // callback preserves spin metadata and stays memory-bounded.
+                            output_text(OutputKind::Hartree, out.str(), state, spin, true);
+                            out.str("");
+                            out.clear();
                         }
                 };
                 write_channel("grid", 0, delta_hartree);
                 if (compute_band)
                     write_channel("band", reference.get_n_kpoints(), delta_hartree_band);
-                if (out.tellp() > 0)
-                {
-                    output_text(OutputKind::Hartree, out.str(), state, 0, true);
-                    out.str("");
-                    out.clear();
-                }
                 if (controls_.qsgw_write_iteration_matrices)
                 {
                     const std::string component = std::string("delta_vh_") + phase;
@@ -1490,7 +1511,6 @@ void Task::run()
                                                      component, delta_hartree_band);
                 }
             });
-        profiler.stop("qsgw_hartree_output");
     };
     collective_root_stage(
         dataset->comm_h, "QSGW trace setup",
@@ -1588,7 +1608,7 @@ void Task::run()
     const auto export_hamiltonian = [&](const int iteration, const SpinKMatrixMap& hamiltonian)
     {
         if (!controls_.qsgw_export_hamiltonian_for_pyatb) return;
-        profiler.start("qsgw_hr_export");
+        ScopedTimer hr_export_timer("qsgw_hr_export");
         collective_root_stage(
             dataset->comm_h, "QSGW complete Hamiltonian HR export",
             [&]
@@ -1611,7 +1631,6 @@ void Task::run()
                     exported_state = iteration;
                 }
             });
-        profiler.stop("qsgw_hr_export");
     };
     // Validate export inputs before the first GW build and retain the actual
     // entering state. Fresh iteration 0 is PBE; a restart keeps its saved index.
@@ -1653,7 +1672,7 @@ void Task::run()
         if (enabled(opts.use_symmetry_exx) || enabled(opts.use_symmetry_gw) ||
             enabled(opts.use_symmetry_rpa))
         {
-            profiler.start("qsgw_live_symmetry");
+            ScopedTimer live_symmetry_timer("qsgw_live_symmetry");
             collective_all_stage(dataset->comm_h, "QSGW live magnetic covariance",
                                  [&]
                                  {
@@ -1664,7 +1683,6 @@ void Task::run()
                                              dataset->symmetry_context, expanded_reference_.has_value(),
                                              &dataset->comm_h);
                                  });
-            profiler.stop("qsgw_live_symmetry");
         }
     };
     const auto prepare_optical_state =
@@ -1676,7 +1694,8 @@ void Task::run()
             if (controls_.qsgw_headwing_velocity == "current_hr")
             {
                 const auto& comm = dataset->comm_h;
-                profiler.start("qsgw_current_hr_velocity");
+                {
+                    ScopedTimer current_hr_velocity_timer("qsgw_current_hr_velocity");
                 // The initial cut H is a residual reference. Screen with the
                 // actual entering PBE eigenpairs on a fresh first update.
                 const auto& entering = starting_iteration == 0 && iteration == 1
@@ -1704,9 +1723,9 @@ void Task::run()
                         reference, dataset->mf, entering, *ao_operators, dataset->pbc.kfrac_list,
                         dataset->pbc.period, dataset->pbc.latvec, &hr, &comm, &vel_cache));
                 });
+                    share_live_velocity(*live_velocity, comm);
+                }
                 auto& velocity = *live_velocity;
-                share_live_velocity(velocity, comm);
-                profiler.stop("qsgw_current_hr_velocity");
                 dataset->velocity_matrix = std::move(velocity.velocity);
                 if (comm.is_root())
                     lib_printf("QSGW update %d current-HR velocity: metric %.8e live_metric %.8e "
@@ -1747,27 +1766,30 @@ void Task::run()
                                        controls_.qsgw_optics_k_refine_depth > 0;
             if (refine_optics)
             {
-                profiler.start("qsgw_fine_k_optics");
-                const auto& headwing_basis_aux = enabled(optical_opts.use_shrink_abfs)
-                                                     ? dataset->basis_aux_shrink
-                                                     : dataset->basis_aux;
-                if (update_wing &&
-                    (!input_.hartree_cs_raw || input_.hartree_cs_raw->data_libri.empty()))
-                    throw LIBRPA_RUNTIME_ERROR(
-                        "QSGW fine-k optical wing refinement lost unwrapped LRI coefficients");
-                const Cs_LRI* headwing_cs =
-                    update_wing ? &*input_.hartree_cs_raw : nullptr;
                 RefinedOpticsSettings refine_settings;
-                refine_settings.base_factor = controls_.qsgw_optics_k_base_factor;
-                refine_settings.refine_depth = controls_.qsgw_optics_k_refine_depth;
-                refine_settings.refine_tol = controls_.qsgw_optics_k_refine_tol;
-                refine_settings.cs_is_replicated = true;
-                auto refined = evaluate_refined_qsgw_headwing(
-                    dataset->mf, live_velocity->hamiltonian, *ao_operators, dataset->pbc,
-                    dataset->symmetry_context.available ? &dataset->symmetry_context : nullptr,
-                    dataset->basis_wfc, headwing_basis_aux, headwing_cs,
-                    dataset->tfg.get_freq_nodes(), dataset->comm_h, update_wing, refine_settings);
-                profiler.stop("qsgw_fine_k_optics");
+                auto refined = [&]
+                {
+                    ScopedTimer fine_k_optics_timer("qsgw_fine_k_optics");
+                    const auto& headwing_basis_aux = enabled(optical_opts.use_shrink_abfs)
+                                                         ? dataset->basis_aux_shrink
+                                                         : dataset->basis_aux;
+                    if (update_wing &&
+                        (!input_.hartree_cs_raw || input_.hartree_cs_raw->data_libri.empty()))
+                        throw LIBRPA_RUNTIME_ERROR(
+                            "QSGW fine-k optical wing refinement lost unwrapped LRI coefficients");
+                    const Cs_LRI* headwing_cs =
+                        update_wing ? &*input_.hartree_cs_raw : nullptr;
+                    refine_settings.base_factor = controls_.qsgw_optics_k_base_factor;
+                    refine_settings.refine_depth = controls_.qsgw_optics_k_refine_depth;
+                    refine_settings.refine_tol = controls_.qsgw_optics_k_refine_tol;
+                    refine_settings.cs_is_replicated = true;
+                    return evaluate_refined_qsgw_headwing(
+                        dataset->mf, live_velocity->hamiltonian, *ao_operators, dataset->pbc,
+                        dataset->symmetry_context.available ? &dataset->symmetry_context : nullptr,
+                        dataset->basis_wfc, headwing_basis_aux, headwing_cs,
+                        dataset->tfg.get_freq_nodes(), dataset->comm_h, update_wing,
+                        refine_settings);
+                }();
                 if (dataset->comm_h.is_root())
                 {
                     double h0_trace = 0.0;
@@ -1873,21 +1895,24 @@ void Task::run()
             report_hartree(iteration - 1, "entering");
         // Geometry, k-mesh, and basis shells are invariant across outer QSGW iterations.
         dataset->invalidate_compute_objects(true);
-        profiler.start("qsgw_prepare_optical");
-        // Invalidation clears the context. The previous update already checked
-        // the entering electronic state, except on initial entry or restart.
-        check_magnetic_state(true, iteration == starting_iteration + 1);
-        const bool spinor_pt = has_spinor_pt(dataset->mf, dataset->symmetry_context);
-        cut_options.spinor_pt = spinor_pt;
-        const double smooth_degeneracy_ha =
-            resolve_smooth_degeneracy_width_ha(smooth_degeneracy_width_ha_);
-        if (dataset->comm_h.is_root())
-            lib_printf("QSGW %s block Mode B (smooth_degeneracy=%.4f eV), PT doublet check=%s\n",
-                       live_eigenbasis_staticization_ ? "live-eigenbasis" : "fixed-reference",
-                       smooth_degeneracy_ha * librpa_int::HA2EV,
-                       spinor_pt ? "on" : "off");
-        prepare_optical_state(iteration, true);
-        profiler.stop("qsgw_prepare_optical");
+        bool spinor_pt = false;
+        double smooth_degeneracy_ha = 0.0;
+        {
+            ScopedTimer prepare_optical_timer("qsgw_prepare_optical");
+            // Invalidation clears the context. The previous update already checked
+            // the entering electronic state, except on initial entry or restart.
+            check_magnetic_state(true, iteration == starting_iteration + 1);
+            spinor_pt = has_spinor_pt(dataset->mf, dataset->symmetry_context);
+            cut_options.spinor_pt = spinor_pt;
+            smooth_degeneracy_ha =
+                resolve_smooth_degeneracy_width_ha(smooth_degeneracy_width_ha_);
+            if (dataset->comm_h.is_root())
+                lib_printf("QSGW %s block Mode B (smooth_degeneracy=%.4f eV), PT doublet check=%s\n",
+                           live_eigenbasis_staticization_ ? "live-eigenbasis" : "fixed-reference",
+                           smooth_degeneracy_ha * librpa_int::HA2EV,
+                           spinor_pt ? "on" : "off");
+            prepare_optical_state(iteration, true);
+        }
         const int entering_state = iteration - 1;
         ResponseObserver response;
         if (extension_ && extension_->wants_response(entering_state))
@@ -1981,7 +2006,8 @@ void Task::run()
         double residual_l2 = 0.0;
         double residual_max = 0.0;
         std::string matrix_rows;
-        profiler.start("qsgw_static_update");
+        {
+            ScopedTimer static_update_timer("qsgw_static_update");
         collective_root_stage(
             dataset->comm_h, "QSGW raw Hamiltonian assembly",
             [&]
@@ -2057,7 +2083,7 @@ void Task::run()
             });
         if (symmetrize_hamiltonian_)
         {
-            profiler.start("qsgw_hamiltonian_symmetry");
+            ScopedTimer hamiltonian_symmetry_timer("qsgw_hamiltonian_symmetry");
             broadcast_spin_k_matrix_map(raw, 0, dataset->comm_h);
             HamiltonianSymmetryAuditResult sym_audit;
             collective_all_stage(
@@ -2077,7 +2103,6 @@ void Task::run()
                     sym_audit.reference_unitarity_max, sym_audit.n_operations,
                     sym_audit.worst_spin, sym_audit.worst_kpoint, sym_audit.worst_source,
                     sym_audit.worst_operation, sym_audit.worst_row + 1, sym_audit.worst_col + 1);
-            profiler.stop("qsgw_hamiltonian_symmetry");
         }
         collective_root_stage(
             dataset->comm_h, "QSGW Hamiltonian update",
@@ -2209,10 +2234,32 @@ void Task::run()
                     matrix_rows = rows.str();
                 }
             });
-
-        profiler.stop("qsgw_static_update");
+        }
         // Freeze the mixed XC and the entering active window for this solve.
         // Only the SCF mesh contributes to occupations and charge.
+        // Preserve the entering live mean fields until this update is accepted so
+        // an unsuccessful inner solve never leaks a rejected trial into the handler.
+        const MeanField entering_mf = dataset->mf;
+        const std::optional<MeanField> entering_mf_band =
+            compute_band ? std::optional<MeanField>(dataset->mf_band) : std::nullopt;
+        bool update_committed = false;
+        struct UpdateRollback
+        {
+            TaskContext& ctx;
+            const MeanField& saved_mf;
+            const std::optional<MeanField>& saved_mf_band;
+            bool& committed;
+            ~UpdateRollback()
+            {
+                if (!committed)
+                {
+                    ctx.mf = saved_mf;
+                    if (saved_mf_band) ctx.mf_band = *saved_mf_band;
+                    if (ctx.invalidate_compute_objects) ctx.invalidate_compute_objects(true);
+                }
+            }
+        } rollback{*dataset, entering_mf, entering_mf_band, update_committed};
+
         const auto fixed = mixed_hamiltonian;
         std::optional<MeanField> frozen;
         if (inner && apply_cut)
@@ -2333,8 +2380,6 @@ void Task::run()
                 lib_printf("QSGW Hartree accepted eigenpair sync_s=%.6f\n", MPI_Wtime() - start);
         }
         if (compute_band) broadcast_spin_k_matrix_map(mixed_band_hamiltonian, 0, dataset->comm_h);
-        current_hamiltonian = mixed_hamiltonian;
-        if (compute_band) current_band_hamiltonian = mixed_band_hamiltonian;
         std::optional<FixedBasisDiagonalizationResult> band_diagonalization;
         if (compute_band)
         {
@@ -2342,8 +2387,14 @@ void Task::run()
                                                                   mixed_band_hamiltonian,
                                                                   &dataset->comm_h);
             update_qsgw_band_occupations(dataset->mf_band, dataset->mf);
-            dataset->is_band_calc_done = true;
         }
+        current_hamiltonian = mixed_hamiltonian;
+        if (compute_band) current_band_hamiltonian = mixed_band_hamiltonian;
+        update_committed = true;
+        // Projections stored on p_exx/p_g0w0 were built for the entering state in the
+        // initial reference basis; drop them so subsequent public getters rebuild lazily
+        // against the advanced live mean fields.
+        dataset->invalidate_compute_objects(true);
         // Optional pre-check diagnostic dump for targeted k-points (root only, before check throws).
         collective_root_stage(
             dataset->comm_h, "QSGW k-pair diagnostic dump",
@@ -2521,6 +2572,28 @@ void Task::run()
         collective_root_stage(dataset->comm_h, "QSGW final numerical trace",
                               [&] { flush_traces(true); });
     }
+    else if (update_head && completed_iterations > starting_iteration)
+    {
+        collective_all_stage(
+            dataset->comm_h, "QSGW final head/wing velocity",
+            [&]
+            {
+                if (controls_.qsgw_headwing_velocity == "current_hr")
+                {
+                    auto velocity = compute_live_headwing_velocity(
+                        reference, dataset->mf, current_hamiltonian, *ao_operators,
+                        dataset->pbc.kfrac_list, dataset->pbc.period, dataset->pbc.latvec);
+                    dataset->velocity_matrix = std::move(velocity.velocity);
+                }
+                else
+                {
+                    dataset->velocity_matrix = reference_velocity;
+                    if (controls_.qsgw_headwing_velocity == "rotate_reference")
+                        align_velocity_to_reference_wfc(reference, dataset->mf,
+                                                        dataset->velocity_matrix);
+                }
+            });
+    }
 
     if (dataset->comm_h.is_root())
     {
@@ -2529,6 +2602,5 @@ void Task::run()
                        controls_.qsgw_max_iter);
         lib_printf("QSGW completed iterations: %d\n", completed_iterations);
     }
-    profiler.stop("qsgw");
 }
 }  // namespace librpa_int::qsgw

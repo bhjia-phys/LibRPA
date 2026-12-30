@@ -164,7 +164,6 @@ one QSGW update, the default [inner solve](qsgw.md#hartree-density-feedback)
 already includes this field to within the unmixed residual tolerance. With
 `qsgw_hartree_inner = false` the value supplies the next update instead.
 Both modes use one GW build per outer iteration.
-
 For the inner loop, the LibGDLA route partitions the replicated directed
 coefficients by size, packs each rank's blocks by auxiliary center and reuses
 the panels and real metric. GPU builds with `use_gpu=true` retain these

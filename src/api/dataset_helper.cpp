@@ -451,7 +451,7 @@ void build_ds_exx(Dataset &ds, const LibrpaOptions &opts, LibrpaParallelRouting 
     }
 
     global::ScopedTimer timer(work_timer);
-    exx->build(routing, basis, cs, VR, replicated, opts.use_gpu == LIBRPA_SWITCH_ON);
+    exx->build(routing, basis, cs, std::move(VR), replicated, opts.use_gpu == LIBRPA_SWITCH_ON);
     ds.p_exx = std::move(exx);
 }
 

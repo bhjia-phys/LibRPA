@@ -30,6 +30,7 @@ inline double parse_double_flush_subnormal(const string &token)
         if (std::abs(value) <= std::numeric_limits<double>::min()) return 0.0;
         throw std::out_of_range("Floating-point overflow: " + token);
     }
+    if (std::abs(value) < std::numeric_limits<double>::min()) return 0.0;
     return value;
 }
 
