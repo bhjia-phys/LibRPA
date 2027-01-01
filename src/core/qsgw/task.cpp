@@ -2024,8 +2024,8 @@ void Task::run()
                     resolve_offdiag_zero_weights(dataset->tfg, frequencies, offdiag_zero_mode_);
                 dump_kpair = parse_dump_kpair_indices(dataset->mf.get_n_kpoints());
                 // The optional trace records the full pre-cut potential.
-                const auto* window =
-                    apply_cut && !controls_.qsgw_write_iteration_matrices ? &cut_options : nullptr;
+                const auto* window = select_correlation_cut_window(
+                    apply_cut, controls_.qsgw_write_iteration_matrices, cut_options);
                 correlation =
                     build_correlation_map(
                         dataset->mf, sigma, frequencies, opts, window, spinor_pt,

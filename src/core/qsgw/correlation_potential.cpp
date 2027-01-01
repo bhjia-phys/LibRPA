@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "../analycont.h"
 #include "degeneracy.h"
@@ -137,6 +139,8 @@ void validate_contract(
         throw std::invalid_argument(
             "QSGW correlation potential mode is invalid");
     }
+    validate_analycont_settings(settings.anacon_method, settings.anacon_ridge_lambda,
+                                settings.anacon_ridge_den_weight, settings.anacon_aaa_tolerance);
     if (!settings.offdiag_zero_weights.empty())
     {
         if (settings.mode != CorrelationPotentialMode::ModeB)
@@ -1087,6 +1091,51 @@ Matz build_active_correlation_potential_in_live_basis(
     staticize_active_block(live_potential, sub_dim, sub_levels, sub_energies, sub_multiple,
                            source_points, rotated_matrices, settings);
     return u_sub * live_potential * u_sub_dag;
+}
+
+const HamiltonianCutOptions* select_correlation_cut_window(
+    const bool apply_cut, const bool write_iteration_matrices,
+    const HamiltonianCutOptions& cut_options)
+{
+    return apply_cut && !write_iteration_matrices ? &cut_options : nullptr;
+}
+
+SpinKMatrixMap build_qsgw_correlation_map(
+    const MeanField& live, const SpinKFrequencyMatrixMap& sigma,
+    const std::vector<double>& frequencies, const CorrelationPotentialSettings& settings,
+    const HamiltonianCutOptions* cut)
+{
+    SpinKMatrixMap result;
+    const int nk = live.get_n_kpoints();
+    for (int spin = 0; spin < live.get_n_spins(); ++spin)
+    {
+        const auto& data = sigma.at(spin);
+        std::vector<Matz> blocks(nk);
+        std::vector<std::exception_ptr> errors(nk);
+        // Keep independent continuation fits local. Do not modify a shared map or unwind
+        // through the OpenMP region. The enclosing root stage propagates failures.
+#pragma omp parallel for schedule(static) if (nk > 1)
+        for (int kpoint = 0; kpoint < nk; ++kpoint)
+        {
+            try
+            {
+                const int active =
+                    cut ? active_band_count(live, spin, kpoint, *cut) : live.get_n_bands();
+                blocks[kpoint] = build_active_correlation_potential(
+                    live, frequencies, data.at(kpoint), spin, kpoint, settings, active);
+            }
+            catch (...)
+            {
+                errors[kpoint] = std::current_exception();
+            }
+        }
+        for (int kpoint = 0; kpoint < nk; ++kpoint)
+        {
+            if (errors[kpoint]) std::rethrow_exception(errors[kpoint]);
+            result[spin].emplace(kpoint, std::move(blocks[kpoint]));
+        }
+    }
+    return result;
 }
 
 }  // namespace qsgw

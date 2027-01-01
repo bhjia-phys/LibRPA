@@ -20,6 +20,13 @@ _spinor = 2, n_spins = 1), universal Wave-1/Wave-2
 
 ### Fixed
 
+- Fixed a signed-integer overflow in the QSGW shifted-reference cut (`qsgw_cut_mode = 1`)
+  when `qsgw_unoccupied_keep > INT_MAX - occupied` (present from v0.9.0 through v0.10.0).
+  Using `occupied + std::min(n_bands - occupied, qsgw_unoccupied_keep)` avoids overflow and
+  preserves the full Hamiltonian when the requested window covers all bands; on wrapping
+  32-bit `int` builds, overflow replaced the entire Hamiltonian with the shifted DFT
+  reference (for example, zeroing the 2.01986815 Ha initial residual on the 24-band
+  `qsgw_aims_mole_H2O_libri` reference at `qsgw_unoccupied_keep = 2147483647`).
 - Partitioned replicated EXX Coulomb blocks when using LIBRPA_ROUTING_LIBGDLA
   on multiple MPI ranks so additive exx_gdla->set_Ws / exx_gdla_cplx->set_Ws
   calls do not duplicate exchange after upstream #153.
